@@ -7,6 +7,13 @@
   <maintainer email="hibikinotoms2022@gmail.com">ylab</maintainer>
   <license>TODO: License declaration</license>
 
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>cart_controller_pkg</exec_depend>
+  <exec_depend>livox_ros_driver2</exec_depend>
+  <exec_depend>harvest_task_pkg</exec_depend>
+  <exec_depend>crawler_robot_pkg</exec_depend>
+
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>
