@@ -195,7 +195,8 @@ class SerialPico:
             raise RuntimeError(f'Expected one configured Raspberry Pi Pico serial device; found {found}')
         self.port = serial.Serial(candidates[0].device,
                                   int(settings.get('baudrate', 115200)), timeout=0,
-                                  write_timeout=.2)
+                                  write_timeout=.2,
+                                  exclusive=bool(settings.get('serial_exclusive', False)))
         self.port.reset_input_buffer()
         self.buffer = bytearray()
         self.latest = None

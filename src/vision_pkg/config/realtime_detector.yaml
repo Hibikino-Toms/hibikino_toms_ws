@@ -13,14 +13,41 @@ camera:
   reconnect_interval_sec: 3.0
 
 detector:
-  # Relative to this YAML: ../../../module/weights/base.pt
-  weights: "../../../module/weights/base.pt"
+  # model_type: yoloe
+  # weights: "../../../test/yoloe-26l-seg.pt"
+  # text_encoder_weights: "../../../test/mobileclip2_b.ts"
+  # tomato_class_name: "tomato"
+  # display_classes: ["tomato", "calyx", "pedicel", "peduncle", "main stem"]
+
+  model_type: yolo
+  # Workspace-relative paths, also resolved from the installed config location.
+  weights: "../../../test/yolo26l_tomato_bigsizev2-100.pt"
   tomato_class_name: "tomato"
+  display_classes: ["tomato", "peduncLe", "main-stem"]
   confidence: 0.25
   iou: 0.45
   image_size: 640
   # auto chooses CUDA device 0 when available, otherwise CPU.
   device: "auto"
+
+visualization:
+  show_segmentation: true  # Mask overlay ON/OFF; M key toggles while viewing.
+  mask_alpha: 0.35         # 0=transparent, 1=opaque. Tracking still uses masks.
+
+ripeness:
+  enabled: true
+  # Red fraction of sufficiently saturated/bright pixels inside the fruit mask.
+  # Display/diagnostics only; does not filter XY/Z tracking or trigger harvest.
+  ripe_threshold: 0.60       # 0..1, NOT the legacy median-weight threshold.
+  uncertainty_margin: 0.05  # >=0.65 RIPE, <0.55 UNRIPE, otherwise UNCERTAIN.
+  hue_low_max: 10           # OpenCV hue 0..179; red = 0..10 OR 170..179.
+  hue_high_min: 170
+  min_saturation: 60        # 0..255 scale; exclude gray/white highlights.
+  min_value: 40             # 0..255 scale; exclude deep shadows.
+  mask_erode_px: 1          # Exclude a 1px mask boundary to reduce background mixing.
+  min_mask_pixels: 200
+  min_valid_pixels: 100
+  min_valid_fraction: 0.50  # Otherwise UNKNOWN, never assume unripe.
 
 target:
   actual_topic: "/arm_xy/actual"

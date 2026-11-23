@@ -34,6 +34,7 @@ class HarvestCycle:
         self.motion = None
         self.stable_since = None
         self.target_id = None
+        self.arrival_target = None
         self.previous = None
         self.previous_time = None
         self.ee_seen = None
@@ -53,6 +54,7 @@ class HarvestCycle:
         self.sample_after = now
 
     def ready(self, measured, now):
+        self.arrival_target = None
         self.previous, self.previous_time = np.asarray(measured).copy(), now
         self.transition('APPROACH', 'startup_complete', now)
 
@@ -126,6 +128,7 @@ class HarvestCycle:
             else:
                 self.freeze(q, 'ee_heartbeat_lost', now)
         elif action == 'resume':
+            self.arrival_target = None
             self.hold_joints = None
             self.transition('APPROACH', 'operator_resume', now)
         elif action in ('lift', 'home_z'):
@@ -165,6 +168,8 @@ class HarvestCycle:
             if self.stable_since is None or self.target_id != observation['track_id']:
                 self.stable_since, self.target_id = now, observation['track_id']
             if now-self.stable_since >= s['settle_sec']:
+                self.arrival_target = {key: observation.get(key) for key in
+                    ('track_id', 'vision_epoch', 'capture_stamp', 'center', 'bbox')}
                 self.freeze(q, 'approach_complete', now)
                 return list(self.hold_joints)
         else:

@@ -13,9 +13,43 @@ launch:
   synthetic_camera: false
   show_window: true
   z_tracking_enabled: true
-  harvest_cycle_enabled: true
+  harvest_cycle_enabled: false
   require_ee_ready: false  # 自動収穫有効時はlaunchがtrueを強制する。
-  auto_harvest_enabled: true  # EE初期化を確認後にアーム始動。cで次サイクル。
+  auto_harvest_enabled: false  # 現在はEEを省略し、Yステージで接近する。
+  y_stage_enabled: true  # X=アーム、Y=直動ステージ、Z=昇降。同時補正。
+
+# ---- Y直動ステージ：下限を基準とする。速度はドライバー側で設定 ----
+y_stage_tracking:
+  serial_number: "747F540D5ED71B75"
+  baudrate: 115200
+  frame_id: y_stage_base
+  world_frame_id: tracking_base
+  joint_name: stage_y_joint
+  control_rate_hz: 10.0
+  goal_timeout_sec: 0.30
+  goal_future_tolerance_sec: 0.05
+  communication_timeout_sec: 0.50
+  startup_timeout_sec: 3.0
+  max_position_m: 0.450
+  upper_margin_m: 0.010
+  gear_module_mm: 2.0
+  pinion_teeth: 15
+  gear_ratio: 50.0
+  motor_pulses_per_revolution: 12
+  position_tolerance_m: 0.002
+  stop_advance_m: 0.001
+  stall_timeout_sec: 1.0
+  settle_sec: 0.20
+  reversal_rest_sec: 5.0
+  jog_duration_sec: 0.10
+  jog_max_pulses: 12
+  home_max_travel_m: 0.450
+  home_timeout_sec: 0.0  # Y原点復帰の経過時間制限なし。距離・パルス・通信監視は有効。
+  continuous_run_sec: 7.0  # Picoの10秒制限前に停止・整定する。
+  sim_speed_m_s: 0.020
+  arm_y_adjustment_m: 0.060  # X方向到達のためにのみ許すアームYの変化。
+  arm_y_search_step_m: 0.002
+  joint_reserve_margin_deg: 3.0
 
 # ---- ROS制御パラメーター：10Hz、速度・加速度、IK補正分解能 ----
 tracking:
@@ -201,14 +235,42 @@ camera:
   reconnect_interval_sec: 3.0
 
 detector:
-  # Relative to this YAML: ../../../module/weights/base.pt
-  weights: "../../../module/weights/base.pt"
+  model_type: yolo
+  # Workspace-relative paths, also resolved from the installed config location.
+  weights: "../../../test/yolo26l_tomato_bigsizev2-100.pt"
   tomato_class_name: "tomato"
+  display_classes: ["tomato", "peduncLe", "main-stem"]
   confidence: 0.25
   iou: 0.45
+  # Real YOLO26 output contained two virtually identical masks of one tomato.
+  # Require all three checks; adjacent/different masks remain separate objects.
+  duplicate_masks:
+    enabled: true
+    mask_iou: 0.95
+    box_iou: 0.90
+    center_distance_px: 3.0
   image_size: 640
   # auto chooses CUDA device 0 when available, otherwise CPU.
   device: "auto"
+
+visualization:
+  show_segmentation: true  # Mask overlay ON/OFF; M key toggles while viewing.
+  mask_alpha: 0.35         # 0=transparent, 1=opaque. Tracking still uses masks.
+
+ripeness:
+  enabled: true
+  # Red fraction of sufficiently saturated/bright pixels inside the fruit mask.
+  # Display/diagnostics only; does not filter XY/Z tracking or trigger harvest.
+  ripe_threshold: 0.60       # 0..1, NOT the legacy median-weight threshold.
+  uncertainty_margin: 0.05  # >=0.65 RIPE, <0.55 UNRIPE, otherwise UNCERTAIN.
+  hue_low_max: 10           # OpenCV hue 0..179; red = 0..10 OR 170..179.
+  hue_high_min: 170
+  min_saturation: 60        # 0..255 scale; exclude gray/white highlights.
+  min_value: 40             # 0..255 scale; exclude deep shadows.
+  mask_erode_px: 1          # Exclude a 1px mask boundary to reduce background mixing.
+  min_mask_pixels: 200
+  min_valid_pixels: 100
+  min_valid_fraction: 0.50  # Otherwise UNKNOWN, never assume unripe.
 
 target:
   actual_topic: "/arm_xy/actual"
@@ -275,7 +337,7 @@ target:
   depth_jump_m: 0.035
   observation_max_age_sec: 0.25
   pose_sync_tolerance_sec: 0.12
-  tracking_confidence: 0.45
+  tracking_confidence: 0.3
   association_gate_px: 45.0
   ambiguity_margin_px: 8.0
   # Shape plausibility only, not a semantic guarantee against hands/background.

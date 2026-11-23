@@ -28,6 +28,7 @@ setup(
             'end_effector_teleop = end_effector_pkg.end_effector_teleop:main',
             'pull_module_teleop = end_effector_pkg.pull_module_teleop:main',
             'auto_harvest = end_effector_pkg.auto_harvest_node:main',
+            'pedicel_harvest = end_effector_pkg.pedicel_harvest_node:main',
         ],
     },
 )

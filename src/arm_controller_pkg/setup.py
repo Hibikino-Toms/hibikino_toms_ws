@@ -23,6 +23,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
     'console_scripts': [
+            'arm_patrol_tracker = arm_controller_pkg.arm_controller_patrol_tracker:main',
         'can_joint_range_tool = arm_controller_pkg.can_joint_range_tool:main',
         'arm_controller = arm_controller_pkg.arm_controller:main', 
         'arm_smooth_controller = arm_controller_pkg.arm_smooth_controller:main', 
@@ -36,6 +37,8 @@ setup(
         'z_axis_controller_module = arm_controller_pkg.modules.z_axis_controller_module:main',
         'arm_controller_continuous = arm_controller_pkg.arm_controller_continuous:main',
         'arm_xy_tracker = arm_controller_pkg.arm_controller_xy_tracker:main',
+        'arm_stage_tracker = arm_controller_pkg.arm_controller_stage_tracker:main',
+        'arm_cut_tracker = arm_controller_pkg.arm_controller_cut_tracker:main',
         'arm_xy_circle_demo = arm_controller_pkg.xy_circle_demo:main',
         ],
     },

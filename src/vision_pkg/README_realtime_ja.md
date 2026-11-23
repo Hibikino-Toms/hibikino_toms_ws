@@ -1,4 +1,275 @@
-# D405 トマト画像追従（XY・yaw固定、任意でZ補正）
+# D405 トマト画像追従（アームX・Yステージ・Z昇降）
+
+## Yステージへの分担・同時追従（2026-11-23）
+
+`vision_xy_tracking.launch.py` の統合設定では、現在 `launch.y_stage_enabled: true` です。
+**前後の接近はY直動ステージ、左右の位置合わせはアーム、上下はZ昇降で行います。**
+追従中は3系統を同時に動かせます。EEノード、収穫後の上昇・復帰・収納サイクルは起動しません。
+この節より後の「Z動作中はXY保持」「EE自動収穫」の説明は、Y分担を無効にした従来モードのものです。
+
+### 起動・停止
+
+```bash
+cd ~/hibikino_toms_ws
+source /opt/ros/humble/setup.bash
+source ~/yolo26_env/bin/activate
+colcon build --symlink-install --packages-select y_axis_controller_pkg arm_controller_pkg vision_pkg
+source install/setup.bash
+
+# 実機：Y/Z原点復帰 → アームhome/demo → 同時追従。EEは起動しない。
+ros2 launch vision_pkg vision_xy_tracking.launch.py \
+  backend:=can_mixed startup_mode:=configured \
+  synthetic_camera:=false show_window:=true y_stage_enabled:=true
+```
+
+`configured` ではアームの現在角を保持してY/Zの原点を確立し、その後アーム初期姿勢へ移ります。
+原点復帰・アーム初期化の間は画像目標を使いません。原点復帰までを含めた起動指令です。
+YのNC下限が初めから作動していれば、既存の短い＋Yジョグで離してから原点復帰します。
+スイッチが解除されなければ異常停止し、断線を原点とみなしません。
+`current` は自動原点復帰を行わず、未原点なら `/arm_xy/y/home` と `/arm_xy/z/home` の明示要求を待ちます。
+Y/Z専用ノード、ジョイント範囲調査ツール、シリアルモニターは同時に起動しないでください。
+
+```bash
+# USBや実機へアクセスしない模擬環境
+ros2 launch vision_pkg vision_xy_tracking.launch.py \
+  backend:=sim synthetic_camera:=true show_window:=true y_stage_enabled:=true
+
+# 別端末：全軸停止。EEは対象外。再開にはlaunch再起動が必要。
+source ~/hibikino_toms_ws/install/setup.bash
+ros2 service call /arm_xy/stop std_srvs/srv/Trigger '{}'
+```
+
+終了はlaunchのCtrl-Cです。Yは停止・無効化、Zは停止・保持、アームは現在位置への保持指令を出して終了します。
+アームやZの自動トルクOFFは追加していません。通信障害時の停止は送信可能な系統への最善努力と各Picoの監視によります。
+この実装は機械的な非常停止の代わりにはなりません。
+
+従来のアームXY＋排他的Z補正へ戻すには `y_stage_enabled:=false`。
+従来のEEサイクルも使う場合は、さらに `harvest_cycle_enabled:=true auto_harvest_enabled:=true` を指定します。
+Y分担が有効な間は、収穫関連の引数を指定してもEEサイクルを無効にします。
+既存の `vision_service.py`、通常収穫サービス、iPad経路、円軌道、切断専用launchはこの分担を使いません。
+
+### 座標と指令の分担
+
+| 項目 | 意味 |
+|---|---|
+| `arm_base` | Yステージと一緒に移動するアーム根元座標。＋X右、＋Y前方、＋Z上 |
+| `tracking_base` | Yステージ下限を基準にした追従用固定座標。軸方向はarm_baseと平行 |
+| `/arm_xy/actual` | 従来どおりarm_baseでの手先XY、昇降Z、yaw |
+| `/arm_xy/world_actual` | tracking_baseでの実測関節FK＋推定Yステージ位置・Z位置 |
+| `/arm_xy/world_goal` | 撮影時刻付きの最新手先目標。tracking_base、m/rad |
+| `/arm_xy/y/state` | Yの原点・位置・目標・Picoの出力方向・異常・状態 |
+| `/arm_xy/z/state` | Z位置・画素誤差・状態。追従中は `simultaneous_xyz=true` |
+| `/arm_xy/diagnostics` | ローカル/固定座標の実測値、IK、送信角、yaw誤差、Y/Z、処理時間・周期 |
+| `/vision/servo_diagnostics` | 対象ID、画素誤差、深度、目標距離、`cluster_center_world_m`、重複除去数 |
+
+固定座標Yは `arm_base内のFKのY + Yステージ位置` です。
+カメラ側はこの固定座標の姿勢履歴を撮影時刻へ補間し、ステージ移動を含めて画像誤差を補正します。
+各系統の状態は同じ制御周期で読み取りますが、計測はハードウェア同期ではありません。
+Yは単相SPEEDパルス、Zはパルス指令の位置推定であり、独立した直動エンコーダではありません。
+
+房中心は当面、**追跡している1個のトマトの画像中心と、そのマスク内の有効深度**を使います。
+房全体の重心や果実内部の体積中心は推定しません。深度がない遠距離では3D房中心を捏造せず、従来の画像接近を使います。
+別のトマトへIDが変わった場合は全軸停止します。
+
+アームの基準Yは、configuredでは `startup.demo_joints_deg` のFK、currentでは起動時の実測FKです。
+このYを保ってX目標のIKを求め、X到達に必要な場合だけ設定範囲内でアームを展開します。
+Yステージの目標は `固定座標の目標Y − 送信関節角のFKのY`。
+**Yストローク不足を理由にアームを前進させることはありません。** 到達不能なら保持します。
+現在のyaw固定は維持し、左右90°への回り込み自体は実装していません。
+
+### 調整する設定（すべて `config/vision_xy_tracking.yaml`）
+
+| 設定 | 意味・現在値 |
+|---|---|
+| `launch.y_stage_enabled` | 新しい分担のON/OFF。true |
+| `startup.home_joints_deg / demo_joints_deg` | アーム初期姿勢。現在 `[10,110,-30]` 度。demoのFKのYが展開を抑える基準 |
+| `y_stage_tracking.arm_y_adjustment_m` | X到達に必要なときだけ許す基準Yからのずれ。±60mm |
+| `y_stage_tracking.arm_y_search_step_m` | 展開候補の探索刻み。2mm |
+| `y_stage_tracking.joint_reserve_margin_deg` | 最終IK解で関節端から残す余裕。3°。衝突余裕ではない |
+| `y_stage_tracking.max_position_m / upper_margin_m` | Yストローク450mm・上端余裕10mm。実際の上限はパルス丸めで約439.8mm |
+| `y_stage_tracking.position_tolerance_m / stop_advance_m` | Y位置許容2mm・停止先行量1mm。実機の惰走に合わせて調整 |
+| `y_stage_tracking.reversal_rest_sec` | Y反転前の待機5秒。ドライバー仕様未確認のまま短縮しない |
+| `y_stage_tracking.continuous_run_sec` | 連続走行7秒で一度停止・整定。Picoの通常走行10秒制限を維持 |
+| `y_stage_tracking.home_timeout_sec` | 0はY原点復帰の経過時間制限なし。通信・パルス停止・最大探索距離は監視 |
+| `target.desired_distance_m` | カメラから対象表面までの目標深度。現在150mm。房中心までの円軌道半径とは異なる |
+| `target.image_approach.*` | 深度がない遠距離の速度・最大時間・移動予算・深度への切替条件 |
+| `target.pixel_deadband_px / target_pixel_offset_*` | 左右の画素許容幅・画像上の狙い位置 |
+| `z_tracking.trigger_ratio / stop_ratio` | 上下誤差が画像高の1/10以上でZ補正を開始、1/20以内で停止 |
+| `z_tracking.speed_m_s / step_m` | Z速度20mm/s、補正1回5mm。追従中はY/アームを止めない |
+| `z_tracking.max_cycle_travel_m` | 1回のZ補正サイクルの累積移動上限100mm。短い対象消失で予算をリセットしない |
+| `tracking.max_joint_velocity_rad_s / max_joint_acceleration_rad_s2` | アーム各関節の速度・加速度上限 |
+| `detector.duplicate_masks.*` | 同一クラス・中心差3px以内・bbox IoU≥0.90・mask IoU≥0.95の場合だけ低信頼側を除去 |
+
+Y実機には正逆転ON/OFFだけを送るため、**Yの実速度はドライバー側で調整**します。
+`sim_speed_m_s` は模擬専用です。ステージ・カメラ取付の向き、換算、停止距離は実測に合わせてください。
+
+### 実装ファイル
+
+- `arm_controller_pkg/arm_controller_stage_tracker.py`：新しい実行名 `arm_stage_tracker`。既存trackerを継承し、Y通信と追従を1つの周期処理で管理。
+- `arm_controller_pkg/modules/stage_tracking.py`：X用の解析IK、Y初期化・最新目標送信、同時Z補正。従来の排他的Z制御は維持。
+- `y_axis_controller_pkg/backend.py`：既存Y通信を再利用。統合YAMLの設定検証にも対応。
+- `vison_sevice_realtime.py`：固定座標の手先姿勢を使って目標を生成。通常モードでは従来のトピックを使用。
+
+模擬・実機の測定記録と再解析スクリプトはワークスペース直下 `tracking_stage_trials_20261123/` に保存しています。
+以下は今回の実機配置での結果であり、全配置の到達・干渉・回り込みを保証するものではありません。
+
+| 実機測定（追従69.1秒） | 結果 |
+|---|---|
+| 対象ID | 1を維持 |
+| 左右画素誤差 | 初期約−146px → 最後約＋2.9px。最後50観測は約2.8〜3.4px |
+| 深度 | 初期約397mm → 最後50観測は約148.6〜150.9mm |
+| Yステージ | 原点から約221mm前進 |
+| Z | 原点から5mm → 約62.6mm |
+| アームのローカルY | 約340.1〜341.4mm。距離接近のための展開は0mm |
+| 全3系統の同時移動 | 隣接周期の実測値がすべて変化した68組を確認 |
+| 画像処理レート | 平均約14.54fps |
+| 制御レート | 平均約10.00Hz、周期最大約102.4ms |
+| 周期処理時間 | 平均53.6ms、最大67.9ms。処理時間100ms超過0回 |
+| 周期間隔100ms超過 | 336回。約100ms近傍の揺れを含む。処理時間超過とは別 |
+| 目標の撮影からの古さ | 平均約128ms、最大約202ms |
+| 関節実測値のFKによるyaw誤差 | 最大約0.73°。指令yawと実測yawは別に記録 |
+
+初回実機試験では同じ果実への重複マスクで曖昧判定が続いたため、上記の厳しい重複除去を追加しました。
+隣接果実や異なるマスクを一律に統合せず、本当に曖昧な場合は従来どおり保持します。
+停止要求後のY停止・無効化とZ停止を確認し、終了後の再照会でRMD速度0、Z位置不変、DynamixelトルクONを確認しました。
+Z上下誤差は最後約−44pxで、外側48pxの開始幅内です。常時±24pxへ追い込む制御には変更していません。
+模擬環境でも固定3D対象を動くFKカメラへ投影して収束を確認しています。
+関連3パッケージの最終ビルドと、従来の収穫・切断処理を含む101件の回帰確認が通っています。
+
+クリックした単果と小果柄を引き継ぐ新しい切断工程は
+[README_pedicel_cutting_ja.md](README_pedicel_cutting_ja.md) を参照してください。
+現在のEEは刃が未装着のため、実機は観測専用、模擬環境では工程全体を確認できます。
+
+## YOLO26環境と認識モデル（2026-11-19変更）
+
+認識ノード `vision_service_realtime` は `~/yolo26_env/bin/python` で実行します。
+ROSの実行スクリプトにはビルド時のPythonが固定されるため、専用入口
+`vision_pkg/realtime_entry.py` が必要に応じて仮想環境のPythonへ切り替えます。
+既存のlaunchと `ros2 run` の両方に適用され、ノード数は増えません。
+
+```bash
+cd ~/hibikino_toms_ws
+source /opt/ros/humble/setup.bash
+source ~/yolo26_env/bin/activate
+colcon build --symlink-install --packages-select vision_pkg
+source install/setup.bash
+ros2 launch vision_pkg vision_service_realtime.launch.py
+```
+
+上記は認識単独の起動です。アーム追従は従来の `vision_xy_tracking.launch.py` を使用します。
+起動ログの `python=` と `weights=` で使用環境・モデルを確認できます。
+
+統合設定 `config/vision_xy_tracking.yaml` と認識単独設定 `config/realtime_detector.yaml` は
+現在、果実・果梗・主茎の3クラスを持つ学習済みモデルを使用します。
+
+```yaml
+detector:
+  model_type: yolo
+  weights: "../../../test/yolo26l_tomato_bigsizev2-100.pt"
+  tomato_class_name: tomato
+  display_classes: [tomato, peduncLe, main-stem]
+
+visualization:
+  show_segmentation: true
+  mask_alpha: 0.35
+```
+
+| クラス | 表示色 | 用途 |
+|---|---|---|
+| `tomato`（果実） | 赤 | 枠・中心・マスク表示。XY/Z追従対象 |
+| `peduncLe`（果梗） | 黄 | 枠・中心・マスク表示 |
+| `main-stem`（主茎） | 緑 | 枠・中心・マスク表示 |
+
+選択中のトマト中心は白い円でも強調します。各クラスのラベルには信頼度を表示します。
+果梗・主茎は表示のみで、アームの追従対象・到達判定へ渡しません。
+果梗と果実の対応付けや、フックを掛ける地点の計算は追加していません。
+
+**マスク表示の切替:** YAMLの `visualization.show_segmentation` を `true` / `false` にして再起動、
+またはカメラウィンドウにフォーカスして **Mキー** を押します。Mの変更は実行中だけで、YAMLへ保存しません。
+OFFでも枠・クラス名・中心は表示し、追従用のマスク重心・深度計算は維持します。
+これは表示の切替であり、モデルのセグメンテーション推論を停止して高速化する設定ではありません。
+`mask_alpha` は0～1の不透明度です。0.35は色35%・元画像65%です。
+表示操作を追従の動作切替には使わず、停止は従来の操作を使用してください。
+
+`/vision/servo_diagnostics` の `class_counts` にクラス別件数、`segmentation_display` に表示ON/OFFを出力します。
+既存の `detection_count` は追従候補の果実数を維持します。
+
+YOLOEへ戻す場合は `model_type: yoloe`、`weights: ../../../test/yoloe-26l-seg.pt`、
+`text_encoder_weights: ../../../test/mobileclip2_b.ts` を指定します。
+YOLOEは `display_classes` のテキスト特徴を起動時に設定します。
+既存の `vision_service.py` とiPad用認識ノードのモデルは変更していません。
+3クラス表示を追加した構成での認識精度・実測FPS・アーム追従は未検証です。
+
+## リアルタイム熟度表示（2026-11-19追加）
+
+`vison_sevice_realtime.py` 内の `RealtimeRipeness` が、各トマトのマスクから色に基づく
+熟度の目安を計算します。参考元 `vision_service.py`、`modules/ripeness_judge.py`、
+`modules/ripeness_th.txt` は変更せず、旧経路の判定も維持します。ノードの追加はありません。
+
+設定は統合YAML `config/vision_xy_tracking.yaml` の `ripeness` ブロックです。
+認識単独launchでは `config/realtime_detector.yaml` の同名ブロックを使用します。
+
+```yaml
+ripeness:
+  enabled: true
+  ripe_threshold: 0.60
+  uncertainty_margin: 0.05
+  hue_low_max: 10
+  hue_high_min: 170
+  min_saturation: 60
+  min_value: 40
+  mask_erode_px: 1
+  min_mask_pixels: 200
+  min_valid_pixels: 100
+  min_valid_fraction: 0.50
+```
+
+計算は **赤色画素数 ÷ 彩度・明度の条件を満たすマスク内画素数** です。
+赤色はOpenCVのHSVで `H <= hue_low_max` または `H >= hue_high_min` とします。
+Hは0～179で、通常の角度degとは異なります。S/Vは0～255です。
+計算は検出枠やマスク色を描く前のカメラ画像に対して行います。
+
+| 設定 | 意味 |
+|---|---|
+| `enabled` | falseで計算OFF、表示はDISABLED |
+| `ripe_threshold` | 赤色率の判定基準、0～1。大きくすると厳しくなる |
+| `uncertainty_margin` | 基準の上下に設ける曖昧帯。0なら基準以上をRIPE、未満をUNRIPE |
+| `hue_low_max` / `hue_high_min` | 赤の色相範囲。既定0～10と170～179 |
+| `min_saturation` | 彩度の下限。白・灰色のハイライトを色判定から除外 |
+| `min_value` | 明度の下限。暗部を色判定から除外 |
+| `mask_erode_px` | マスク境界から除く幅[px]。0で無効、既定1px |
+| `min_mask_pixels` | 元の果実マスクに必要な画素数。小さければUNKNOWN |
+| `min_valid_pixels` | 境界除去・S/V条件後に必要な画素数 |
+| `min_valid_fraction` | 境界除去後のマスクに対する有効色画素の最低割合。不足はUNKNOWN |
+
+既定では赤色率 **65%以上でRIPE（熟）、55%未満でUNRIPE（未熟）、55%以上65%未満でUNCERTAIN（曖昧）** です。
+画面では各果実の付近へ `R=78.2% RIPE` のように表示します。
+マスク欠損、マスクと画像のサイズ不一致、画素不足、暗部・低彩度ばかりのときは
+`R=-- UNKNOWN` と理由を表示します。背景を含むbboxで代用して熟・未熟を決めません。
+Mキーでマスク表示をOFFにしても、熟度の計算・表示は継続します。
+
+参考元で見つかった課題への対応:
+
+- 画面全体のPython二重ループと推論結果のdeepcopyを使わず、果実ROIのNumPy/OpenCV演算に変更。
+  HSV変換は1フレームに1回。新構成の実測FPSは未測定です。
+- 参考元の中央値スコアと「赤画素の割合」という説明の差を解消し、計算内容と表示を赤色率へ統一。
+  **旧 `ripeness_th.txt` の0.05とは尺度が異なり、値をそのまま流用しません。**
+- H=0の赤とH=179付近の赤を両方扱い、彩度・明度で白飛びや暗部を除外。
+- 画像と同じ座標の果実マスクだけを使用し、境界の背景混入を侵食で抑制。
+- 情報不足を未熟と混同せずUNKNOWNにし、閾値付近には曖昧帯を追加。
+  別の果実に前フレームの熟度を転用する時間平滑化は行っていません。
+- `enabled`、閾値、色範囲、画素数などを起動時に検証し、設定ミスを表示。
+
+`/vision/servo_diagnostics` に `tomato_ripeness`（各果実の中心・bbox・score・status・is_ripe・
+有効画素数・理由）、`selected_ripeness`（選択対象の結果）、`ripeness_threshold` を出力します。
+scoreは0～1、画面のRはscore×100です。`is_ripe` はRIPEでtrue、UNRIPEでfalse、
+UNKNOWN/UNCERTAIN/DISABLEDではnullです。各果実の配列順は永続IDではありません。
+
+**熟度は表示・診断の追加です。熟した果実だけへ追従する選別や収穫開始条件には組み込んでいません。**
+アームの対象選択と収穫状態遷移は既存処理に従います。
+赤色率は熟している確率や糖度・硬度の測定値ではありません。
+照明、カメラの露出・ホワイトバランス、品種、遮蔽、誤マスクの影響は残るため、
+実際の熟・未熟画像で閾値とHSV条件を校正してください。隠れた面の熟度は推定しません。
 
 ## このlaunchの設定ファイル（統合済み）
 
@@ -367,7 +638,7 @@ ros2 run vision_pkg vision_service_realtime
 ros2 launch vision_pkg vision_service_realtime.launch.py
 ```
 
-`/arm_xy/ready` と時刻の合う `/arm_xy/actual` がなければ表示・検出のみで、移動目標を発行しません。モデルはYAML相対パスをまず試し、install配置では祖先から `module/weights/base.pt` を探します。別配置は `detector.weights` に絶対パスを指定できます。
+`/arm_xy/ready` と時刻の合う `/arm_xy/actual` がなければ表示・検出のみで、移動目標を発行しません。モデルはYAML相対パスをまず試し、install配置では祖先から指定パス（現在 `test/yolo26l_tomato_bigsizev2-100.pt`）を探します。別配置は `detector.weights` に絶対パスを指定できます。
 
 ### 実機を使うとき（今回自動実行していない）
 

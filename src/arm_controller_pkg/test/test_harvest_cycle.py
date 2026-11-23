@@ -76,6 +76,9 @@ def test_two_complete_cycles_reject_vision_and_require_resume_key():
 
 def test_return_heartbeat_loss_freezes_and_requires_explicit_command():
     c=cycle();c.ready(NEAR,0.);now=arrive(c,NEAR,0.)
+    # Return requests require three measured stationary hold samples.
+    for _ in range(3):
+        now+=.1;c.step(NEAR,now)
     c.ee_seen=now;assert c.request('pull',now)[0]
     command=c.step(NEAR,now+.1)
     assert c.state=='RETURNING'
@@ -88,6 +91,8 @@ def test_return_heartbeat_loss_freezes_and_requires_explicit_command():
 
 def test_operator_hold_interrupts_return_fault_cannot_resume():
     c=cycle();c.ready(NEAR,0.);now=arrive(c,NEAR,0.)
+    for _ in range(3):
+        now+=.1;c.step(NEAR,now)
     c.ee_seen=now;assert c.request('pull',now)[0]
     command=c.step(NEAR,now+.1)
     assert c.request('hold',now+.2)[0]

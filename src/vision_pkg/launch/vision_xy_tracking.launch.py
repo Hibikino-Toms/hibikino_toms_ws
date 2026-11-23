@@ -37,7 +37,7 @@ def nodes(context):
 
     defaults = dict(backend='sim', startup_mode='configured', synthetic_camera=False,
                     show_window=True, z_tracking_enabled=False, harvest_cycle_enabled=True,
-                    require_ee_ready=False, auto_harvest_enabled=False)
+                    require_ee_ready=False, auto_harvest_enabled=False, y_stage_enabled=False)
     unknown = set(config['launch'])-set(defaults)
     if unknown:
         raise RuntimeError(f'Unknown launch settings: {sorted(unknown)}')
@@ -61,6 +61,13 @@ def nodes(context):
     synthetic = options['synthetic_camera']
     if synthetic and backend != 'sim':
         raise RuntimeError('synthetic_camera is allowed only with backend:=sim')
+    if options['y_stage_enabled']:
+        if not isinstance(config.get('y_stage_tracking'), dict):
+            raise RuntimeError('Y stage tracking requires y_stage_tracking settings')
+        # This allocation reserves the arm for the subsequent view step; no EE
+        # motion or automatic post-arrival lift/home cycle is used here.
+        options.update(z_tracking_enabled=True, harvest_cycle_enabled=False,
+                       auto_harvest_enabled=False, require_ee_ready=False)
     automatic = options['auto_harvest_enabled'] and options['harvest_cycle_enabled']
     if automatic:
         if not options['z_tracking_enabled'] or config.get('harvest_cycle', {}).get('automatic_sequence') is not True:
@@ -81,6 +88,9 @@ def nodes(context):
                     require_ee_ready=options['require_ee_ready'],
                     z_tracking_enabled=options['z_tracking_enabled'],
                     startup_mode=options['startup_mode'])
+    if options['y_stage_enabled']:
+        tracking.update(frame_id=config['y_stage_tracking'].get('world_frame_id', 'tracking_base'),
+                        goal_topic='/arm_xy/world_goal')
     message = f'Unified tracking config: {config_path}'
     if vision_override:
         message += f'; legacy vision_config override: {vision_path}'
@@ -91,11 +101,12 @@ def nodes(context):
                 'config_file': str(config_path), 'backend': 'sim' if backend == 'sim' else 'serial',
                 'keyboard_enabled': True, 'auto_confirm_sim_home': True, 'sequenced_z_cycle': True}]))
     result.extend([
-            Node(package='arm_controller_pkg', executable='arm_xy_tracker', output='screen',
+            Node(package='arm_controller_pkg', executable='arm_stage_tracker' if options['y_stage_enabled'] else 'arm_xy_tracker', output='screen',
                  parameters=[tracking]),
             Node(package='vision_pkg', executable='vision_service_realtime', output='screen',
                  parameters=[{'config_file': str(vision_path),
                               'z_tracking_enabled': options['z_tracking_enabled'],
+                              'y_stage_enabled': options['y_stage_enabled'],
                               'synthetic_camera': synthetic,
                               'harvest_cycle_enabled': options['harvest_cycle_enabled'],
                               'show_window': options['show_window']}])])
@@ -115,6 +126,8 @@ def generate_launch_description():
             description='Start EE lift/harvest/home/stow/Z-home cycle; c starts the next cycle'),
         DeclareLaunchArgument('synthetic_camera', default_value=''),
         DeclareLaunchArgument('show_window', default_value=''),
+        DeclareLaunchArgument('y_stage_enabled', default_value='',
+            description='Use Y stage for approach depth and simultaneous arm X/Z; EE cycle is omitted'),
         DeclareLaunchArgument('z_tracking_enabled', default_value='',
             description='Enable depth-free pixel-band Z correction; requires Z_TRACKING_V1 firmware on hardware'),
         DeclareLaunchArgument('vision_config', default_value='',

@@ -26,6 +26,38 @@ def rotation(yaw):
     return np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
 
 
+def deduplicate_masks(detections, mask_iou=.95, box_iou=.90, center_distance_px=3.):
+    """Suppress almost identical same-class masks, not adjacent fruit candidates.
+
+    End-to-end detector outputs can contain duplicate instances even when the
+    normal predict iou option is set. No mask means identity stays ambiguous.
+    """
+    kept=[]
+    for candidate in sorted(detections,key=lambda d:d['confidence'],reverse=True):
+        duplicate=False
+        for other in kept:
+            if (candidate.get('class_id') != other.get('class_id') or
+                    candidate.get('class_name') != other.get('class_name') or
+                    candidate.get('mask') is None or other.get('mask') is None or
+                    np.linalg.norm(np.asarray(candidate['center'])-other['center']) > center_distance_px):
+                continue
+            a,b=np.asarray(candidate['box']),np.asarray(other['box'])
+            overlap=np.maximum(0,np.minimum(a[2:],b[2:])-np.maximum(a[:2],b[:2])).prod()
+            union=(a[2:]-a[:2]).prod()+(b[2:]-b[:2]).prod()-overlap
+            if union <= 0 or overlap/union < box_iou:
+                continue
+            ma,mb=np.asarray(candidate['mask'],bool),np.asarray(other['mask'],bool)
+            if ma.shape != mb.shape:
+                continue
+            union=np.count_nonzero(ma|mb)
+            if union and np.count_nonzero(ma&mb)/union >= mask_iou:
+                duplicate=True
+                break
+        if not duplicate:
+            kept.append(candidate)
+    return kept
+
+
 class ImageServo:
     def __init__(self, cfg, width, height):
         self.cfg = cfg

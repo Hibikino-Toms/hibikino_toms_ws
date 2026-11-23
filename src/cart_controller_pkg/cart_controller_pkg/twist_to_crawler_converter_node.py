@@ -67,12 +67,14 @@ class TwistToCrawlerConverter(Node):
         # 終了時にも停止コマンドを発行
         stop_pwm_msg = Float32MultiArray()
         stop_pwm_msg.data = [0.0, 0.0]
-        self.publisher.publish(stop_pwm_msg)
+        if rclpy.ok():
+            self.publisher.publish(stop_pwm_msg)
         super().destroy_node()
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    from rclpy.signals import SignalHandlerOptions
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = TwistToCrawlerConverter()
     try:
         rclpy.spin(node)
@@ -80,7 +82,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

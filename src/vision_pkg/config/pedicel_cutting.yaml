@@ -1,0 +1,91 @@
+# New launch reads the existing unified robot settings plus this file.
+# Confirmed by operator: camera does NOT move with rail/roll. At rail=0,
+# pot1=1900 opening is X=0, Y=+150mm, Z=-125mm from camera.
+base_config: vision_xy_tracking.yaml
+cutting:
+  hardware_motion_enabled: false
+  observation_only: true  # Real camera observation works without moving any mechanism.
+  calibration:
+    mount_verified: false  # Full camera->arm rotation/translation must be measured.
+    blade_is_hook: false   # Confirmed: sponge clamp only; cutting blade NOT fitted yet.
+    observed_open_gap_m: 0.020  # Sponge opening, NOT an effective blade cutting width.
+    blade_geometry_verified: false
+    depth_error_verified: false
+    camera_to_opening_optical_m: [0.0, 0.125, 0.150]
+    rail_axis_optical: [0.0, 0.0, 1.0]
+    rail_home_count: 0
+    rail_counts_per_m: -416.6666666666667 # -50 counts / .120m, operator confirmed
+    rail_stroke_m: 0.120
+    roll_reference_count: 1900
+    # Hold roll at its reference: no guessed pot1->angle conversion.
+    opening_half_size_m: null  # [right, down, forward] half-extents of effective cutting area
+    stem_axis_optical: null   # Unit direction of a stem that passes correctly through blade
+    body_spheres_m: null      # [[x,y,z,radius],...] relative to opening; full OPEN tool envelope
+    closed_spheres_m: null    # Full swept volume of CLOSING blades, same coordinates
+    retained_pedicel_m: 0.005  # Operator requested about 5mm; verify after blade installation.
+    position_uncertainty_m: null # Measured upper bound including hand-eye/depth/mechanics
+  perception:
+    confidence: 0.45
+    association_gate_px: 35.0
+    minimum_iou: 0.30
+    iou_margin: 0.15
+    attachment_gap_px: 3
+    attachment_top_fraction: 0.30
+    minimum_branch_pixels: 12
+    depth_radius_px: 2
+    min_depth_samples: 5
+    min_depth_m: 0.07
+    max_depth_m: 0.60
+    depth_spread_m: 0.006
+    max_depth_gap_pixels: 4
+    max_segment_jump_m: 0.008
+    junction_margin_m: 0.008
+    stable_frames: 4
+    stable_position_m: 0.003
+    observation_max_age_sec: 0.30
+    ee_feedback_max_age_sec: 0.20
+    pose_sync_sec: 0.10
+    # Observed disconnected endpoints are required for a severed hypothesis.
+    severed_gap_px: 5
+    verification_probe_m: 0.010
+    verification_background_clearance_m: 0.010
+    verification_frames: 4
+  motion:
+    align_step_m: 0.003
+    align_tolerance_m: 0.002
+    z_tolerance_m: 0.0015
+    max_alignment_travel_m: 0.20
+    insertion_step_m: 0.0024 # One encoder count. Never assume sub-count precision.
+    max_insertion_m: 0.024  # Task cap; actual permission also depends on measured geometry
+    entry_standoff_m: 0.012
+    speed_m_s: 0.005
+    joint_speed_rad_s: 0.08
+    joint_acceleration_rad_s2: 0.20
+    rail_pwm: 200
+    rail_tolerance_counts: 0 # A 4-count legacy tolerance is ~9.6mm, unsuitable for cutting
+    roll_tolerance_counts: 20
+    max_stem_angle_deg: 20.0
+    max_joint_path_deviation_m: 0.001
+    yaw_tolerance_rad: 0.003
+    command_timeout_sec: 15.0
+    lease_timeout_sec: 0.40
+    settle_sec: 0.3
+    max_observe_sec: 8.0
+    max_alignment_steps: 100
+    max_reobservations: 2
+    # Only reobserve in camera view from a collision-checked displacement.
+    reobserve_offsets_camera_m: [[-0.006, 0.0, 0.0], [0.006, 0.0, 0.0]]
+    verification_timeout_sec: 3.0
+    max_cycle_sec: 120.0
+# SIMULATION ONLY. Never merged into a hardware configuration.
+simulation_calibration:
+  mount_verified: true
+  blade_is_hook: true
+  blade_geometry_verified: true
+  depth_error_verified: true
+  opening_half_size_m: [0.008, 0.009, 0.008]
+  stem_axis_optical: [0.0, 1.0, 0.0]
+  body_spheres_m: [[-0.014, 0.0, -0.006, 0.003], [0.014, 0.0, -0.006, 0.003]]
+  closed_spheres_m: [[0.0, 0.0, 0.0, 0.004]]
+  retained_pedicel_m: 0.012
+  position_uncertainty_m: 0.001

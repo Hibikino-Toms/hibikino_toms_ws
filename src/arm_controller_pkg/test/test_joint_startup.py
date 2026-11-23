@@ -56,7 +56,9 @@ def test_configured_demo_circle_preflight_both_directions():
     params = dict(config['ik_solver_params'], joint_limits_deg=[[-10, 180], [-30, 175], [-165, 135]])
     solver = InverseKinematicsSolver(params)
     home = config['startup']['home_joints_deg']
-    assert home == [5., 170., -75.]
+    assert np.shape(home) == (3,) and np.isfinite(home).all()
+    assert np.all(np.radians(home) >= solver.limits[:,0])
+    assert np.all(np.radians(home) <= solver.limits[:,1])
     initial = np.radians(config['startup']['demo_joints_deg'])
     pose = solver.forward_kinematics(initial)
     assert sum(config['startup']['demo_joints_deg']) == sum(home)

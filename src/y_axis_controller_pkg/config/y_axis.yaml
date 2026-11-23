@@ -1,0 +1,26 @@
+# ROS interfaces: m and s. Position comes from a single-channel SPEED estimate.
+serial_number: "747F540D5ED71B75"
+baudrate: 115200
+frame_id: y_stage_base
+joint_name: stage_y_joint
+control_rate_hz: 10.0
+goal_timeout_sec: 0.30
+goal_future_tolerance_sec: 0.05
+communication_timeout_sec: 0.50
+startup_timeout_sec: 3.0
+# Operator confirmed 2026-11-19: 450 mm stroke and the reference gearing.
+max_position_m: 0.450
+upper_margin_m: 0.010  # Input target upper bound = 440 mm; room for coasting.
+gear_module_mm: 2.0
+pinion_teeth: 15
+gear_ratio: 50.0
+motor_pulses_per_revolution: 12
+position_tolerance_m: 0.001
+stop_advance_m: 0.001  # Stop command before the target; must measure actual coast.
+stall_timeout_sec: 1.0
+settle_sec: 0.20
+reversal_rest_sec: 5.0  # Reference bench rest before opposite rotation; no queued goals.
+jog_duration_sec: 0.10
+jog_max_pulses: 12  # ~1.885 mm under confirmed conversion, plus actual coast.
+home_max_travel_m: 0.450
+sim_speed_m_s: 0.020  # Simulation only; actual speed is set at the driver.

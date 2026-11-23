@@ -9,6 +9,20 @@ from vision_pkg.modules.image_servo import ImageServo, resolve_weights, robust_d
 from arm_controller_pkg.modules.ik_solver_arm3 import InverseKinematicsSolver
 from arm_controller_pkg.modules.yaw_joint_limiter import joint_step
 
+
+def test_duplicate_instances_do_not_create_false_target_ambiguity():
+    from vision_pkg.modules.image_servo import deduplicate_masks
+    mask=np.zeros((80,80),bool);mask[20:60,20:60]=True
+    a=dict(box=[20,20,60,60],center=[40,40],mask=mask,confidence=.95,class_name='tomato',class_id=0)
+    b=dict(a,confidence=.8,center=[40.1,40.1],mask=mask.copy())
+    assert deduplicate_masks([b,a]) == [a]
+    # Adjacent fruit / different masks must still go through ambiguity checks.
+    shifted=np.zeros_like(mask);shifted[20:60,26:66]=True
+    c=dict(b,box=[26,20,66,60],mask=shifted)
+    assert len(deduplicate_masks([a,c]))==2
+    assert len(deduplicate_masks([a,dict(b,class_id=1,class_name='peduncLe')]))==2
+    assert len(deduplicate_masks([dict(a,mask=None),dict(b,mask=None)]))==2
+
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT/'src/vision_pkg/config/realtime_detector.yaml'
 CFG = dict(yaml.safe_load(CONFIG.read_text())['target'], target_pixel=None,

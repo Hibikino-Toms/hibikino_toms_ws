@@ -130,7 +130,7 @@ class AutomaticRailHomeTest(unittest.TestCase):
         self.make_node(calibrated=True)
         self.node._begin_motion(self.node.HARVEST_PITCH, {'pot2': 3150})
         self.assertEqual(self.node.state, self.node.HARVEST_EXTEND)
-        self.assertEqual(self.node.targets, {'enc4': -45})
+        self.assertEqual(self.node.targets, {'enc4': self.node.settings['harvest_pose']['enc4']})
 
     def test_arrival_callback_starts_rail_without_an_unused_pitch_setting(self):
         self.make_node(calibrated=True)
@@ -141,7 +141,7 @@ class AutomaticRailHomeTest(unittest.TestCase):
             state='HARVEST_HOLD', sequence=11, reason='approach_complete',
             hold_ready=True, stamp=self.node.get_clock().now().nanoseconds/1e9))))
         self.assertEqual(self.node.state, self.node.HARVEST_EXTEND)
-        self.assertEqual(self.node.targets, {'enc4': -45})
+        self.assertEqual(self.node.targets, {'enc4': self.node.settings['harvest_pose']['enc4']})
 
     def test_simulated_pulses_match_the_actual_firmware_direction(self):
         for pwm, expected_us in ((255, 1600), (-255, 1350), (0, 1500)):

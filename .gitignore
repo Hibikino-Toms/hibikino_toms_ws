@@ -3,3 +3,33 @@ install/
 log/
 src/vision_pkg/vision_pkg/result/
 module/weights/
+
+# Local build products and editor/interpreter caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.pio/
+*.orig
+
+# Model weights are distributed separately from the experiment source.
+*.pt
+*.onnx
+*.onnx.data
+/test/*.ts
+
+# Local measurements, recordings and generated experiment artifacts.
+*.db3
+*.mcap
+/rosbag2_*/
+/artifacts/
+/bench_results/
+/experiment_results/
+/experiment_maps/
+/test/bench_results/
+/patrol_validation_*/
+/patrol_hardware_validation_*/
+/tracking_stage_trials_*/
+/tracking_trials_*/
+src/**/validation/
+module/**/validation/

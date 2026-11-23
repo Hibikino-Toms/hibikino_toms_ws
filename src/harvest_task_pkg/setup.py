@@ -11,11 +11,13 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml', 'README_ipad_hand_only_ja.md']),
+        ('share/' + package_name, ['package.xml', 'README_ipad_hand_only_ja.md',
+                                  'README_patrol_approach_ja.md']),
         
         # ★ 以下を追記 (launchディレクトリ内の .launch.py ファイルを登録)
         (os.path.join('share', package_name, 'launch'), 
             glob(os.path.join('launch', '*.launch.py'))),
+        (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -26,6 +28,8 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            'patrol_supervisor = harvest_task_pkg.patrol_supervisor:main',
+            'patrol_keys = harvest_task_pkg.patrol_keys:main',
             'harvest_state_machine = harvest_task_pkg.harvest_state_machine:main',
             'harvest_state_machine_test = harvest_task_pkg.harvest_state_machine_test:main',
             'harvest_task_cart_state = harvest_task_pkg.harvest_task_cart_state:main',

@@ -42,6 +42,7 @@ class XYTracker(Node):
         self.declare_parameter("harvest_cycle_enabled", False)
         self.declare_parameter("require_ee_ready", False)
         self.declare_parameter("z_tracking_enabled", False)
+        self.declare_parameter('defer_hardware_open', False)
         self.declare_parameter("control_rate_hz", 10.0)
         self.declare_parameter("goal_topic", "/arm_xy/goal")
         self.declare_parameter("frame_id", "arm_base")
@@ -128,12 +129,17 @@ class XYTracker(Node):
         initial = [math.radians(v) for v in self.config.get("initial_joints_deg", [5, 170, -85])]
         if len(initial) != 3 or not all(math.isfinite(v) for v in initial):
             raise ValueError("initial_joints_deg must contain three finite values")
-        self.backend = (SimulatedMotorBackend(self.config.get("simulator", {}), initial)
+        make_backend = lambda: (SimulatedMotorBackend(self.config.get("simulator", {}), initial)
                         if backend_name == "sim" else DynamixelFiveMotorBackend(dxl)
                         if backend_name == "dynamixel" else CanMixedMotorBackend(
                             self.config.get("can_mixed_backend", {}), dxl,
                             np.radians(limits).tolist())
                         if backend_name == "can_mixed" else None)
+        if self.get_parameter('defer_hardware_open').value:
+            from .modules.lazy_backend import LazyBackend
+            self.backend = LazyBackend(make_backend)
+        else:
+            self.backend = make_backend()
         if self.backend is None:
             raise ValueError("backend must be sim, dynamixel, or can_mixed")
         self.z_enabled = bool(self.get_parameter('z_tracking_enabled').value)
@@ -141,7 +147,12 @@ class XYTracker(Node):
         self.z_hold_command = None
         if self.z_enabled:
             z_config = self.config.get('z_tracking', {})
-            z_backend = SimulatedZBackend(z_config) if backend_name == 'sim' else SerialZBackend(z_config)
+            make_z = lambda: SimulatedZBackend(z_config) if backend_name == 'sim' else SerialZBackend(z_config)
+            if self.get_parameter('defer_hardware_open').value:
+                from .modules.lazy_backend import LazyBackend
+                z_backend = LazyBackend(make_z)
+            else:
+                z_backend = make_z()
             self.z_control = PixelZTrackingCoordinator(z_config, z_backend)
             # Request once, even if the Pico already reports homed. The existing
             # coordinator waits for valid status and measured XY stop, then
@@ -420,6 +431,7 @@ class XYTracker(Node):
                        hold_ready=False if cycle is None else (
                            cycle.state in ('HARVEST_HOLD', 'RETURNED', 'CYCLE_READY') and cycle.hold_settled >= 3),
                        automatic_sequence=False if cycle is None else cycle.settings['automatic_sequence'],
+                       arrival_target=None if cycle is None else cycle.arrival_target,
                        reason="disabled" if cycle is None else cycle.reason,
                        stamp=self.get_clock().now().nanoseconds/1e9)
         self.harvest_state_pub.publish(String(data=json.dumps(payload)))
@@ -608,7 +620,7 @@ class XYTracker(Node):
                             f"Backend activation verified: {motor_ids}; startup_mode={self.startup_mode}")
                 else:
                     measured = self.backend.read_joints()
-                z_owns_xy = XYTracker.step_z_tracking(self, measured, tick_start)
+                z_owns_xy = self.step_z_tracking(measured, tick_start)
                 actual = self.solver.forward_kinematics(measured)
                 self.publish_actual(actual)
                 self.diag.update(actual_pose=actual.tolist(), measured_joints=list(measured))
