@@ -180,6 +180,8 @@ class _DynamixelQ3:
         except ImportError as exc:
             raise RuntimeError("q3 Dynamixel needs dynamixel-sdk and pyserial") from exc
         self.params = dict(params)
+        self.io_lock = threading.RLock()
+        self.grab_server = None
         self._comm_success = COMM_SUCCESS
         serial_number = str(params["U2D2_SERIAL_NUMBER"])
         device = next((p.device for p in list_ports.comports()
@@ -198,10 +200,26 @@ class _DynamixelQ3:
             raise ValueError("invalid q3 Dynamixel range/scale/timeout")
         self.port = PortHandler(device)
         self.packet = PacketHandler(float(params["PROTOCOL_VERSION"]))
+        import fcntl
+        import os
+        # Lock before opening the UART, so a competing CAN backend cannot even
+        # change the baudrate while another process owns q3 and the gripper.
+        lock_name = ''.join(c for c in serial_number if c.isalnum())
+        self._port_lock_fd = os.open('/tmp/toms_u2d2_'+lock_name+'.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self._port_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(self._port_lock_fd)
+            self._port_lock_fd = None
+            raise RuntimeError('U2D2 is already owned by another CAN/grab process') from exc
         if not self.port.openPort():
+            os.close(self._port_lock_fd)
+            self._port_lock_fd = None
             raise RuntimeError("could not open U2D2 port")
         if not self.port.setBaudRate(int(params["BAUDRATE"])):
             self.port.closePort()
+            os.close(self._port_lock_fd)
+            self._port_lock_fd = None
             raise RuntimeError("could not set U2D2 baudrate")
         if hasattr(self.port, "setPacketTimeoutMillis"):
             self.port.setPacketTimeoutMillis(timeout_ms)
@@ -211,23 +229,57 @@ class _DynamixelQ3:
             raise RuntimeError(f"DXL q3 {operation} failed: communication={result}, error={error}")
 
     def _read(self, address, length):
+        with self.io_lock:
+            return self._read_unlocked(address, length)
+
+    def _read_unlocked(self, address, length):
         if length == 1:
-            value, result, error = self.packet.read1ByteTxRx(self.port, self.motor_id, address)
+            read = self.packet.read1ByteTxRx
         elif length == 4:
-            value, result, error = self.packet.read4ByteTxRx(self.port, self.motor_id, address)
+            read = self.packet.read4ByteTxRx
         else:
             raise ValueError("unsupported Dynamixel register width")
-        self._check(result, error, f"read address {address}")
-        return value
+
+        # A single CRC/corrupt response is a transient bus error, not usable
+        # measurement data. Flush that damaged packet and retry the read with a
+        # new request. Only a fresh successful response is returned; repeated
+        # failures still propagate to the existing all-axis fault/hold path.
+        for attempt in range(3):
+            value, result, error = read(self.port, self.motor_id, address)
+            if result == self._comm_success and not error:
+                return value
+            if result == -3002 and not error and attempt < 2:
+                self.port.clearPort()
+                time.sleep(0.003)
+                continue
+            self._check(result, error, f"read address {address}")
+        raise RuntimeError(f"DXL q3 read address {address} failed after retries")
 
     def _write(self, address, value, length):
+        with self.io_lock:
+            return self._write_unlocked(address, value, length)
+
+    def _write_unlocked(self, address, value, length):
         if length == 1:
-            result, error = self.packet.write1ByteTxRx(self.port, self.motor_id, address, value)
+            write = self.packet.write1ByteTxRx
         elif length == 4:
-            result, error = self.packet.write4ByteTxRx(self.port, self.motor_id, address, value)
+            write = self.packet.write4ByteTxRx
         else:
             raise ValueError("unsupported Dynamixel register width")
-        self._check(result, error, f"write address {address}")
+        # Register writes here set an absolute value (not an increment). If the
+        # status packet alone is corrupted, resending this exact value is
+        # idempotent. A fresh success is required; persistent errors still
+        # trigger the existing fault/hold path.
+        for attempt in range(3):
+            result, error = write(self.port, self.motor_id, address, value)
+            if result == self._comm_success and not error:
+                return
+            if result == -3002 and not error and attempt < 2:
+                self.port.clearPort()
+                time.sleep(0.003)
+                continue
+            self._check(result, error, f"write address {address}")
+        raise RuntimeError(f"DXL q3 write address {address} failed after retries")
 
     def activate(self):
         p = self.params
@@ -302,6 +354,9 @@ class _DynamixelQ3:
             self._write(int(p["ADDR_TORQUE_ENABLE"]), 1, 1)
         if self._read(int(p["ADDR_TORQUE_ENABLE"]), 1) != 1:
             raise RuntimeError("DXL q3 torque enable did not verify")
+        if self.params.get('grab_socket'):
+            from ee_grab_pkg.transport import SharedDxlServer
+            self.grab_server = SharedDxlServer(self, self.params['grab_socket'])
         return self.motor_id
 
     def read_joint(self):
@@ -329,8 +384,14 @@ class _DynamixelQ3:
         self._write(int(self.params["ADDR_GOAL_POSITION"]), tick, 4)
 
     def close(self):
+        if self.grab_server is not None:
+            self.grab_server.close()
         if self.port.is_open:
             self.port.closePort()
+        if self._port_lock_fd is not None:
+            import os
+            os.close(self._port_lock_fd)
+            self._port_lock_fd = None
 
 
 class CanMixedMotorBackend:

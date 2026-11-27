@@ -18,7 +18,7 @@ def main(args=None):
     publisher=node.create_publisher(String,'/patrol/key',1)
     previous=termios.tcgetattr(sys.stdin)
     tty.setcbreak(sys.stdin.fileno())
-    print('s=start; c=return after approach complete; Space=stop; r=clear to idle; q=stop and quit',flush=True)
+    print('s=start; h=observe clicked fruit (5s/view); c=return after aim confirmed; b=return after no aim; Space=stop; r=clear; q=stop and quit',flush=True)
     try:
         while rclpy.ok():
             rclpy.spin_once(node,timeout_sec=.03)
@@ -28,7 +28,7 @@ def main(args=None):
                     publisher.publish(String(data=' '))
                     rclpy.spin_once(node,timeout_sec=.1)
                     break
-                if key.lower() in ('s','c','r') or key==' ':
+                if key.lower() in ('s','c','r','h','b') or key==' ':
                     publisher.publish(String(data=key.lower()))
     except KeyboardInterrupt:
         publisher.publish(String(data=' '))

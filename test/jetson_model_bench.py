@@ -30,6 +30,10 @@ python3 jetson_model_bench.py --yolo best.pt --yoloe yoloe-26s-seg.pt --sam3 sam
 # 只测 YOLOE
 python3 jetson_model_bench.py --yoloe yoloe-26s-seg.pt --prompt "tomato" --source realsense
 
+# YOLO：peduncLeだけ0.10、他クラスは0.25（クラス名の大小文字は無視）
+python3 jetson_model_bench.py --yolo yolo26l_tomato_bigsizev2-100.pt \
+    --source realsense --conf 0.25 --peduncle-conf 0.10
+
 # USB 相机 0，只测 TensorRT 引擎，评估 120 秒
 python3 jetson_model_bench.py --yolo best.engine --source 0 --duration 120
 
@@ -440,7 +444,21 @@ class YoloRunner:
         from ultralytics import YOLO
         self.name = os.path.basename(path)
         self.model = YOLO(path, task=args.task) if args.task else YOLO(path)
-        self.kw = dict(conf=args.conf, iou=args.iou, imgsz=args.imgsz, verbose=False)
+        self.base_conf = args.conf
+        self.peduncle_conf = getattr(args, 'peduncle_conf', None)
+        self.peduncle_ids = []
+        if self.peduncle_conf is not None:
+            names = self.model.names
+            items = names.items() if isinstance(names, dict) else enumerate(names)
+            self.peduncle_ids = [int(k) for k, name in items
+                                 if str(name).strip().lower() == "peduncle"]
+            if not self.peduncle_ids:
+                raise ValueError("--peduncle-conf: model has no peduncle class: " + str(names))
+            print(f"[YOLO] other classes conf={self.base_conf}; "
+                  f"peduncLe conf={self.peduncle_conf}, IDs={self.peduncle_ids}")
+        # Low-confidence stems must survive predict() before class filtering.
+        predict_conf = min(self.base_conf, self.peduncle_conf) if self.peduncle_conf is not None else self.base_conf
+        self.kw = dict(conf=predict_conf, iou=args.iou, imgsz=args.imgsz, verbose=False)
         if args.device:
             self.kw["device"] = args.device
         if args.half:
@@ -451,6 +469,13 @@ class YoloRunner:
     def infer(self, frame):
         t0 = time.perf_counter()
         r = self.model.predict(frame, **self.kw)[0]
+        if getattr(self, 'peduncle_conf', None) is not None and r.boxes is not None:
+            thresholds = torch.full_like(r.boxes.conf, self.base_conf)
+            for class_id in self.peduncle_ids:
+                thresholds[r.boxes.cls == class_id] = self.peduncle_conf
+            # Slice Results as a whole so boxes and segmentation masks keep
+            # identical indices, including an empty detection result.
+            r = r[r.boxes.conf >= thresholds]
         cuda_sync()
         ms = (time.perf_counter() - t0) * 1000.0
         detail = {f"yolo_{k}_ms": float(v) for k, v in (r.speed or {}).items()}
@@ -628,6 +653,9 @@ class EvalSession:
     def __init__(self, runner, load_info, warmup_s, duration_s):
         self.kind, self.name = runner.kind, runner.name
         self.load_info = load_info
+        self.confidence_thresholds = (dict(default=runner.base_conf,
+            peduncle=runner.peduncle_conf, prediction=runner.kw['conf'])
+            if runner.kind == 'yolo' else None)
         self.warmup_s, self.duration_s = warmup_s, duration_s
         self.t_create = time.time()
         self.state = "warmup"
@@ -763,7 +791,10 @@ def save_report(rep, sess, out_dir):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = os.path.join(out_dir, f"{stamp}_{sess.kind}_{os.path.splitext(sess.name)[0]}")
     with open(base + ".json", "w", encoding="utf-8") as f:
-        json.dump(rep, f, indent=2, ensure_ascii=False)
+        payload = dict(rep)
+        if sess.confidence_thresholds is not None:
+            payload['confidence_thresholds'] = sess.confidence_thresholds
+        json.dump(payload, f, indent=2, ensure_ascii=False)
     keys = sorted({k for fr in sess.frames for k in fr})
     with open(base + "_frames.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=keys)
@@ -857,6 +888,8 @@ def parse_args():
     p.add_argument("--no-loop", action="store_true", help="视频文件播完不循环")
     # YOLO 参数
     p.add_argument("--conf", type=float, default=0.25)
+    p.add_argument("--peduncle-conf", type=float, default=None,
+                   help="YOLO peduncle/peduncLeだけの信頼度しきい値。未指定なら--confと同じ")
     p.add_argument("--iou", type=float, default=0.45)
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--task", default=None, help="TensorRT 引擎需要时指定: segment / detect")
@@ -881,6 +914,10 @@ def parse_args():
     p.add_argument("--display-width", type=int, default=1280, help="显示窗口最大宽度")
     p.add_argument("--out", default="bench_results", help="结果保存目录")
     a = p.parse_args()
+    for name in ('conf', 'peduncle_conf'):
+        value = getattr(a, name)
+        if value is not None and not (np.isfinite(value) and 0.0 <= value <= 1.0):
+            p.error('--' + name.replace('_', '-') + ' must be between 0 and 1')
     if not any(getattr(a, k) for k in MODEL_ORDER):
         p.error("至少指定 --yolo / --yoloe / --sam3 之一")
     for k in MODEL_ORDER:

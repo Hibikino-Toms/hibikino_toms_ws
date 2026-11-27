@@ -12,6 +12,7 @@ from collections import deque
 import threading
 import time
 import sys
+import traceback
 from pathlib import Path
 
 import cv2
@@ -307,6 +308,16 @@ class RealtimeTomatoDetector(Node):
                 raise ValueError('Patrol requires Y stage tracking and exclusive mission ownership')
             from .modules.patrol_vision import PatrolVision
             self.mission = PatrolVision(self, self.get_parameter('mission_config').value)
+        # Optional read-only side channel: preserve sole D405/model ownership.
+        self.declare_parameter('publish_hook_observations', False)
+        self.declare_parameter('hook_peduncle_confidence', self.confidence)
+        self.hook_peduncle_confidence=float(self.get_parameter('hook_peduncle_confidence').value)
+        if not 0<self.hook_peduncle_confidence<=1:
+            raise ValueError('hook_peduncle_confidence must be in (0,1]')
+        self.hook_observations = None
+        if self.get_parameter('publish_hook_observations').value:
+            from .hook.io import ObservationPublisher
+            self.hook_observations = ObservationPublisher(self)
 
     def _load_detector(self, weights):
         model_type = str(self.detector_cfg.get('model_type', 'yolo')).lower()
@@ -713,14 +724,17 @@ class RealtimeTomatoDetector(Node):
             self.servo.depths.clear()
         if xy_only:
             self.xy_hold_pub.publish(Empty())
-        elif reason != 'approach_target_changed':
+        elif reason != 'approach_target_changed' or getattr(self, 'mission', None) is not None:
+            # The supervised path skips/reobserves an ambiguous target. Do not
+            # route that planner condition through the legacy all-axis stop.
             self.vision_hold_pub.publish(String(data=json.dumps(dict(
                 stamp=self.get_clock().now().nanoseconds/1e9, reason=reason))))
         else:
             self.hold_pub.publish(Empty())
         self.diag['reason'] = reason
         self.diag['hold_scope'] = 'xy_only' if xy_only else 'all_axes'
-        self.diag['hold_recoverable'] = not xy_only and reason != 'approach_target_changed'
+        self.diag['hold_recoverable'] = not xy_only and (
+            reason != 'approach_target_changed' or getattr(self, 'mission', None) is not None)
         # A single rejected frame can stop Z. The 5-second FPS summary cannot
         # explain that event, so record its reason and measurements at source.
         if reason != 'arm_not_ready' and not reason.startswith('harvest_'):
@@ -796,13 +810,28 @@ class RealtimeTomatoDetector(Node):
                 # clock. Physical camera with use_sim_time is unsupported.
                 stamp = color_frame.get_timestamp()/1000. + self.get_clock().now().nanoseconds/1e9-time.time()
                 result = self.model.predict(source=image, imgsz=self.image_size,
-                    conf=self.confidence, iou=self.iou, device=self.device, verbose=False)[0]
+                    conf=min(self.confidence,self.hook_peduncle_confidence) if self.hook_observations else self.confidence,
+                    iou=self.iou, device=self.device, verbose=False)[0]
+                if self.hook_observations and result.boxes is not None and self.hook_peduncle_confidence!=self.confidence:
+                    import torch
+                    thresholds=torch.full_like(result.boxes.conf,self.confidence)
+                    for ident,name in self.model.names.items():
+                        if str(name).casefold()=='peduncle':
+                            thresholds[result.boxes.cls==ident]=self.hook_peduncle_confidence
+                    result=result[result.boxes.conf>=thresholds]
                 display_detections = self._display_detections(result)
                 # Stems are visualization only. Never let them become XY/Z
                 # tracking targets or satisfy fruit arrival conditions.
                 detections = [det for det in display_detections
                               if det['class_name'].lower() == self.class_name.lower()]
             self._annotate_ripeness(image, display_detections)
+            if getattr(self, 'hook_observations', None) is not None and depth_image is not None:
+                try:
+                    self.hook_observations.publish(image,
+                        np.asarray(depth_image, dtype=np.float32)*self.depth_scale,
+                        self.color_intrinsics, float(stamp), display_detections, synthetic=self.synthetic)
+                except Exception as exc:
+                    self.get_logger().warning(f'Hook observation side channel failed: {exc}', throttle_duration_sec=5.)
             self.last_frame_time = time.monotonic()
             self.capture_stamp = float(stamp)
             now = self.get_clock().now().nanoseconds/1e9
@@ -954,10 +983,23 @@ class RealtimeTomatoDetector(Node):
             self.frame_count += 1
             self.rate_samples.append(time.monotonic()-cycle_start)
         except Exception as exc:
+            exception_traceback = traceback.format_exc()
             self._hold('camera_or_inference_error')
             self.diag['detail'] = str(exc)
             if time.monotonic()-self.last_cycle_error_log >= 5.:
-                self.get_logger().error(str(exc))
+                frame = locals().get('image')
+                depth_frame = locals().get('depth_image')
+                context = dict(
+                    exception_type=type(exc).__name__,
+                    exception=str(exc),
+                    frame_shape=None if frame is None else list(frame.shape),
+                    depth_shape=None if depth_frame is None else list(depth_frame.shape),
+                    diagnostics=self.diag,
+                )
+                self.get_logger().error(
+                    'Vision frame processing failed; all-axis hold requested.\n'
+                    + exception_traceback
+                    + '\ncycle_context=' + json.dumps(context, default=str))
                 self.last_cycle_error_log = time.monotonic()
             self._show_status(str(exc)[:160])
         finally:
@@ -1007,12 +1049,14 @@ class RealtimeTomatoDetector(Node):
             self.window_created = True
         if self.cut_scene is not None:
             self.cut_scene.draw(image)
+        if getattr(self,'mission',None) is not None:
+            self.mission.draw(image)
         cv2.imshow(self.window_name, image)
         key = cv2.waitKey(1) & 0xFF
         if key in (ord('q'), 27):
             rclpy.shutdown()
         elif getattr(self,'mission',None) is not None and key in (
-                ord('s'),ord('S'),ord('c'),ord('C'),ord('r'),ord('R'),ord(' ')):
+                ord('s'),ord('S'),ord('c'),ord('C'),ord('r'),ord('R'),ord('h'),ord('H'),ord('b'),ord('B'),ord(' ')):
             self.mission.key_pub.publish(String(data=chr(key).lower()))
         elif (self.cut_scene is not None and not self.config['cutting']['observation_only']
               and key in (ord(' '), ord('c'), ord('C'))):

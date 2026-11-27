@@ -29,7 +29,16 @@ __pycache__/
 /test/bench_results/
 /patrol_validation_*/
 /patrol_hardware_validation_*/
+/patrol_display_trials_*/
 /tracking_stage_trials_*/
 /tracking_trials_*/
 src/**/validation/
 module/**/validation/
+
+# Read-only hook RGB-D recordings and generated evaluation artifacts.
+/hook_trials_*/
+/recordings/
+/records/
+/test/recordings/
+
+/grab_trials_*/

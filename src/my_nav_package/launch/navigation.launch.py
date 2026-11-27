@@ -90,9 +90,10 @@ def generate_launch_description():
     return LaunchDescription([
         map_file_arg,
         params_file_arg,
-        pointcloud_to_laserscan_node, # 2Dスキャン変換ノードを起動
-        nav2_bringup_launch,
-        # tf_odom_to_base,
         tf_link_to_foot,
-        tf_base_to_livox
+        tf_base_to_livox,
+        pointcloud_to_laserscan_node,
+        # Nav2 lifecycle manages map_server/AMCL activation. No arbitrary
+        # sleep and no invented static map->odom; the operator sets initialpose.
+        nav2_bringup_launch,
     ])

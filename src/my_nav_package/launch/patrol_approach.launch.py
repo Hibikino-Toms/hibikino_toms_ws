@@ -44,10 +44,32 @@ def build(context):
     if backend not in ('sim','can_mixed','dynamixel') or mode not in ('stationary','navigation'):
         raise ValueError('invalid backend or mode')
     synthetic=boolean('synthetic_camera')
+    grab=boolean('grab_enabled')
+    hook=boolean('hook_observation_enabled')
+    if grab and hook:raise ValueError('select grab or hook observation for this launch')
+    hook_peduncle_confidence=robot['detector']['confidence']
+    if hook:
+        with Path(value('hook_config')).open(encoding='utf-8') as stream:
+            hook_cfg=yaml.load(stream,Loader=module.UniqueKeyLoader)
+        hook_peduncle_confidence=hook_cfg['detector']['peduncle_confidence']
     if synthetic and backend!='sim':
         raise ValueError('synthetic_camera is allowed only with backend sim')
     if mode=='navigation' and backend=='sim' and boolean('start_crawler'):
         raise ValueError('simulated arm cannot authorize a real crawler; set start_crawler:=false')
+    # Fail before ANY hardware node is spawned. A missing include discovered
+    # halfway through launch can otherwise leave camera/serial owners behind.
+    if mode=='navigation':
+        required=[]
+        nav_share=Path(get_package_share_directory('my_nav_package'))
+        if boolean('start_lidar'):
+            required += [nav_share/'launch/patrol_lidar.launch.py',Path(value('lidar_config'))]
+        if boolean('start_navigation'):
+            required += [nav_share/'launch/navigation.launch.py',Path(value('map')),Path(value('nav_params'))]
+        if boolean('start_rviz'):
+            required.append(Path(value('rviz_config')))
+        for path in required:
+            if not path.is_file():
+                raise FileNotFoundError(f'Patrol startup asset missing: {path}. Build my_nav_package and source install/setup.bash.')
     yaw=sum(cfg['mechanism']['exploration_joints_deg'])
     if abs(math.remainder(yaw-robot['target']['goal_yaw_deg'],360))>1e-3:
         raise ValueError('exploration joint sum and target.goal_yaw_deg must match; camera_reference_yaw is separate')
@@ -57,13 +79,32 @@ def build(context):
         defer_hardware_open=True,
         frame_id=robot['y_stage_tracking']['world_frame_id'],goal_topic='/patrol/unused_pose_goal')
     actions=[LogInfo(msg=f'Patrol config: {config}; tracking: {tracking}; mode={mode}; backend={backend}'),
-        Node(package='arm_controller_pkg',executable='arm_patrol_tracker',output='screen',parameters=[track]),
+        Node(package='arm_controller_pkg',executable='arm_grab_tracker' if grab else 'arm_patrol_tracker',output='screen',parameters=[track]),
         Node(package='vision_pkg',executable='vision_service_realtime',output='screen',parameters=[dict(
             config_file=str(tracking),mission_config=str(config),mission_enabled=True,
             synthetic_camera=synthetic,show_window=boolean('show_window'),y_stage_enabled=True,
-            z_tracking_enabled=True,harvest_cycle_enabled=False)]),
-        Node(package='harvest_task_pkg',executable='patrol_supervisor',output='screen',parameters=[dict(
-            config_file=str(config),mode=mode,backend=backend,keyboard=False,auto_start=boolean('auto_start'))])]
+            z_tracking_enabled=True,harvest_cycle_enabled=False,
+            hook_peduncle_confidence=float(hook_peduncle_confidence),
+            publish_hook_observations=grab or hook or boolean('publish_hook_observations'))]),
+        Node(package='vision_pkg' if grab else 'harvest_task_pkg',executable='grab_patrol_supervisor' if grab else 'patrol_supervisor',output='screen',parameters=[dict(
+            config_file=str(config),mode=mode,backend=backend,keyboard=False,auto_start=boolean('auto_start'),
+            hook_observation_enabled=hook)])]
+    if grab:
+        actions += [Node(package='ee_grab_pkg',executable='ee_grab',output='screen',parameters=[dict(
+            config_file=value('grab_ee_config'),backend='sim' if backend=='sim' else 'shared')]),
+            Node(package='vision_pkg',executable='grab_harvest',output='screen',parameters=[dict(
+                config_file=value('grab_config'),tracking_config=str(tracking),backend=backend,
+                fixed_frame=robot['y_stage_tracking']['world_frame_id'])]),
+            Node(package='vision_pkg',executable='grab_preview',output='screen',parameters=[dict(
+                config_file=value('grab_config'),fixed_frame=robot['y_stage_tracking']['world_frame_id'],
+                show_window=boolean('show_window'))])]
+    if hook:
+        if 'hook_observation' not in cfg:
+            raise ValueError('hook_observation_enabled needs hook_observation settings in mission YAML')
+        actions.append(Node(package='vision_pkg',executable='hook_observer',output='screen',parameters=[dict(
+            config_file=value('hook_config'),mission_config=str(config),source='ros',
+            fixed_frame=robot['y_stage_tracking']['world_frame_id'],camera_frame='d405_color_optical',
+            allow_camera_local=False,show_window=boolean('show_window'),use_detector=False)]))
     if mode=='navigation':
         if boolean('start_crawler'):
             # Instantiate transport only: existing crawler_control.launch.py
@@ -73,11 +114,19 @@ def build(context):
                 Node(package='crawler_robot_pkg',executable='crawler_controller_serial',output='screen')]
         if boolean('start_lidar'):
             actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
-                Path(get_package_share_directory('livox_ros_driver2'))/'launch/rviz_MID360_launch.py'))))
+                Path(get_package_share_directory('my_nav_package'))/'launch/patrol_lidar.launch.py')),
+                launch_arguments={'lidar_config':value('lidar_config')}.items()))
         if boolean('start_navigation'):
             actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
                 Path(get_package_share_directory('my_nav_package'))/'launch/navigation.launch.py')),
                 launch_arguments={'map':value('map'),'params_file':value('nav_params')}.items()))
+        if boolean('start_rviz'):
+            actions.append(Node(package='rviz2',executable='rviz2',name='patrol_rviz',output='screen',
+                arguments=['-d',value('rviz_config'),'-f',value('rviz_fixed_frame')],
+                parameters=[dict(use_sim_time=False)]))
+            actions.append(LogInfo(msg='RViz map uses Transient Local QoS (late join supported). '
+                'Set the real map pose with 2D Pose Estimate before s. '
+                'PointCloud2 needs AMCL map->odom; 2D Goal Pose registers /rviz_goal_pose only.'))
     return actions
 
 
@@ -85,9 +134,14 @@ def generate_launch_description():
     task=Path(get_package_share_directory('harvest_task_pkg'))
     vision=Path(get_package_share_directory('vision_pkg'))
     nav=Path(get_package_share_directory('my_nav_package'))
-    defaults=dict(config_file=str(task/'config/patrol_approach.yaml'),
+    defaults=dict(grab_enabled='false',grab_config=str(vision/'config/grab_harvest.yaml'),
+        grab_ee_config='',config_file=str(task/'config/patrol_approach.yaml'),
         tracking_config=str(vision/'config/vision_xy_tracking.yaml'),mode='stationary',backend='sim',
         synthetic_camera='true',show_window='false',auto_start='false',start_crawler='true',
+        publish_hook_observations='false',
+        hook_observation_enabled='true',hook_config=str(vision/'config/hook_observation.yaml'),
+        start_rviz='true',rviz_config=str(nav/'rviz/patrol_approach.rviz'),rviz_fixed_frame='map',
+        lidar_config=str(Path(get_package_share_directory('livox_ros_driver2'))/'config/MID360_config.json'),
         start_lidar='true',start_navigation='true',map=str(nav/'maps/maps.yaml'),
         nav_params=str(nav/'config/nav2_params.yaml'))
     return LaunchDescription([*[DeclareLaunchArgument(k,default_value=v) for k,v in defaults.items()],

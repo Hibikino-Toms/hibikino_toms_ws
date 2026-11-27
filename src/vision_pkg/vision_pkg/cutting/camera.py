@@ -34,15 +34,28 @@ class CameraModel(list):
     def project(self, point):
         # Invert SDK deprojection numerically; SDK forward projection does not
         # support inverse_brown_conrady in all librealsense versions.
-        ray = np.asarray(point[:2])/point[2]
+        point = np.asarray(point, dtype=float)
+        if point.shape[0] < 3 or not np.isfinite(point[:3]).all() or point[2] <= 0:
+            return np.full(2, np.nan)
+        ray = point[:2]/point[2]
         uv = ray*np.array(self[:2])+self[2:]
         if self.pinhole:
             return uv
         for _ in range(8):
-            residual = self.deproject(uv, 1.)[:2]-ray
+            base = self.deproject(uv, 1.)[:2]
+            if not np.isfinite(base).all():
+                return np.full(2, np.nan)
+            residual = base-ray
             if np.linalg.norm(residual*np.array(self[:2])) < .01:
                 break
-            jac = np.column_stack([(self.deproject(uv+delta, 1.)[:2]-self.deproject(uv, 1.)[:2])/.1
-                                   for delta in ([.1, 0.], [0., .1])])
-            uv -= np.linalg.solve(jac, residual)
+            shifted = [self.deproject(uv+delta, 1.)[:2] for delta in ([.1, 0.], [0., .1])]
+            if not all(np.isfinite(value).all() for value in shifted):
+                return np.full(2, np.nan)
+            jac = np.column_stack([(value-base)/.1 for value in shifted])
+            try:
+                uv -= np.linalg.solve(jac, residual)
+            except np.linalg.LinAlgError:
+                return np.full(2, np.nan)
+            if not np.isfinite(uv).all():
+                return np.full(2, np.nan)
         return uv

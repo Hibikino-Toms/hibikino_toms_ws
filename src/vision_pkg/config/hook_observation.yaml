@@ -1,0 +1,132 @@
+# Read-only observer: no motor publisher, serial port, or motion service client.
+version: 1
+frame_id: hook_map
+max_age_sec: 0.65  # Read-only display; still discard expired observations.
+max_pose_gap_sec: 0.08
+fusion_window_sec: 12.0
+max_views: 12
+stationary_translation_m: 0.002
+stationary_rotation_deg: 0.8
+stationary_frames: 3
+tracking:
+  gate_m: 0.035
+  ambiguity_m: 0.008
+  expiry_sec: 12.0
+  scene_motion_m: 0.012
+perception:
+  hsv_lower: [12, 40, 25]  # Include measured brown pedicels (e.g. H=18).
+  hsv_upper: [95, 255, 255]
+  fruit_body_enabled: true
+  fruit_body_opening_ratio: 0.22  # Fraction of largest inscribed body radius.
+  attachment_outside_px: 8.0  # Require measured continuation outside the body.
+  attachment_trace_m: 0.025   # Bound the local observed path; not an insertion amount.
+  attachment_max_paths: 24
+  attachment_score_margin: 0.15  # Similar alternatives remain ambiguous.
+  calyx_endpoint_advantage_ratio: 0.25
+  attachment_jump_m: 0.005  # Sudden root shift relative to the visible fruit surface.
+  attachment_reacquire_frames: 3
+  attachment_hint_max_age_sec: 1.0  # Reference only; every output needs current RGB-D support.
+  attachment_hint_gate_m: 0.004
+  attachment_reference_alpha: 0.35
+  branch_depth_gate_enabled: true
+  branch_depth_margin_m: 0.035  # Body depth p10..p90 plus this margin; never fill depth.
+  root_band_px: 5
+  roi_margin_px: 65
+  min_branch_pixels: 12
+  retained_distance_m: 0.0075  # Body/calyx attachment estimate; not fruit centre.
+  retained_range_m: [0.005, 0.010]
+  min_depth_samples: 10
+  depth_band_m: 0.004
+  depth_discontinuity_m: 0.008
+  line_residual_m: 0.004
+  axis_max_deviation_deg: 35.0  # Local fit spread, not a verified angular accuracy.
+  min_branch_length_m: 0.012
+  max_branch_length_m: 0.065
+  min_view_baseline_deg: 8.0
+  correspondence_gate_m: 0.005
+  branch_axis_agreement_deg: 35.0
+  min_independent_views: 2
+  fragment_fusion_enabled: true
+  curve_enabled: true
+  fragment_merge_m: 0.0015
+  fragment_edge_max_m: 0.003
+  fragment_tangent_gate_deg: 35.0
+  fragment_min_pixels: 3
+  fragment_max_nodes: 1800
+  fragment_max_paths: 64
+  local_axis_window_m: 0.008
+  curve_max_turn_deg: 65.0
+  curve_min_radius_m: 0.004
+hook:
+  outer_width_m: 0.027
+  opening_width_m: 0.020
+  insertion_m: 0.020
+  insertion_acceptance_m: [0.010, 0.030]
+  claw_thickness_m: 0.004
+  barb_tip_radius_m: 0.003
+  # x=opening width, y=stem axis, z=push. Photo is not a calibrated CAD model.
+  capture_width_m: 0.017  # Photo vertical, between claws (operator confirmed).
+  capture_depth_m: 0.020  # Photo horizontal, along insertion (operator confirmed).
+  opening_height_m: null
+  body_depth_m: null
+  barb_capture_interval_m: null
+  body_spheres_local_m: null
+  deployment_spheres_local_m: null
+  closed_spheres_local_m: null
+  shape_verified: false
+  position_uncertainty_m: 0.003   # TEST assumption, requires measurement.
+  depth_uncertainty_m: 0.003      # TEST assumption, requires measurement.
+  clearance_margin_m: 0.002
+  sweep_sample_m: 0.001
+  pull_distance_m: null          # Never copied from insertion_m.
+calibration:
+  camera_to_opening_optical_m: [0.0, 0.125, 0.150]
+  rail_axis_optical: [0.0, 0.0, 1.0]
+  rail_stroke_m: 0.120
+  rail_counts_per_m: -416.6666666667
+  rail_home_count: 0
+  roll_reference_count: 1900
+  # Operator: 1900 -> median 3250 = CCW 90 deg, camera looking at hook.
+  # Positive scalar rotation is about -optical Z (CCW in the camera image).
+  roll_radians_per_count: 0.001163552834663
+  roll_axis_optical: [0.0, 0.0, -1.0]
+  roll_calibration_source: operator_90deg_passive_POT1_20261124
+  roll_endpoint_count: 3250
+  roll_endpoint_range: [3216, 3273]
+  j3_to_camera_translation_m: [0.0, 0.0, 0.120]
+  # Translation is supplied; full rotational hand-eye calibration is pending.
+  j3_to_camera_matrix: null
+  camera_from_opening_rotation_at_roll_reference: null
+  hand_eye_verified: false
+  roll_verified: false
+  depth_error_verified: false
+views:
+  active_selection_enabled: true
+  visibility_sample_m: 0.002
+  visibility_obstacle_radius_m: 0.003
+  visibility_novelty_weight: 0.25
+  distance_m: 0.120
+  distance_range_m: [0.100, 0.200]
+  height_offsets_m: [0.080, 0.060, 0.100]
+  azimuths_deg: [0, -20, 20, -40, 40]
+  front_surface_range_m: [0.150, 0.200] # A guide, not a certified collision boundary.
+  detail_distance_range_m: [0.080, 0.140]
+  early_stop: true
+  pitch_available: false
+  stage_bounds_m: [0.0, 0.4398]
+  z_bounds_m: [0.005, 0.450]
+  joint_limits_deg: [[5, 175], [-30, 175], [-150, 120]]
+  links_m: [0.200, 0.180]
+  fixed_camera_rotation_at_yaw_zero: [[1, 0, 0], [0, 0, 1], [0, -1, 0]]
+detector:
+  weights: ../../../test/yolo26-200.pt
+  image_size: 640
+  confidence: 0.25
+  peduncle_confidence: 0.05
+  iou: 0.45
+  device: auto
+camera:
+  serial: '230322272057'
+  width: 640
+  height: 480
+  fps: 30

@@ -9,6 +9,10 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>nav2_bringup</exec_depend>
+  <exec_depend>pointcloud_to_laserscan</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
   <exec_depend>cart_controller_pkg</exec_depend>
   <exec_depend>livox_ros_driver2</exec_depend>
   <exec_depend>harvest_task_pkg</exec_depend>

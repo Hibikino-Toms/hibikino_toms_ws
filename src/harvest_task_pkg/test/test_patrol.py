@@ -88,15 +88,23 @@ def test_split_merge_and_ambiguous_crossing_hold():
 
 def test_edge_roi_confirmation_and_ripeness_selection():
     c=ClusterObserver(CFG['clusters'],640,480)
-    for k in range(20):
-        groups,_=c.update([fruit(10),fruit(320)],1+k*.1)
+    for k in range(26):
+        detections=[fruit(10)]
+        if k % 4 != 0:
+            detections.extend([
+                fruit(320,depth=.8),
+                dict(fruit(270,depth=.3),ripeness=dict(status='UNRIPE')),
+                dict(fruit(370,depth=None),ripeness=dict(status='UNRIPE')),
+            ])
+        groups,_=c.update(detections,1+k*.1,use_depth=False)
     memory=TargetMemory(CFG['memory'])
-    chosen=choose_group(groups,CFG['selection'],[319.5,239.5],640,480,3.,memory,[0,0,0],[0]*5)
+    chosen=choose_group(groups,CFG['selection'],[319.5,239.5],640,480,3.5,memory,[0,0,0],[0]*5)
     assert chosen['center'][0]==320
-    assert chosen['frames']>=6
+    assert chosen['ripe_fraction']==pytest.approx(1/3)
+    assert .60<=chosen['detection_fraction']<1.
     for g in groups:
         g['ripe_fraction']=0
-    assert choose_group(groups,dict(CFG['selection'],require_ripe=True),[320,240],640,480,3.,memory,[0]*3,[0]*5) is None
+    assert choose_group(groups,CFG['selection'],[320,240],640,480,3.5,memory,[0]*3,[0]*5) is None
 
 
 def test_arrival_requires_valid_depth_dwell_and_hysteresis():
@@ -240,6 +248,7 @@ def test_protocol_rejects_old_boot_old_cycle_and_expired_visual_commands():
     p.z_control=SimpleNamespace(cfg=dict(observation_timeout_sec=.3))
     p.last_visual_stamp=0.
     p.last_visual=None
+    p.motion_issue=None
     p.visual_callback(SimpleNamespace(data=json.dumps(dict(d,request=2,goal=[0,.5,1.57],z=None))))
     assert p.last_visual is None
     p.request=(d,time.monotonic()-2)
@@ -278,6 +287,7 @@ def test_supervisor_faults_keep_motion_gated_and_do_not_retry(case):
     p.mode='stationary'
     p.request_mode='APPROACH'
     p.pc=CFG['patrol']
+    p.rc=CFG['recovery']
     p.nc=CFG['navigation']
     p.cfg=CFG
     p.ros_time=lambda:10.
@@ -303,6 +313,7 @@ def test_operator_stop_during_approach_and_clear_are_separate_from_restart():
     p=PatrolSupervisor.__new__(PatrolSupervisor)
     p.state='APPROACH'
     p.pending_start=False
+    p.hook_enabled=False
     p.request_mode='APPROACH'
     p.request_id=10
     p.cycle=2
@@ -346,7 +357,8 @@ def test_status_during_slow_serial_read_preserves_measurement_and_original_stamp
     p=SimpleNamespace(boot_id='boot',owner='session',request=({'cycle':1},0),applied=('session',1,3),
         mode='EXPLORE',tracking_ready=True,arrived=False,stopped=True,activation_failed=False,
         measurement_stamp=1.,last_measured_q=[0.,0.,0.],control_busy=True,
-        diag=dict(reason='startup'),stage_goal_check=None,
+        diag=dict(reason='startup'),stage_goal_check=None,view_error=None,motion_issue=None,
+        stop_diagnostics=dict(ready=True),
         get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=int(2e9))),
         stage_position=lambda:0.,current_z=lambda:.005,
         solver=SimpleNamespace(forward_kinematics=lambda q:np.array([0,0,0])),
@@ -358,3 +370,16 @@ def test_status_during_slow_serial_read_preserves_measurement_and_original_stamp
     assert published[0]['joints']==[0,0,0]
     assert published[0]['exploration_ready']
     assert published[0]['measurement_stamp']==1. and published[0]['stamp']==2.
+
+
+def test_group_id_and_lock_survive_short_detection_gap():
+    observer=ClusterObserver(CFG['clusters'],640,480)
+    groups,_=observer.update([fruit(300)],1.)
+    group_id=groups[0]['id']
+    assert observer.update([],1.1)==([],None)
+    assert observer.lock(group_id)
+    groups,selected=observer.update([fruit(301)],1.2)
+    assert groups[0]['id']==group_id and selected['id']==group_id
+    assert observer.reason=='locked'
+    groups,selected=observer.update([fruit(500)],1.3)
+    assert selected is None and observer.reason=='locked_group_lost'

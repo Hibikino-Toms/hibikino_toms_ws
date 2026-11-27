@@ -1,0 +1,42 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ''
+  Global Options:
+    Fixed Frame: hook_map
+    Background Color: 35; 35; 35
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid (m)
+      Enabled: true
+      Cell Size: 0.05
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Observed surfaces (unknown remains unknown)
+      Enabled: true
+      Topic:
+        Value: /harvest_hook/cloud
+        Reliability Policy: Reliable
+      Size (m): 0.0015
+      Style: Points
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Hook hypotheses - NOT motor commands
+      Enabled: true
+      Marker Topic:
+        Value: /harvest_hook/markers
+    - Class: rviz_default_plugins/Image
+      Name: RGB branch annotations
+      Enabled: true
+      Topic:
+        Value: /harvest_hook/overlay
+        Reliability Policy: Reliable
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 0.75
+      Pitch: 0.4
+      Yaw: 4.7
+      Focal Point: {X: 0.0, Y: 0.4, Z: 0.2}
+Window Geometry:
+  Width: 1280
+  Height: 850

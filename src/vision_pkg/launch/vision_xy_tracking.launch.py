@@ -109,6 +109,7 @@ def nodes(context):
                               'y_stage_enabled': options['y_stage_enabled'],
                               'synthetic_camera': synthetic,
                               'harvest_cycle_enabled': options['harvest_cycle_enabled'],
+                              'publish_hook_observations': LaunchConfiguration('publish_hook_observations').perform(context).lower() == 'true',
                               'show_window': options['show_window']}])])
     return result
 
@@ -126,6 +127,8 @@ def generate_launch_description():
             description='Start EE lift/harvest/home/stow/Z-home cycle; c starts the next cycle'),
         DeclareLaunchArgument('synthetic_camera', default_value=''),
         DeclareLaunchArgument('show_window', default_value=''),
+        DeclareLaunchArgument('publish_hook_observations', default_value='false',
+            description='Publish aligned RGB-D/detections for the separate read-only hook observer'),
         DeclareLaunchArgument('y_stage_enabled', default_value='',
             description='Use Y stage for approach depth and simultaneous arm X/Z; EE cycle is omitted'),
         DeclareLaunchArgument('z_tracking_enabled', default_value='',

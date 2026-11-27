@@ -71,18 +71,15 @@ def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera):
         u,v=group['center']
         if (group['edge_clipped'] or group.get('merged') or
                 not left*width<=u<=right*width or not top*height<=v<=bottom*height or
-                now-group['first']<cfg['confirm_sec'] or group['frames']<cfg['confirm_frames'] or
-                cfg['require_ripe'] and group['ripe_fraction']<cfg['min_ripe_fraction']):
+                not group.get('detection_window_ready') or
+                group.get('detection_window_frames', 0)<cfg['detection_min_frames'] or
+                group.get('detection_fraction', 0)<cfg['detection_min_fraction'] or
+                cfg['require_ripe'] and group.get('ripe_fraction', 0)<=0):
             continue
         group=dict(group,normalized_center=[u/width,v/height])
         if memory.excluded(group,base,camera,now):
             continue
         distance=math.hypot((u-pixel[0])/width,(v-pixel[1])/height)
-        depth=group.get('depth_m')
-        # Coarse depth admissibility is not a full reachability/collision claim.
-        if depth is not None and not cfg['min_candidate_depth_m']<=depth<=cfg['max_candidate_depth_m']:
-            continue
         score=cfg['center_weight']*distance+cfg['confidence_weight']*(1-group['confidence'])
-        score+=cfg['provisional_penalty']*(group['grouping']=='provisional_visual_group')
         eligible.append((score,group))
     return None if not eligible else min(eligible,key=lambda item:item[0])[1]

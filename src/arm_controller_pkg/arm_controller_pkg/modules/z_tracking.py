@@ -81,7 +81,10 @@ class SerialZBackend:
         self.started = None
 
     def _write(self, line):
-        self.port.write((line+'\n').encode('ascii'))
+        try:
+            self.port.write((line+'\n').encode('ascii'))
+        except Exception as exc:
+            raise RuntimeError(f'Z serial write failed for {line.split(",", 1)[0]}: {exc}') from exc
 
     def tick(self, now):
         if self.started is None:
@@ -528,12 +531,16 @@ class PixelZTrackingCoordinator(ZTrackingCoordinator):
     def _begin_segment(self, now):
         direction = (1 if self.observation[0] > 0 else -1)*self.pixel_meta['direction_per_error']
         distance = self.cfg['step_m']
+        requested = round((self.state['position_m']+direction*distance)*1000)/1000
+        target = min(self.cfg['max_position_m'],max(self.cfg['min_position_m'],requested))
+        distance = abs(target-self.state['position_m'])
+        # A final partial step can reach the pixel band without crossing an
+        # operating limit. Reobserve there before declaring the error unreachable.
+        if distance < .0005:
+            self.fail('z_target_outside_configured_limits')
+            return
         if self.cycle_travel+distance > self.cfg['max_cycle_travel_m']+1e-9:
             self.fail('z_pixel_cycle_travel_limit')
-            return
-        target = round((self.state['position_m']+direction*distance)*1000)/1000
-        if not self.cfg['min_position_m'] <= target <= self.cfg['max_position_m']:
-            self.fail('z_target_outside_configured_limits')
             return
         self.target = target
         self.cycle_travel += abs(target-self.state['position_m'])

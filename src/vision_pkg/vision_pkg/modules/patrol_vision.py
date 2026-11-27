@@ -8,7 +8,7 @@ import numpy as np
 import cv2
 from std_msgs.msg import String
 from .cluster_observer import ClusterObserver
-from .image_servo import ImageServo
+from .image_servo import ImageServo, robust_depth_diagnostics
 
 
 class PatrolVision:
@@ -16,9 +16,22 @@ class PatrolVision:
         import yaml
         with open(path,encoding='utf-8') as stream:
             self.cfg=yaml.safe_load(stream)
+        # Patrol-only age allowance for the measured 5-6fps Jetson inference.
+        # Standalone realtime/legacy paths keep their original configuration.
+        recovery=self.cfg.get('recovery',{})
+        age=float(recovery.get('observation_max_age_sec',.4))
+        sync=float(recovery.get('pose_sync_tolerance_sec',.15))
+        if not math.isfinite(age) or not .05<=age<=.5 or not math.isfinite(sync) or not .02<=sync<=.25:
+            raise ValueError('invalid patrol observation timing bounds')
+        node.target_cfg['observation_max_age_sec']=age
+        node.target_cfg['pose_sync_tolerance_sec']=sync
+        node.actual_max_age=max(node.actual_max_age,age)
         self.node=node
         self.boot_id=uuid.uuid4().hex
-        self.observer=ClusterObserver(self.cfg['clusters'],node.width,node.height)
+        self.observer = ClusterObserver(
+            self.cfg['clusters'], node.width, node.height,
+            detection_window_sec=self.cfg['selection'].get('detection_window_sec', 2.0),
+        )
         self.command=None
         self.applied=None
         self.owner=None
@@ -32,13 +45,53 @@ class PatrolVision:
         self.goal_pub=node.create_publisher(String,'/patrol/visual_command',1)
         self.key_pub=node.create_publisher(String,'/patrol/key',1)
         self.command_sub=node.create_subscription(String,'/patrol/command',self.receive,1)
+        self.phase=None
+        self.state_sub=node.create_subscription(String,'/patrol/state',self.receive_state,1)
+
+    def receive_state(self,msg):
+        try:
+            state=json.loads(msg.data)
+            if -.05<=self.node.get_clock().now().nanoseconds/1e9-state['stamp']<=.5:
+                self.phase=(state,time.monotonic())
+        except (ValueError,KeyError,TypeError):
+            return
+
+    def draw(self,image):
+        if self.phase is None or time.monotonic()-self.phase[1]>.6:
+            return
+        s=self.phase[0]
+        if not s.get('hook_enabled'):
+            return
+        state=s['state']
+        if state=='RECOVERING':
+            r=s.get('recovery') or {}
+            label=f"RECOVERING: {r.get('reason','')} | {r.get('elapsed_sec',0):.1f}s | Space=stop"
+        elif state=='RECOVERY_REQUIRED':
+            label='RECOVERY NEEDS OPERATOR | r = clear to IDLE; s = explicit restart'
+        elif state=='HOLD':
+            label='HOLD: click fruit in Hook observation window; h = observe'
+        elif state=='HOOK_CONFIRMED':
+            label='AIM CONFIRMED (observation only) | c = RETURNING'
+        elif state=='HOOK_OBSERVING':
+            p=s.get('hook_progress') or {}
+            label=f"HOOK CAPTURE {s['hook_angle_deg']:+.0f}deg: {p.get('elapsed_sec',0):.1f}s samples={p.get('count',0)}"
+        elif state=='HOOK_MOVING':
+            label=f"HOOK VIEW {s['hook_angle_deg']:+.0f}deg | XY orbit; Y/Z held"
+        elif state=='HOOK_FAILED':
+            label='NO CONSISTENT AIM | b = return without aim | Space = stop'
+        else:
+            return
+        y=image.shape[0]-34
+        cv2.rectangle(image,(0,y),(image.shape[1],image.shape[0]),(20,20,20),-1)
+        cv2.putText(image,label,(5,y+22),cv2.FONT_HERSHEY_SIMPLEX,.44,
+            (0,255,0) if state=='HOOK_CONFIRMED' else (0,210,255),1)
 
     def receive(self,msg):
         try:
             d=json.loads(msg.data)
             now=self.node.get_clock().now().nanoseconds/1e9
             if (d['vision_boot']!=self.boot_id or not isinstance(d['session'],str)
-                    or not d['session'] or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP')
+                    or not d['session'] or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB')
                     or type(d['cycle']) is not int or type(d['request']) is not int
                     or d['cycle']<0 or d['request']<0
                     or not math.isfinite(d['stamp']) or not -.05<=now-d['stamp']<=.5):
@@ -88,9 +141,14 @@ class PatrolVision:
         if not fresh:
             self.selected=None
             return None
-        for d in detections:
-            d['depth_m']=node._depth_at(depth_image,*d['center'],d.get('mask')) if depth_image is not None else None
-        groups,selected=self.observer.update(detections,stamp)
+        use_depth = (self.observer.locked is not None and self.current is not None
+                     and self.current['mode'] in ('APPROACH', 'HOLD', 'VIEW', 'GRAB'))
+        if use_depth:
+            for d in detections:
+                d['depth_diagnostics'] = robust_depth_diagnostics(
+                    depth_image, d.get('mask'), d['center'], node.depth_scale, node.target_cfg)
+                d['depth_m'] = d['depth_diagnostics']['depth_m']
+        _, selected = self.observer.update(detections, stamp, use_depth=use_depth)
         self.selected=selected
         if selected is None:
             return None

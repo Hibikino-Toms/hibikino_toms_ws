@@ -369,9 +369,24 @@ ros2 launch my_nav_package patrol_approach.launch.py
 ros2 run harvest_task_pkg patrol_keys
 ```
 
-`c`は接近完了後の保持状態から探索姿勢へ戻す。Spaceで停止する。
+既定は到達後にHook observation画面で果実をクリックし、`h`で5秒観測。
+照準確定`HOOK_CONFIRMED`後の`c`で探索姿勢へ戻す。候補不成立時は+20°、−20°視点を試す。
+Spaceで停止。従来の到達後`c`だけの試験には`hook_observation_enabled:=false`を付ける。
 
 ---
 
 この文書更新では、既存コードの引数・設定・モデル配置を確認した。
 実機の確認結果は上記READMEに記載。今回の手順書作成に伴う実機の起動は行っていない。
+
+
+## 1果フック収穫の観測・進入候補表示（実機は動かさない）
+
+[専用手順書](src/vision_pkg/README_hook_observation_ja.md)。新規 `hook_observer` のみで、モーター制御は起動しません。D405を使う他のvisionを終了してから：
+
+```bash
+source ~/yolo26_env/bin/activate
+source ~/hibikino_toms_ws/install/setup.bash
+ros2 launch vision_pkg hook_observation.launch.py source:=camera
+```
+
+果実クリックで対象固定。`i` は20 mmマーカーのプレビューのみ。Spaceで観測停止、`r`で再開、`q`／Ctrl+Cで終了。未校正の場合は進入判定を保留します。この単独カメラ起動ではRVizのFixed Frameを `d405_color_optical` に自動設定します。

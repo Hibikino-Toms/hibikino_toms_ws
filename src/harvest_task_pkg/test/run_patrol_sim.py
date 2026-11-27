@@ -51,8 +51,9 @@ def main():
     log=(out/'closed_loop.log').open('w')
     command=['ros2','launch','my_nav_package','patrol_approach.launch.py',
         'mode:='+('navigation' if args.navigation else 'stationary'),
-        'start_crawler:=false','start_lidar:=false','start_navigation:=false',
+        'start_crawler:=false','start_lidar:=false','start_navigation:=false','start_rviz:=false',
         'backend:=sim','synthetic_camera:=true','show_window:=false',
+        'hook_observation_enabled:=false',  # Existing approach/return compatibility scenario.
         'auto_start:=false',f'config_file:={out/"mission.yaml"}',f'tracking_config:={out/"tracking.yaml"}']
     process=subprocess.Popen(command,cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
     rclpy.init()

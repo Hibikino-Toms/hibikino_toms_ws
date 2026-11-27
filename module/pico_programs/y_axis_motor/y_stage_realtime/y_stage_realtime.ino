@@ -12,13 +12,16 @@ constexpr int F_PIN=14, R_PIN=15, LIMIT_PIN=16, SPEED_PIN=17;
 constexpr long HARD_MAX_PULSES=2864; // floor(450 / (pi*2*15/(12*50))).
 constexpr unsigned long WATCHDOG_MS=250, GOAL_TIMEOUT_MS=300, REPORT_MS=50;
 constexpr unsigned long MAX_RUN_MS=10000, REVERSAL_MS=100;
+// Accumulate direction-unknown pulses until a verified home or explicit clear.
+// Do not reset at every motion/stop: that would hide accumulating position error.
+constexpr unsigned int UNCOMMANDED_PULSE_TOLERANCE=10;
 unsigned long reversalMs=5000; // Reference bench reversal rest, configured while disabled.
 enum Mode {IDLE, POSITION, JOG, HOME, STOPPING};
 Mode mode=IDLE;
 volatile long positionPulses=0;
 volatile unsigned long pulses=0, lastPulseAt=0;
 volatile int countDirection=0;
-volatile bool unexpectedPulse=false;
+volatile unsigned int uncommandedPulses=0;
 bool armed=false, homed=false, configured=false, limitActive=true, wasLimit=true;
 bool homeContact=false, goalValid=false, haveCompleted=false;
 long maxPulses=0, margin=0, tolerance=0, brakePulses=0, homeMax=0, jogMax=0;
@@ -36,8 +39,9 @@ bool discard=false;
 void countPulse(){
   ++pulses;lastPulseAt=millis();
   if(countDirection) positionPulses+=countDirection;
-  else unexpectedPulse=true;
+  else if(uncommandedPulses<=UNCOMMANDED_PULSE_TOLERANCE) ++uncommandedPulses;
 }
+unsigned int uncommandedPulseCount(){noInterrupts();unsigned int p=uncommandedPulses;interrupts();return p;}
 long position(){noInterrupts();long p=positionPulses;interrupts();return p;}
 unsigned long pulseCount(){noInterrupts();unsigned long p=pulses;interrupts();return p;}
 unsigned long pulseTime(){noInterrupts();unsigned long p=lastPulseAt;interrupts();return p;}
@@ -83,7 +87,7 @@ void readLimit(){
 void run(int direction,Mode next){
   if(outputDirection || mode==STOPPING)return;
   if(direction<0 && limitActive){replyError("LOWER_LIMIT");return;}
-  noInterrupts();countDirection=direction;unexpectedPulse=false;interrupts();
+  noInterrupts();countDirection=direction;interrupts();
   outputDirection=direction;mode=next;startedAt=millis();startCount=pulseCount();
   lastDirection=direction;
   digitalWrite(direction<0?F_PIN:R_PIN,HIGH);
@@ -98,6 +102,11 @@ void handle(char *line){
   lastHost=millis();
   if(!strcmp(line,"YINFO")){
     if(Serial.availableForWrite()>=12)Serial.println("YHELLO,1");
+    // Separate optional diagnostic keeps the existing 15-field YSTATE intact.
+    char diagnostic[48];
+    int n=snprintf(diagnostic,sizeof(diagnostic),"YNOISE,%u,%u\n",
+      uncommandedPulseCount(),UNCOMMANDED_PULSE_TOLERANCE);
+    if(n>0 && Serial.availableForWrite()>=n)Serial.write((const uint8_t*)diagnostic,n);
     report();return;
   }
   if(!strcmp(line,"YDISARM")){
@@ -108,6 +117,7 @@ void handle(char *line){
   }
   if(!strcmp(line,"YCLEAR")){
     if(mode!=IDLE || outputDirection){replyError("NOT_SETTLED");return;}
+    noInterrupts();uncommandedPulses=0;interrupts();
     fault="NONE";armed=false;goalValid=false;reason="FAULT_CLEARED_DISABLED";return;
   }
   if(!strcmp(line,"YARM")){
@@ -196,14 +206,15 @@ void loop(){
       if(homeContact){
         if(!limitActive)fail("HOME_SWITCH_RELEASED_BEFORE_SETTLE");
         else{
-          noInterrupts();positionPulses=0;unexpectedPulse=false;interrupts();
+          noInterrupts();positionPulses=0;uncommandedPulses=0;interrupts();
           homed=true;homeContact=false;reason="HOME_COMPLETE";
         }
       }
     }
     if(mode==STOPPING && millis()-stoppedAt>max(3000UL,3*settleMs))fail("FAILED_TO_STOP");
   }
-  if(mode==IDLE && unexpectedPulse){unexpectedPulse=false;fail("UNCOMMANDED_SPEED_PULSES");}
+  if(mode==IDLE && !strcmp(fault,"NONE") &&
+     uncommandedPulseCount()>UNCOMMANDED_PULSE_TOLERANCE)fail("UNCOMMANDED_SPEED_PULSES");
   if(armed && homed && goalValid && mode==IDLE && now-lastGoal<GOAL_TIMEOUT_MS &&
      (!haveCompleted || labs(target-completedGoal)>tolerance)){
     long error=target-position();

@@ -28,6 +28,7 @@ import yaml
 
 from .patrol_core import ArrivalGate, TargetMemory, choose_group
 from .patrol_settings import validate
+from .patrol_recovery import recovery_kind
 
 
 class PatrolSupervisor(Node):
@@ -38,6 +39,7 @@ class PatrolSupervisor(Node):
         self.declare_parameter('backend','sim')
         self.declare_parameter('keyboard',True)
         self.declare_parameter('auto_start',False)
+        self.declare_parameter('hook_observation_enabled',False)
         with open(self.get_parameter('config_file').value,encoding='utf-8') as stream:
             self.cfg=validate(yaml.safe_load(stream))
         self.mode=self.get_parameter('mode').value
@@ -46,12 +48,27 @@ class PatrolSupervisor(Node):
         self.sim=self.get_parameter('backend').value=='sim'
         self.nc=self.cfg['navigation']
         self.pc=self.cfg['patrol']
+        self.rc=self.cfg['recovery']
+        self.recovery=None
+        self.recovery_attempts={}
+        self.unreachable_since=None
+        self.hook_enabled=self.get_parameter('hook_observation_enabled').value
+        self.hook=None
+        self.hook_boot=None
+        self.hook_view_index=0
+        self.hook_view=None
+        self.hook_started_stamp=0.
+        self.hook_reference=None
+        self.hook_confirmed=None
         self.session=uuid.uuid4().hex
         self.cycle=0
         self.request_id=0
         self.state='IDLE'
         self.reason='start_required'
         self.started=time.monotonic()
+        self.exploration_not_ready_since=None
+        self.exploration_ready_since=None
+        self.exploration_correction_attempts=0
         self.request_mode='STOP'
         self.tracker=None
         self.scene=None
@@ -91,21 +108,57 @@ class PatrolSupervisor(Node):
         self.vel_sub=self.create_subscription(Twist,self.nc['input_velocity_topic'],self.velocity_callback,1)
         self.waypoint_sub=self.create_subscription(PoseStamped,'/rviz_goal_pose',self.waypoint_callback,10)
         self.key_sub=self.create_subscription(String,'/patrol/key',lambda m:self.key(m.data),1)
+        self.hook_sub=self.create_subscription(String,'/patrol/hook_state',self.hook_callback,1)
         self.service_handles=[self.create_service(Trigger,'/patrol/'+name,
             lambda req,res,name=name:self.service(name,res)) for name in
-            ('start','stop','continue','clear_fault','confirm_stationary')]
+            ('start','stop','continue','clear_fault','confirm_stationary','observe_hook','return_without_aim')]
         self.terminal=None
         if self.get_parameter('keyboard').value and sys.stdin.isatty():
             self.terminal=termios.tcgetattr(sys.stdin)
             tty.setcbreak(sys.stdin.fileno())
         self.timer=self.create_timer(1./self.pc['control_rate_hz'],self.tick)
         self.pending_start=bool(self.get_parameter('auto_start').value)
-        self.get_logger().info('s=start; c=return from completed hold; Space=stop; r=clear to idle. '
+        self.get_logger().info('s=start; h=observe clicked fruit; c=return after aim confirmation '
+            '(or approach hold when hook disabled); b=return after no aim; Space=stop; r=clear to idle. '
             'Use /patrol/key or Trigger services when launch stdin is unavailable. '
             'Interrupted patrol resumes the SAME saved Nav2 goal/index.')
 
     def ros_time(self):
         return self.get_clock().now().nanoseconds/1e9
+
+    def hook_callback(self,msg):
+        try:
+            d=json.loads(msg.data)
+            if (not self.valid_stamp(d['stamp'],.6) or d.get('session')!=self.session
+                    or d.get('cycle')!=self.cycle or d.get('request')!=self.request_id):
+                return
+            if self.state.startswith('HOOK_') and self.hook_boot and d['observer_boot']!=self.hook_boot:
+                self.fault('hook_observer_restarted')
+                return
+            if self.hook and d['stamp']<=self.hook[0]['stamp']:
+                return
+            self.hook=(d,time.monotonic())
+        except (ValueError,KeyError,TypeError):
+            return
+
+    def hook_fresh(self):
+        return (self.hook is not None and time.monotonic()-self.hook[1]<.6
+                and self.valid_stamp(self.hook[0]['stamp'],.6)
+                and self.hook[0]['request']==self.request_id)
+
+    def hook_capture(self):
+        self.hook_started_stamp=self.ros_time()
+        self.transition('HOOK_OBSERVING','capture five seconds after measured stop','HOLD')
+
+    def next_hook_view(self,reason):
+        self.report('hook_view_not_confirmed',reason)
+        self.hook_view_index+=1
+        hc=self.cfg['hook_observation']
+        if self.hook_view_index>=len(hc['angles_deg']) or self.hook_reference is None:
+            self.transition('HOOK_FAILED','no consistent aim; b returns without confirmation','HOLD')
+            return
+        self.hook_view=dict(self.hook_reference,angle_deg=hc['angles_deg'][self.hook_view_index])
+        self.transition('HOOK_MOVING','preflight orbit; Y/Z held; '+str(reason),'VIEW')
 
     def tracker_callback(self,msg):
         try:
@@ -202,9 +255,12 @@ class PatrolSupervisor(Node):
 
     def transition(self,state,reason,mode=None):
         self.state,self.reason,self.started=state,str(reason),time.monotonic()
+        self.exploration_not_ready_since=None
+        self.exploration_ready_since=None
         if mode is not None:
             self.request_mode=mode
         self.request_id+=1
+        self.unreachable_since=None
         self.get_logger().info(f'Patrol cycle={self.cycle} state={state}: {reason}')
 
     def report(self,result,detail):
@@ -221,6 +277,13 @@ class PatrolSupervisor(Node):
     def fault(self,reason):
         if self.state=='FAULT':
             return
+        reason=str(reason)
+        kind=recovery_kind(reason)
+        if (self.rc['enabled'] and kind is not None and self.state not in ('IDLE','STOPPED','RECOVERY_REQUIRED')
+                and self.tracker is not None and self.tracker[0].get('initialized')
+                and not self.tracker[0].get('fault')):
+            self.begin_recovery(reason,kind)
+            return
         if self.target is not None:
             base,camera=getattr(self,'selection_context',self.target_context())
             self.memory.remember(self.target,base,camera,self.ros_time(),'failed')
@@ -235,6 +298,108 @@ class PatrolSupervisor(Node):
         self.cancel_navigation()
         self.drive_pub.publish(Twist())
 
+    def scene_fresh(self):
+        return (self.fresh(self.scene) and
+            self.valid_stamp(self.scene[0].get('capture_stamp'),self.pc['camera_timeout_sec']))
+
+    def begin_recovery(self,reason,kind,resume_state=None,resume_mode=None):
+        if self.state=='RECOVERING':
+            return
+        original=resume_state or self.state
+        mode=resume_mode or self.request_mode
+        if kind=='realign' or original=='SETTLING':
+            original,mode='APPROACH','APPROACH'
+        if original=='HOOK_CONFIRMED':
+            original,mode='HOOK_OBSERVING','HOLD'
+        attempt=self.recovery_attempts.get(kind,0)+1
+        self.recovery_attempts[kind]=attempt
+        self.recovery=dict(kind=kind,reason=str(reason),attempt=attempt,
+            resume_state=original,resume_mode=mode,started=time.monotonic(),
+            fresh_since=None,last_capture=None,fresh_samples=0,phase='waiting_for_measured_stop')
+        self.hook_confirmed=None
+        self.transition('RECOVERING',str(reason)+'; hold, recheck and recover','HOLD')
+        self.cancel_navigation()
+        self.drive_pub.publish(Twist())
+        self.navigation_event('recovery_requested',kind=kind,reason=str(reason),attempt=attempt)
+        if attempt>self.rc['max_attempts']:
+            self.recovery_required('recovery_attempts_exhausted: '+kind)
+
+    def recovery_required(self,reason):
+        self.report('recovery_required',reason)
+        self.transition('RECOVERY_REQUIRED',reason+'; r clears, s explicitly restarts','HOLD')
+        self.cancel_navigation()
+        self.drive_pub.publish(Twist())
+
+    def abandon_target(self,reason):
+        if self.target is not None:
+            base,camera=getattr(self,'selection_context',self.target_context())
+            self.memory.remember(self.target,base,camera,self.ros_time(),'failed')
+        self.report('target_skipped',reason)
+        self.target=None
+        self.completion_snapshot=None
+        self.arrival.since=None
+        self.recovery=None
+        self.transition('RETURNING',reason+'; return and resume saved patrol goal','RETURN')
+
+    def step_recovery(self,now):
+        self.cancel_navigation()
+        r=self.recovery
+        if r is None:
+            self.recovery_required('missing_recovery_context')
+            return
+        elapsed=now-r['started']
+        if elapsed>=self.rc['wait_timeout_sec']:
+            self.recovery_required('recovery_wait_timeout: '+r['reason'])
+            return
+        measured=(self.expected_tracker('HOLD') and self.tracker[0].get('stopped')
+            and self.valid_stamp(self.tracker[0].get('measurement_stamp'),self.pc['status_timeout_sec'])
+            and self.base_stopped() and self.nav_idle())
+        if not measured:
+            r['fresh_since']=None
+            r['fresh_samples']=0
+            r['phase']='waiting_for_measured_stop'
+            if (elapsed>self.nc['stop_timeout_sec'] and not self.base_stopped() and
+                    self.odom is not None and now-self.odom[1]<=self.nc['odom_timeout_sec']):
+                self.fault('base_failed_to_stop_during_recovery')
+            return
+        r['phase']='waiting_for_fresh_observation'
+        if r['kind']=='abandon_target':
+            self.abandon_target(r['reason'])
+            return
+        # An identity loss or ambiguous split/merge must never select a neighbour.
+        needs_target=self.target is not None and r['resume_state'] in (
+            'STOPPING_BASE','APPROACH','SETTLING','HOLD')
+        locked=self.locked_observation() if needs_target else True
+        if needs_target and locked is None and elapsed>=self.rc['target_reacquire_sec']:
+            self.abandon_target('target_not_reidentified: '+r['reason'])
+            return
+        ready=(self.scene_fresh() and locked is not None and elapsed>=self.rc['retry_delay_sec'])
+        if r['kind']=='navigation':
+            ready=ready and self.nav_client is not None and self.nav_client.server_is_ready()
+        if r['resume_state'].startswith('HOOK_'):
+            ready=ready and self.hook_fresh()
+        if not ready:
+            r['fresh_since']=None
+            r['fresh_samples']=0
+            return
+        capture=self.scene[0]['capture_stamp']
+        if r['fresh_since'] is None:
+            r['fresh_since']=now
+        if capture!=r['last_capture']:
+            r['last_capture']=capture
+            r['fresh_samples']+=1
+        if now-r['fresh_since']<self.rc['stable_sec'] or r['fresh_samples']<self.rc['fresh_samples']:
+            return
+        state,mode=r['resume_state'],r['resume_mode']
+        self.navigation_event('recovery_complete',kind=r['kind'],attempt=r['attempt'])
+        self.recovery=None
+        self.last_target_seen=now
+        self.arrival.since=None
+        if state=='HOOK_OBSERVING':
+            self.hook_capture()  # Restart acquisition; never reuse an old confirmed aim.
+        else:
+            self.transition(state,'fresh observations and measured stop; resume '+state,mode)
+
     def service(self,name,res):
         if name=='confirm_stationary':
             self.stationary_confirmed=self.mode=='stationary'
@@ -243,26 +408,46 @@ class PatrolSupervisor(Node):
             ok=self.state=='IDLE'
             if ok:
                 self.pending_start=True
-        elif name=='continue':
-            ok=self.state=='HOLD'
+                self.exploration_correction_attempts=0
+                self.recovery_attempts={}
+                self.recovery=None
+        elif name=='observe_hook':
+            ok=(self.hook_enabled and self.state=='HOLD' and self.expected_tracker('HOLD')
+                and self.tracker[0]['stopped'] and self.base_stopped() and self.nav_idle()
+                and self.hook_fresh() and self.hook[0].get('selected_fruit_id') is not None
+                and self.hook[0].get('front_camera') is not None)
+            if ok:
+                d=self.hook[0]
+                self.hook_boot=d['observer_boot']
+                self.hook_reference=dict(centre_m=d['centre_m'],front_camera=d['front_camera'])
+                self.hook_view_index=0
+                self.hook_confirmed=None
+                self.hook_capture()
+        elif name in ('continue','return_without_aim'):
+            ok=(self.state=='HOOK_FAILED' if name=='return_without_aim' else
+                self.state==('HOOK_CONFIRMED' if self.hook_enabled else 'HOLD'))
             if ok:
                 # Remember the view from selection/exploration, so returning to
                 # that view does not select this same group immediately.
                 base,camera=self.selection_context
-                self.memory.remember(self.target,base,camera,self.ros_time(),'approach_checked')
-                self.report('approach_checked','operator c: return to exploration; no harvest performed')
+                self.memory.remember(self.target,base,camera,self.ros_time(),
+                    'failed' if self.state=='HOOK_FAILED' else 'approach_checked')
+                self.report('hook_aim_unconfirmed' if self.state=='HOOK_FAILED' else 'approach_checked',
+                    'return to exploration; no harvest performed; '+json.dumps(self.hook_confirmed))
                 self.transition('RETURNING','operator_continue','RETURN')
         elif name=='clear_fault':
-            ok=self.state in ('FAULT','STOPPED') and self.nav_idle() and self.base_stopped()
+            ok=self.state in ('FAULT','STOPPED','RECOVERY_REQUIRED') and self.nav_idle() and self.base_stopped()
             if ok and self.tracker and self.tracker[0].get('fault'):
                 ok=False
             if ok:
                 self.target=None
                 self.pending_start=False
+                self.recovery=None
                 self.transition('IDLE','cleared; explicit start required','STOP')
         else:
             ok=True
             self.pending_start=False
+            self.recovery=None
             self.report('interrupted','operator stop')
             if self.state!='FAULT':
                 self.transition('STOPPED','operator_stop','STOP')
@@ -271,10 +456,12 @@ class PatrolSupervisor(Node):
         res.success=ok
         res.message=('accepted; completion is reported on /patrol/state' if ok else
                      'rejected in current state; check stopped base, node faults and mode')
+        if not ok and name=='observe_hook':
+            res.message='h needs HOLD, a clicked fruit in the approached truss, fresh RGB-D/TF and measured stop; check /patrol/hook_state and /harvest_hook/diagnostics'
         return res
 
     def key(self,key):
-        name={'s':'start','c':'continue',' ':'stop','r':'clear_fault'}.get(key.lower())
+        name={'s':'start','c':'continue','h':'observe_hook','b':'return_without_aim',' ':'stop','r':'clear_fault'}.get(key.lower())
         if name:
             result=self.service(name,Trigger.Response())
             if not result.success:
@@ -357,6 +544,12 @@ class PatrolSupervisor(Node):
                 # the saved target and index for reissuing after return.
                 self.resume_goal=None
                 self.route_index=(self.route_index+1)%len(self.route)
+            elif status==GoalStatus.STATUS_CANCELED:
+                self.pending_start=False
+                self.recovery=None
+                self.report('interrupted','external_navigation_cancel')
+                self.transition('STOPPED','external_navigation_cancel; explicit restart required','STOP')
+                self.drive_pub.publish(Twist())
             else:
                 self.fault('navigation_aborted_or_external_cancel: '+str(status))
 
@@ -401,11 +594,26 @@ class PatrolSupervisor(Node):
         status=dict(stamp=self.ros_time(),session=self.session,cycle=self.cycle,request=self.request_id,
             state=self.state,reason=self.reason,mode=self.mode,command_mode=self.request_mode,
             target_id=None if self.target is None else self.target['id'],
+            hook_enabled=self.hook_enabled,hook_view_index=self.hook_view_index,
+            hook_angle_deg=(self.cfg['hook_observation']['angles_deg'][self.hook_view_index] if self.hook_enabled
+                            and self.hook_view_index<len(self.cfg['hook_observation']['angles_deg']) else 0),
+            hook_started_stamp=self.hook_started_stamp,hook_confirmed=self.hook_confirmed,
+            hook_progress=(None if not self.hook_fresh() else
+                {k:self.hook[0].get(k) for k in ('count','elapsed_sec','capture_started')}),
+            target_group=(None if self.scene is None else self.scene[0].get('selected')),
             route_index=self.route_index,route_length=len(self.route),resume_goal=self.resume_goal,
             navigation_idle=self.nav_idle(),base_stopped=self.base_stopped(),
             base_stop_source='operator_stationary_assumption' if self.mode=='stationary' and not self.sim
                 else 'simulation_stationary' if self.mode=='stationary' else 'fresh_wheel_odometry',
             mobility_permitted=permitted,
+            exploration_not_ready_sec=(0. if self.exploration_not_ready_since is None else
+                max(0.,now-self.exploration_not_ready_since)),
+            exploration_correction_attempts=self.exploration_correction_attempts,
+            recovery=(None if self.recovery is None else dict(
+                kind=self.recovery['kind'],reason=self.recovery['reason'],phase=self.recovery['phase'],
+                attempt=self.recovery['attempt'],elapsed_sec=max(0.,now-self.recovery['started']),
+                fresh_samples=self.recovery['fresh_samples'],resume_state=self.recovery['resume_state'])),
+            camera_fresh=self.scene_fresh(),
             tracker=None if self.tracker is None else self.tracker[0],
             observation=None if self.scene is None else {k:self.scene[0].get(k) for k in
                 ('association_reason','selected_id','pixel_error','depth_m','desired_distance_m','valid')},
@@ -416,7 +624,8 @@ class PatrolSupervisor(Node):
         self.command_pub.publish(String(data=json.dumps(dict(session=self.session,cycle=self.cycle,
             request=self.request_id,stamp=self.ros_time(),tracker_boot=self.tracker_boot,
             vision_boot=self.vision_boot,mode=self.request_mode,
-            target_id=None if self.target is None else self.target['id']),allow_nan=False)))
+            target_id=None if self.target is None else self.target['id'],
+            hook_view=self.hook_view if self.request_mode=='VIEW' else None),allow_nan=False)))
 
     def step(self,now):
         if self.pending_start and self.state=='IDLE':
@@ -439,19 +648,42 @@ class PatrolSupervisor(Node):
         if self.state in ('STOPPED','FAULT'):
             self.cancel_navigation()
             return
-        if self.state in ('PATROL','APPROACH','SETTLING','HOLD','RETURNING') and not self.valid_stamp(
+        if self.state=='RECOVERY_REQUIRED':
+            self.cancel_navigation()
+            if (now-self.started>self.nc['stop_timeout_sec'] and not self.base_stopped() and
+                    self.odom is not None and now-self.odom[1]<=self.nc['odom_timeout_sec']):
+                self.fault('base_failed_to_stop_during_recovery')
+            return
+        if self.state=='RECOVERING':
+            self.step_recovery(now)
+            return
+        if self.state.startswith('HOOK_') and (self.hook is None or
+                now-self.hook[1]>self.pc['status_timeout_sec']):
+            self.fault('hook_observer_heartbeat_stale')
+            return
+        if (self.state in ('PATROL','APPROACH','SETTLING','HOLD','RETURNING',
+                'STOPPING_FOR_POSTURE','RESTORING_EXPLORATION') or self.state.startswith('HOOK_')) and not self.valid_stamp(
                 self.tracker[0].get('measurement_stamp'),self.pc['status_timeout_sec']):
             self.fault('motor_measurement_stale')
             return
-        if not self.fresh(self.scene) or not self.valid_stamp(self.scene[0]['capture_stamp'],self.pc['camera_timeout_sec']):
+        # These motions use measured joints/limits and a predefined destination,
+        # not camera targets. Finish them under motor supervision, then wait for
+        # fresh images before patrol/approach. A camera loss must not interrupt
+        # homing and force a destructive initialization restart.
+        if not self.scene_fresh() and self.state not in (
+                'WAIT_BASE_STOP','INITIALIZING','RETURNING','RESTORING_EXPLORATION'):
             self.fault('camera_scene_stale')
             return
         if self.mode=='navigation' and self.state not in ('WAIT_BASE_STOP',) and (
                 self.odom is None or now-self.odom[1]>self.nc['odom_timeout_sec']):
             self.fault('wheel_odometry_stale')
             return
-        if self.mode=='navigation' and self.state in ('INITIALIZING','RETURNING','WAIT_ROUTE','HOLD') and not self.base_stopped():
+        if (self.state in ('INITIALIZING','RETURNING','WAIT_ROUTE','HOLD','RESTORING_EXPLORATION')
+                or self.state.startswith('HOOK_')) and not self.base_stopped():
             self.fault('base_moved_during_owned_mechanism_motion')
+            return
+        if self.state in ('APPROACH','SETTLING') and self.tracker[0].get('motion_issue'):
+            self.fault('nonfatal_motion_limit: '+self.tracker[0]['motion_issue'])
             return
         if self.state=='WAIT_BASE_STOP':
             if self.base_stopped() and self.nav_idle():
@@ -461,20 +693,79 @@ class PatrolSupervisor(Node):
         elif self.state in ('INITIALIZING','RETURNING'):
             if self.expected_tracker('RETURN') and self.tracker[0]['arrived'] and self.tracker[0]['stopped']:
                 self.target=None
-                self.transition('PATROL' if self.mode=='stationary' or self.route else 'WAIT_ROUTE',
-                    'exploration pose measured; saved patrol goal will resume','EXPLORE')
+                destination='PATROL' if self.mode=='stationary' or self.route else 'WAIT_ROUTE'
+                if not self.scene_fresh() and self.rc['enabled']:
+                    self.begin_recovery('camera_scene_stale','observation',destination,'EXPLORE')
+                elif not self.scene_fresh():
+                    self.fault('camera_scene_stale')
+                else:
+                    self.transition(destination,'exploration pose measured; saved patrol goal will resume','EXPLORE')
             elif now-self.started>self.cfg['mechanism']['initialization_timeout_sec']:
                 self.fault('exploration_motion_timeout')
+        elif self.state=='STOPPING_FOR_POSTURE':
+            # Keep the exact saved navigation goal/index. No correction motion
+            # is requested until cancellation completes and wheel odometry stops.
+            self.cancel_navigation()
+            if self.nav_idle() and self.base_stopped() and self.expected_tracker('EXPLORE'):
+                self.transition('RESTORING_EXPLORATION',
+                    'base stopped; correct measured exploration posture','RETURN')
+            elif now-self.started>self.nc['stop_timeout_sec']:
+                self.fault('exploration_correction_base_stop_timeout')
+        elif self.state=='RESTORING_EXPLORATION':
+            if (self.expected_tracker('RETURN') and self.tracker[0]['arrived']
+                    and self.tracker[0]['stopped'] and self.tracker[0].get('exploration_ready')):
+                self.navigation_event('posture_correction_complete',attempt=self.exploration_correction_attempts)
+                destination='PATROL' if self.mode=='stationary' or self.route else 'WAIT_ROUTE'
+                if not self.scene_fresh() and self.rc['enabled']:
+                    self.begin_recovery('camera_scene_stale','observation',destination,'EXPLORE')
+                elif not self.scene_fresh():
+                    self.fault('camera_scene_stale')
+                else:
+                    self.transition(destination,'exploration posture corrected; resume saved patrol goal','EXPLORE')
+            elif now-self.started>self.cfg['mechanism']['return_timeout_sec']:
+                self.fault('exploration_correction_motion_timeout')
         elif self.state=='WAIT_ROUTE':
             if self.route:
                 self.transition('PATROL','patrol route available','EXPLORE')
         elif self.state=='PATROL':
             if not self.expected_tracker('EXPLORE'):
+                self.exploration_not_ready_since=None
+                self.exploration_ready_since=None
                 return
             if not self.tracker[0].get('exploration_ready'):
-                if now-self.started>self.pc['settle_timeout_sec']:
+                self.exploration_ready_since=None
+                if self.exploration_not_ready_since is None:
+                    self.exploration_not_ready_since=now
+                    self.get_logger().warning('Exploration posture temporarily not ready; crawler output inhibited: '+
+                        json.dumps(self.tracker[0].get('exploration_check',{}),allow_nan=False))
+                elapsed=now-self.exploration_not_ready_since
+                # The velocity gate sends zero immediately. A short loss may
+                # recover by itself; sustained loss requests the existing bounded
+                # return trajectory, after a measured stop of the crawler.
+                if (self.pc['exploration_correction_enabled'] and
+                        elapsed>=self.pc['exploration_correction_confirm_sec']):
+                    if self.exploration_correction_attempts>=self.pc['exploration_correction_max_attempts']:
+                        self.recovery_required('exploration_correction_attempts_exhausted')
+                    else:
+                        self.exploration_correction_attempts+=1
+                        self.navigation_event('posture_correction_requested',
+                            attempt=self.exploration_correction_attempts,
+                            diagnostics=self.tracker[0].get('exploration_check',{}))
+                        self.transition('STOPPING_FOR_POSTURE',
+                            'preserve patrol goal and stop base before posture correction','EXPLORE')
+                        self.cancel_navigation()
+                elif not self.pc['exploration_correction_enabled'] and elapsed>=self.pc['settle_timeout_sec']:
+                    self.get_logger().error('Exploration readiness timeout: '+
+                        json.dumps(self.tracker[0].get('exploration_check',{}),allow_nan=False))
                     self.fault('exploration_posture_drift')
                 return
+            self.exploration_not_ready_since=None
+            if self.exploration_ready_since is None:
+                self.exploration_ready_since=now
+            if now-self.exploration_ready_since>=self.pc['settle_timeout_sec']:
+                # A new incident is allowed only after a continuous stable hold.
+                self.exploration_correction_attempts=0
+                self.recovery_attempts={}
             if self.mode=='navigation':
                 self.send_navigation()
                 if self.nav_send is not None and now-self.nav_sent_at>self.nc['goal_response_timeout_sec']:
@@ -528,8 +819,12 @@ class PatrolSupervisor(Node):
                 self.fault('vision_approach_fault: '+s['approach_fault'])
                 return
             if self.tracker[0].get('ik_status')=='unreachable':
-                self.fault('unreachable_arm_or_stage_goal')
+                if self.unreachable_since is None:
+                    self.unreachable_since=now
+                if now-self.unreachable_since>=self.rc['unreachable_confirm_sec']:
+                    self.fault('unreachable_arm_or_stage_goal')
                 return
+            self.unreachable_since=None
             if self.state=='APPROACH':
                 if now-self.started>self.pc['approach_timeout_sec']:
                     self.fault('approach_timeout')
@@ -547,12 +842,38 @@ class PatrolSupervisor(Node):
                         self.tracker[0]['yaw']-math.radians(sum(self.cfg['mechanism']['exploration_joints_deg'])),
                         2*math.pi))<=self.cfg['arrival']['yaw_rad']):
                     self.report('approach_complete','held with measured stop; awaiting c')
-                    self.transition('HOLD','approach_complete; c returns to saved patrol goal','HOLD')
+                    self.transition('HOLD','approach_complete; '+('click fruit then h for hook observation'
+                        if self.hook_enabled else 'c returns to saved patrol goal'),'HOLD')
                 if self.state=='SETTLING' and now-self.started>self.pc['settle_timeout_sec']:
                     self.fault('mechanism_failed_to_settle')
         elif self.state=='HOLD':
             if not self.base_stopped():
                 self.fault('base_moved_during_hold')
+        elif self.state=='HOOK_OBSERVING':
+            hc=self.cfg['hook_observation']
+            if self.hook_fresh():
+                d=self.hook[0]
+                if d.get('outcome'):
+                    if d['outcome'].get('accepted'):
+                        self.hook_confirmed=copy.deepcopy(d['outcome'])
+                        self.report('hook_aim_confirmed',json.dumps(self.hook_confirmed))
+                        self.transition('HOOK_CONFIRMED','AIM CONFIRMED (observation only); c returns','HOLD')
+                    else:
+                        self.next_hook_view(d['outcome']['reason'])
+                    return
+            if now-self.started>hc['capture_sec']+hc['capture_wait_timeout_sec']:
+                if not self.hook_fresh():
+                    self.fault('hook_observer_state_stale')
+                else:
+                    self.next_hook_view('capture_timeout_or_target_not_observed')
+        elif self.state=='HOOK_MOVING':
+            if self.expected_tracker('VIEW'):
+                if self.tracker[0].get('view_error'):
+                    self.next_hook_view(self.tracker[0]['view_error'])
+                elif self.tracker[0]['arrived'] and self.tracker[0]['stopped']:
+                    self.hook_capture()
+            if self.state=='HOOK_MOVING' and now-self.started>self.cfg['hook_observation']['view_timeout_sec']:
+                self.next_hook_view('hook_view_timeout')
 
     def destroy_node(self):
         if self.terminal is not None:

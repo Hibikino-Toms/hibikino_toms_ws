@@ -1,0 +1,23 @@
+# Raw Dynamixel degrees; geometric/ROS interfaces use m and rad.
+socket: /tmp/toms_grab_dxl.sock
+rate_hz: 10.0
+command_timeout_sec: 0.6
+move_timeout_sec: 120.0
+arrival_deg: 1.0
+stable_sec: 0.3
+speed_deg_s: 8.0
+acceleration_deg_s2: 20.0
+# Provisional current thresholds. Calibrate using dummy fruit before harvesting.
+force_calibration_valid: true
+contact_current_ma: 240.0  # Doubled contact/hold threshold; cap remains 350 mA.
+maximum_current_ma: 350.0
+maximum_current_duration_sec: 0.3
+contact_confirm_sec: 0.2
+stall_sec: 2.0
+roll_limits_deg: [90.0, 270.0]
+right_limits_deg: [90.0, 192.0]
+left_limits_deg: [168.0, 270.0]
+initial_deg: [180.0, 150.0, 210.0]
+closed_deg: [180.0, 192.0, 168.0]
+
+maximum_following_error_deg: 10.0

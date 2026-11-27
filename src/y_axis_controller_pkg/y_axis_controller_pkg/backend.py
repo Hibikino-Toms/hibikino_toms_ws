@@ -65,8 +65,11 @@ class SerialBackend:
             raise RuntimeError(f"Expected one Y Pico serial={cfg['serial_number']}, found {len(matches)}")
         if matches[0].product != 'Y_STAGE_V1':
             raise RuntimeError('Target is not Y_STAGE_V1 firmware; no port opened or motion sent')
+        # USB CDC can briefly stall while the Pico is servicing a long
+        # homing/telemetry cycle. 20ms was shorter than that observed jitter
+        # and caused a healthy Y link to latch the whole arm tracker.
         self.port = serial.Serial(matches[0].device, cfg['baudrate'], timeout=0,
-                                  write_timeout=.02, exclusive=True)
+                                  write_timeout=.10, exclusive=True)
         self.cfg, self.buffer = cfg, bytearray()
         self.verified = self.configured = self.config_sent = False
         self.state = None
@@ -78,7 +81,10 @@ class SerialBackend:
     def send(self, command):
         if command != 'YINFO' and not self.verified:
             raise RuntimeError('Y firmware handshake not complete')
-        self.port.write((command+'\n').encode('ascii'))
+        try:
+            self.port.write((command+'\n').encode('ascii'))
+        except Exception as exc:
+            raise RuntimeError(f'Y serial write failed for {command}: {exc}') from exc
 
     def tick(self, now):
         if now-self.last_query >= .09:

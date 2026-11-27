@@ -1,12 +1,49 @@
 # Configuration for patrol_approach.launch.py only. Positions: m, angles: rad
 # except exploration_joints_deg. No EE or cutting sequence is launched.
 config_schema: patrol_approach/v1
+
+# HOLD → fruit click → h → 0/+20/-20° observation → confirmed → c → RETURNING.
+# Distances m, angles deg only where named; no hook/EE motion in this phase.
+hook_observation:
+  capture_sec: 8.0
+  minimum_samples: 8
+  sample_interval_sec: 0.2
+  consensus_radius_m: 0.01
+  minimum_fraction: 0.70
+  # Fixed patrol view sequence: use current-frame branch evidence for each
+  # consensus window. Full fragment graph search is available standalone.
+  multiview_fragment_fusion: false
+  capture_wait_timeout_sec: 10.0
+  angles_deg: [0.0, 20.0, -20.0]
+  minimum_view_distance_m: 0.080
+  maximum_view_distance_m: 0.400
+  maximum_view_displacement_m: 0.200
+  camera_height_above_j3_m: 0.120
+  view_velocity_rad_s: 0.10
+  view_acceleration_rad_s2: 0.30
+  view_segment_min_sec: 0.30
+  view_timeout_sec: 90.0
+  record_directory: /home/ylab/hibikino_toms_ws/hook_trials_20261124/patrol_observations
 patrol:
   control_rate_hz: 10.0
   status_timeout_sec: 0.8
   camera_timeout_sec: 1.0
   approach_timeout_sec: 90.0
-  settle_timeout_sec: 8.0
+  settle_timeout_sec: 12.0  # Continuous stability reset / settling timeout; not total patrol time.
+  exploration_correction_enabled: true
+  exploration_correction_confirm_sec: 1.0  # Allow the 0.5s stop window after mode handover.
+  exploration_correction_max_attempts: 3  # Reset after settle_timeout_sec of continuous readiness.
+recovery:
+  enabled: true
+  wait_timeout_sec: 20.0
+  stable_sec: 0.6
+  fresh_samples: 3
+  target_reacquire_sec: 8.0
+  retry_delay_sec: 1.0
+  max_attempts: 3
+  observation_max_age_sec: 0.4  # Patrol-only allowance; never move on older observations.
+  pose_sync_tolerance_sec: 0.15
+  unreachable_confirm_sec: 1.0
 mechanism:
   # Current realtime initial posture. This file explicitly owns the exploration
   # posture; keep it aligned with tracking startup / target.goal_yaw_deg.
@@ -20,8 +57,9 @@ mechanism:
   joint_arrival_rad: 0.017453292519943295
   linear_arrival_m: 0.004
   stop_window_sec: 0.5
-  stop_joint_span_rad: 0.0035
-  stop_linear_span_m: 0.0015
+  stop_joint_span_rad: 0.007  # ~0.40deg span; q3 encoder quantization included.
+  stop_linear_span_m: 0.0025
+  stop_max_sample_gap_sec: 0.5
 navigation:
   action_name: /navigate_to_pose
   frame_id: map
@@ -34,27 +72,25 @@ navigation:
   stop_angular_rad_s: 0.01
   stop_confirm_sec: 0.5
   stop_timeout_sec: 12.0
-  server_wait_timeout_sec: 15.0
-  goal_response_timeout_sec: 3.0
-  feedback_timeout_sec: 3.0
+  server_wait_timeout_sec: 30.0
+  goal_response_timeout_sec: 5.0
+  feedback_timeout_sec: 6.0
   # Enter real map coordinates here or append PoseStamped via /rviz_goal_pose.
   # Cancellation preserves this waypoint/index; only Nav2 success advances it.
-  waypoints: []
+  waypoints:
+    - {x: 5.0, y: -0.45, yaw: 0.0}  # map [m], heading [rad]; Publish Point z is not yaw.
   # Example: [{x: 1.0, y: 0.0, yaw: 0.0}, {x: 0.0, y: 0.0, yaw: 3.14159}]
 selection:
   rate_hz: 1.0
   roi_ratio: [0.25, 0.15, 0.75, 0.85]  # left,top,right,bottom
-  confirm_sec: 0.8
-  confirm_frames: 6
-  observation_max_age_sec: 0.25
-  lost_timeout_sec: 1.5
-  min_candidate_depth_m: 0.07
-  max_candidate_depth_m: 0.55
+  detection_window_sec: 2.0  # Rolling capture-time window for the same group.
+  detection_min_frames: 6  # Minimum total processed images in the window.
+  detection_min_fraction: 0.60  # Fraction of images containing the group.
+  observation_max_age_sec: 0.4
+  lost_timeout_sec: 3.0
   center_weight: 1.0
   confidence_weight: 0.2
-  provisional_penalty: 0.1
-  require_ripe: false
-  min_ripe_fraction: 0.5
+  require_ripe: true  # At least one currently detected RIPE fruit in the group.
 clusters:
   min_confidence: 0.45
   # Acquisition remains strict. A locked target may use weaker observations
@@ -66,10 +102,10 @@ clusters:
   max_fruit_aspect: 2.0
   fruit_gate_px: 55.0
   association_ambiguity_px: 5.0
-  fruit_lost_sec: 1.5
+  fruit_lost_sec: 3.0
   group_distance_diameters: 1.8
   group_diameter_diameters: 3.2
-  depth_coherence_m: 0.07
+  depth_coherence_m: 0.07  # Applied after acquisition, from APPROACH onward.
   center_filter_alpha: 0.35
   max_center_step_px: 70.0
   edge_margin_px: 15.0

@@ -1,5 +1,6 @@
 """Fail at configuration load, before activating any actuator."""
 import math
+from .patrol_recovery import DEFAULTS
 
 
 def validate(cfg):
@@ -10,7 +11,47 @@ def validate(cfg):
             if isinstance(value,(int,float)) and not isinstance(value,bool):
                 if not math.isfinite(value) or value<0:
                     raise ValueError(section+'.'+name+' must be finite and nonnegative')
-    for section,key in [('patrol','control_rate_hz'),('selection','rate_hz'),('selection','confirm_frames'),
+    patrol=cfg['patrol']
+    patrol.setdefault('exploration_correction_enabled',True)
+    patrol.setdefault('exploration_correction_confirm_sec',1.0)
+    patrol.setdefault('exploration_correction_max_attempts',3)
+    if type(patrol['exploration_correction_enabled']) is not bool:
+        raise ValueError('exploration_correction_enabled must be boolean')
+    confirm=patrol['exploration_correction_confirm_sec']
+    if (isinstance(confirm,bool) or not isinstance(confirm,(int,float)) or not math.isfinite(confirm)
+            or not 0<confirm<=patrol['settle_timeout_sec']):
+        raise ValueError('exploration_correction_confirm_sec must be positive and <= settle_timeout_sec')
+    if type(patrol['exploration_correction_max_attempts']) is not int or patrol['exploration_correction_max_attempts']<1:
+        raise ValueError('exploration_correction_max_attempts must be an integer >=1')
+    recovery=cfg.setdefault('recovery',{})
+    if not isinstance(recovery,dict):
+        raise ValueError('recovery must be a mapping')
+    for key,default in DEFAULTS.items():
+        recovery.setdefault(key,default)
+        value=recovery[key]
+        if isinstance(default,bool):
+            if type(value) is not bool:
+                raise ValueError('recovery.'+key+' must be boolean')
+        elif (isinstance(value,bool) or not isinstance(value,(int,float)) or
+              not math.isfinite(value) or value<=0 or isinstance(default,int) and type(value) is not int):
+            raise ValueError('invalid recovery.'+key)
+    if (recovery['fresh_samples']<2 or recovery['max_attempts']>10 or
+            not 0.05<=recovery['observation_max_age_sec']<=0.5 or
+            not 0.02<=recovery['pose_sync_tolerance_sec']<=0.25 or
+            recovery['stable_sec']>=recovery['wait_timeout_sec'] or
+            recovery['target_reacquire_sec']>=recovery['wait_timeout_sec']):
+        raise ValueError('inconsistent recovery freshness, retry or timing bounds')
+    selection = cfg['selection']
+    for key, default in (('detection_window_sec', 2.0), ('detection_min_frames', 6),
+                         ('detection_min_fraction', 0.60)):
+        value = selection.setdefault(key, default)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError('selection.' + key + ' must be finite and positive')
+    if type(selection['detection_min_frames']) is not int or selection['detection_min_frames'] < 2:
+        raise ValueError('detection_min_frames must be an integer >=2')
+    if selection['detection_min_fraction'] > 1:
+        raise ValueError('detection_min_fraction must be within (0,1]')
+    for section,key in [('patrol','control_rate_hz'),('selection','rate_hz'),
                         ('mechanism','command_lease_sec'),('navigation','odom_timeout_sec')]:
         if cfg[section][key]<=0:
             raise ValueError(section+'.'+key+' must be positive')
@@ -20,12 +61,6 @@ def validate(cfg):
         for name,value in cfg[section].items():
             if isinstance(value,(int,float)) and not isinstance(value,bool) and name not in zero_allowed and value<=0:
                 raise ValueError(section+'.'+name+' must be positive')
-    if type(cfg['selection']['confirm_frames']) is not int or cfg['selection']['confirm_frames']<2:
-        raise ValueError('confirm_frames must be an integer >=2')
-    if not 0<=cfg['selection']['min_ripe_fraction']<=1:
-        raise ValueError('min_ripe_fraction must be within 0..1')
-    if not cfg['selection']['min_candidate_depth_m']<cfg['selection']['max_candidate_depth_m']:
-        raise ValueError('candidate depth range is empty')
     if not 0<cfg['clusters']['center_filter_alpha']<=1:
         raise ValueError('center_filter_alpha must be within (0,1]')
     if not 0<cfg['clusters'].get('tracking_min_confidence',cfg['clusters']['min_confidence'])<=cfg['clusters']['min_confidence']<=1:
@@ -57,4 +92,25 @@ def validate(cfg):
     for point in cfg.get('simulation',{}).get('targets_camera_m',[]):
         if len(point)!=3 or not all(math.isfinite(v) for v in point) or point[2]<=0:
             raise ValueError('simulation target must be a finite optical XYZ with positive depth')
+    hook=cfg.get('hook_observation')
+    if hook is not None:
+        if not isinstance(hook,dict):
+            raise ValueError('hook_observation must be a mapping')
+        for key in ('capture_sec','sample_interval_sec','consensus_radius_m','minimum_fraction',
+                    'capture_wait_timeout_sec','minimum_view_distance_m','maximum_view_distance_m',
+                    'maximum_view_displacement_m','camera_height_above_j3_m','view_velocity_rad_s','view_acceleration_rad_s2',
+                    'view_segment_min_sec','view_timeout_sec'):
+            if not isinstance(hook.get(key),(int,float)) or not math.isfinite(hook[key]) or hook[key]<=0:
+                raise ValueError('hook_observation.'+key+' must be finite and positive')
+        if type(hook.get('minimum_samples')) is not int or hook['minimum_samples']<3:
+            raise ValueError('hook minimum_samples must be an integer >=3')
+        if ((hook['minimum_samples']-1)*hook['sample_interval_sec']>=hook['capture_sec']
+                or hook['minimum_fraction']>1 or hook['minimum_view_distance_m']>=hook['maximum_view_distance_m']):
+            raise ValueError('inconsistent hook capture/consensus/range settings')
+        if hook.get('angles_deg') != [0.,20.,-20.]:
+            raise ValueError('hook observation sequence must be [0,20,-20] degrees')
+        if type(hook.get('multiview_fragment_fusion')) is not bool:
+            raise ValueError('hook multiview_fragment_fusion must be boolean')
+        if not isinstance(hook.get('record_directory'),str) or not hook['record_directory'].startswith('/'):
+            raise ValueError('hook record_directory must be an absolute path under the workspace')
     return cfg

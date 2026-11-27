@@ -23,6 +23,8 @@ setup(
     tests_require=['pytest'],
     entry_points={
     'console_scripts': [
+        'ee_grab_bus = arm_controller_pkg.grab_bus_node:main',
+            'arm_grab_tracker = arm_controller_pkg.arm_controller_grab_tracker:main',
             'arm_patrol_tracker = arm_controller_pkg.arm_controller_patrol_tracker:main',
         'can_joint_range_tool = arm_controller_pkg.can_joint_range_tool:main',
         'arm_controller = arm_controller_pkg.arm_controller:main', 

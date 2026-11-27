@@ -79,9 +79,9 @@ backend: sim
 initial_joints_deg: [9.38866738, 93.87929147, -38.57742594]
 startup:
   # Configured joint-space startup targets, not calibration references.
-  home_joints_deg: [10.0, 110.0, -30.0]
+  home_joints_deg: [10.0, 130.0, -50.0]
   # Configured demo yaw=90 deg; camera angular reference is a separate calibration.
-  demo_joints_deg: [10.0, 110.0, -30.0]
+  demo_joints_deg: [10.0, 130.0, -50.0]
   minimum_segment_duration_sec: 3.0
   segment_timeout_sec: 60.0
   arrival_tolerance_rad: 0.017453292519943295
@@ -135,8 +135,8 @@ ik_solver_params:
 # changing the first two actuators.
 joint_limits_deg:
   - [5.0, 175.0] #q1
-  - [-30.0, 175.0] #q2
-  - [-150.0, 120.0] #q3
+  - [-135.0, 135.0] #q2
+  - [-90.0, 90.0] #q3
 # q1/q2 CAN adapter through Arduino Uno R3. Assembly calibration measured
 # with base/q2/q3 axes collinear along +Y: q1=90 deg, q2=q3=0 deg.
 can_mixed_backend:
@@ -317,11 +317,15 @@ target:
     goal_horizon_sec: 0.25
     max_step_m: 0.015
     max_blind_travel_m: 0.20
-    max_blind_time_sec: 15.0
+    max_blind_time_sec: 30.0
     travel_deadband_m: 0.001
     depth_switch_max_m: 0.35
     depth_confirm_frames: 3
     depth_confirm_spread_m: 0.015
+    depth_confirm_window_sec: 0.5
+    depth_confirm_band_m: 0.010
+    depth_confirm_min_frames: 4
+    depth_confirm_min_support: 0.85
     depth_switch_hysteresis_m: 0.03
     depth_control_max_speed_m_s: 0.04
   stable_depth_frames: 6

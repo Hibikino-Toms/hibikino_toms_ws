@@ -11,13 +11,16 @@ from collections import deque
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from tf2_ros import TransformBroadcaster
+from scipy.spatial.transform import Rotation
 from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from std_msgs.msg import String, Float64MultiArray
 
 from .arm_controller_stage_tracker import StageTracker
 from .modules.joint_startup import JointStartup
 from .modules.stage_tracking import LateralArmPlanner, ConcurrentPixelZ, YStopFence
+from .modules.patrol_view import camera_pose, orbit
 
 
 class PatrolTracker(StageTracker):
@@ -28,7 +31,14 @@ class PatrolTracker(StageTracker):
         with open(self.get_parameter('mission_config').value,encoding='utf-8') as stream:
             self.mission_cfg=yaml.safe_load(stream)
         self.mc=self.mission_cfg['mechanism']
+        recovery=self.mission_cfg.get('recovery',{})
+        self.z_control.cfg['observation_timeout_sec']=max(self.z_control.cfg['observation_timeout_sec'],
+            recovery.get('observation_max_age_sec',0.4))
+        self.motion_issue=None
+        self.paused_z_budget=None
         self.boot_id=uuid.uuid4().hex
+        self.camera_tf=TransformBroadcaster(self)
+        self.view_error=None
         self.owner=None
         self.request=None
         self.applied=None
@@ -40,6 +50,7 @@ class PatrolTracker(StageTracker):
         self.return_stop_fence=None
         self.samples=deque()
         self.stopped=False
+        self.stop_diagnostics=dict(ready=False,blocking_conditions=['no_measurements'])
         self.arrived=False
         self.last_visual_stamp=0.
         self.last_visual=None
@@ -75,7 +86,7 @@ class PatrolTracker(StageTracker):
         try:
             d=json.loads(msg.data)
             now=self.get_clock().now().nanoseconds/1e9
-            if (d['tracker_boot']!=self.boot_id or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP')
+            if (d['tracker_boot']!=self.boot_id or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB')
                     or not isinstance(d['session'],str) or not d['session']
                     or type(d['cycle']) is not int or type(d['request']) is not int
                     or d['cycle']<0 or d['request']<0
@@ -88,7 +99,7 @@ class PatrolTracker(StageTracker):
                 if old and (d['request']<old[0]['request'] or d['cycle']<old[0]['cycle']
                             or d['stamp']<=old[0]['stamp']):
                     return
-                if old and d['request']==old[0]['request'] and any(d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','vision_boot')):
+                if old and d['request']==old[0]['request'] and any(d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','vision_boot','hook_view')):
                     return
                 self.owner=d['session']
                 self.request=(d,time.monotonic())
@@ -100,7 +111,7 @@ class PatrolTracker(StageTracker):
             d=json.loads(msg.data)
             now=self.get_clock().now().nanoseconds/1e9
             request=self.request
-            if (request is None or self.mode!='APPROACH' or request[0]['mode']!='APPROACH'
+            if (request is None or self.mode!='APPROACH' or self.motion_issue is not None or request[0]['mode']!='APPROACH'
                     or time.monotonic()-request[1]>self.mc['command_lease_sec']
                     or any(d.get(k)!=request[0].get(k) for k in ('session','cycle','request','target_id','vision_boot'))
                     or d['tracker_boot']!=self.boot_id or not math.isfinite(d['stamp'])
@@ -148,6 +159,11 @@ class PatrolTracker(StageTracker):
             super().xy_hold_callback(msg)
 
     def _enter(self,command):
+        previous_mode=self.mode
+        if previous_mode=='APPROACH' and self.z_control.cycle_started is not None:
+            self.paused_z_budget=dict(session=self.applied[0],cycle=self.applied[1],
+                travel=self.z_control.cycle_travel,track_id=self.z_control.active_track_id,
+                elapsed=max(0.,time.monotonic()-self.z_control.cycle_started))
         self.mode=command['mode']
         self.applied=(command['session'],command['cycle'],command['request'])
         self.latest=None
@@ -155,6 +171,11 @@ class PatrolTracker(StageTracker):
         self.last_visual_stamp=self.get_clock().now().nanoseconds/1e9
         self.hold_sent=False
         self.motion=None
+        self.view_error=None
+        self.stage_goal_check=None
+        if self.mode in ('RETURN','EXPLORE','VIEW'):
+            self.motion_issue=None
+            self.paused_z_budget=None
         self.arrived=False
         self.samples.clear()
         self.move_started=time.monotonic()
@@ -173,6 +194,18 @@ class PatrolTracker(StageTracker):
             self.z_control.state=old.state
             self.z_control.phase='IDLE'
             self.z_control.parallel_active=True
+            saved=self.paused_z_budget
+            if self.mode=='APPROACH' and saved is not None and (
+                    saved['session'],saved['cycle'])==(command['session'],command['cycle']):
+                # A pause must not replenish the Z travel/time allowance.
+                now=time.monotonic()
+                self.z_control.cycle_started=now-saved['elapsed']
+                self.z_control.cycle_travel=saved['travel']
+                self.z_control.active_track_id=saved['track_id']
+                self.z_control.phase='OBSERVATION_HOLD'
+                self.z_control.phase_started=now
+                self.z_control.observation_hold_started=now
+                self.z_control.epoch_ros=self.get_clock().now().nanoseconds/1e9
         if self.mode=='RETURN' and self.tracking_ready:
             self._prepare_return()
 
@@ -205,14 +238,35 @@ class PatrolTracker(StageTracker):
             self.samples.popleft()
         if len(self.samples)<3 or now-self.samples[0][0]<window*.9:
             self.stopped=False
+            self.stop_diagnostics=dict(ready=False,blocking_conditions=['collecting_stop_window'],
+                samples=len(self.samples),window_sec=now-self.samples[0][0])
             return
         values=np.array([p[1] for p in self.samples])
         gaps=np.diff([p[0] for p in self.samples])
         span=np.ptp(values,axis=0)
-        self.stopped=bool(gaps.max()<.3 and span[:3].max()<=self.mc['stop_joint_span_rad']
-            and span[3:].max()<=self.mc['stop_linear_span_m']
-            and self.y_control.state['phase']==0 and self.y_control.state['direction']==0
-            and not self.z_control.state['busy'])
+        blocking=[]
+        max_gap=self.mc.get('stop_max_sample_gap_sec',.3)
+        if gaps.max()>=max_gap:
+            blocking.append('measurement_gap')
+        for i in range(3):
+            if span[i]>self.mc['stop_joint_span_rad']:
+                blocking.append(f'q{i+1}_not_still')
+        for i,name in enumerate(('y','z'),3):
+            if span[i]>self.mc['stop_linear_span_m']:
+                blocking.append(name+'_not_still')
+        if self.y_control.state['phase']!=0 or self.y_control.state['direction']!=0:
+            blocking.append('y_not_idle')
+        if self.z_control.state['busy']:
+            blocking.append('z_busy')
+        self.stopped=not blocking
+        self.stop_diagnostics=dict(ready=self.stopped,blocking_conditions=blocking,
+            samples=len(self.samples),window_sec=now-self.samples[0][0],
+            max_measurement_gap_sec=float(gaps.max()),joint_span_rad=span[:3].tolist(),
+            max_measurement_gap_limit_sec=max_gap,
+            linear_span_m=span[3:].tolist(),joint_span_limit_rad=self.mc['stop_joint_span_rad'],
+            linear_span_limit_m=self.mc['stop_linear_span_m'],
+            y_phase=self.y_control.state['phase'],y_direction=self.y_control.state['direction'],
+            z_busy=bool(self.z_control.state['busy']))
 
     def _control_tick(self):
         if not hasattr(self,'boot_id'):
@@ -244,7 +298,7 @@ class PatrolTracker(StageTracker):
             if self.tracking_ready:
                 self._prepare_return()
             return
-        if self.mode=='APPROACH':
+        if self.mode=='APPROACH' and self.motion_issue is None:
             # During final depth-confirmed alignment, use a tighter Z band so
             # Y approach cannot enlarge a residual vertical error just below
             # the original 1/10 trigger and prevent arrival indefinitely.
@@ -298,7 +352,31 @@ class PatrolTracker(StageTracker):
             self.publish_actual(self.solver.forward_kinematics(q))
             self.joints_pub.publish(Float64MultiArray(data=list(q)))
             self._measure_stop(q,y,z,time.monotonic())
-            if self.mode=='RETURN':
+            if self.mode=='VIEW':
+                if self.motion is None and self.view_error is None:
+                    try:
+                        hc=self.mission_cfg['hook_observation']
+                        view=command['hook_view']
+                        waypoints=orbit(self.solver,q,y,z,self.config['target'],view['centre_m'],
+                            view['front_camera'],view['angle_deg'],hc)
+                        self.motion=JointStartup(waypoints,self.solver.limits,
+                            min(hc['view_velocity_rad_s'],self.get_parameter('max_joint_velocity_rad_s').value),
+                            min(hc['view_acceleration_rad_s2'],self.get_parameter('max_joint_acceleration_rad_s2').value),
+                            hc['view_segment_min_sec'],hc['view_timeout_sec'],self.mc['joint_arrival_rad'])
+                    except (ValueError,KeyError) as exc:
+                        self.view_error=str(exc)
+                if self.view_error:
+                    self._hold_planar(q,'hook_view_preflight_rejected')
+                else:
+                    if now-self.move_started>self.mission_cfg['hook_observation']['view_timeout_sec']:
+                        raise RuntimeError('hook view measured arrival timeout')
+                    if max(abs(np.asarray(self.last_command)-q))>self.get_parameter('max_following_error_rad').value:
+                        raise RuntimeError('hook view following error')
+                    cmd,done=self.motion.step(q,time.monotonic())
+                    self.send_command(cmd)
+                    self.last_command=list(cmd)
+                    self.arrived=bool(done and self.stopped)
+            elif self.mode=='RETURN':
                 if now-self.move_started>self.mc['return_timeout_sec']:
                     raise RuntimeError('exploration return timeout')
                 if self.motion is None:
@@ -326,6 +404,39 @@ class PatrolTracker(StageTracker):
         except Exception as exc:
             self._fault(str(exc))
 
+    def _fault(self,reason):
+        reason=str(reason)
+        # These are planning/observation budgets, not hardware limit violations.
+        # Hold them locally and let the supervisor skip the target or next view.
+        # Unknown reasons, feedback errors and all firmware/transport faults
+        # retain the inherited all-axis latch.
+        soft=('Z pixel cycle timeout','Z target identity changed',
+            'Z fault: z_pixel_cycle_travel_limit','Z fault: z_target_outside_configured_limits',
+            'Z fault: target_identity_changed_during_z','hook view measured arrival timeout')
+        enabled=self.mission_cfg.get('recovery',{}).get('enabled',True)
+        if (enabled and self.tracking_ready and reason in soft and
+                (self.mode=='APPROACH' or reason=='hook view measured arrival timeout' and self.mode=='VIEW')):
+            try:
+                self.latest=None
+                self.last_visual=None
+                self.y_control.hold(reason)
+                self.y_control.backend.send('YSTOP')
+                self.z_control.backend.stop()
+                measured=self.backend.read_joints()
+                self.send_command(measured)
+                self.last_command=list(measured)
+                self.last_velocity=[0.,0.,0.]
+                self.hold_sent=True
+                self.motion_issue=reason
+                if self.mode=='VIEW':
+                    self.view_error=reason
+                self.diag.update(reason='recoverable_motion_hold',measured_joints=list(measured),detail=reason)
+                self.get_logger().warning('Motion held for mission recovery: '+reason)
+                return
+            except Exception as exc:
+                reason='failed_to_hold_recoverable_motion: '+str(exc)
+        super()._fault(reason)
+
     def control_tick(self):
         self.control_busy=True
         try:
@@ -333,6 +444,20 @@ class PatrolTracker(StageTracker):
             if self.diag.get('measured_joints') is not None:
                 self.last_measured_q=list(self.diag['measured_joints'])
                 self.measurement_stamp=self.get_clock().now().nanoseconds/1e9
+                y,z=self.stage_position(),self.current_z()
+                if y is not None and z is not None:
+                    matrix=camera_pose(self.solver,self.last_measured_q,y,z,self.config['target'],
+                        self.mission_cfg.get('hook_observation',{}).get('camera_height_above_j3_m',.120))
+                    transform=TransformStamped()
+                    transform.header.stamp=self.get_clock().now().to_msg()
+                    transform.header.frame_id=self.get_parameter('frame_id').value
+                    transform.child_frame_id='d405_color_optical'
+                    t=transform.transform.translation
+                    t.x,t.y,t.z=map(float,matrix[:3,3])
+                    quat=Rotation.from_matrix(matrix[:3,:3]).as_quat()
+                    r=transform.transform.rotation
+                    r.x,r.y,r.z,r.w=map(float,quat)
+                    self.camera_tf.sendTransform(transform)
         finally:
             self.control_busy=False
         self.publish_mission_state()
@@ -354,13 +479,36 @@ class PatrolTracker(StageTracker):
             joints=q,y_m=y,z_m=z,
             yaw=None if q is None else float(self.solver.forward_kinematics(q)[2]),
             control_reason=self.diag.get('reason'),compute_sec=self.diag.get('compute_sec'),
-            ik_status=self.stage_goal_check,
+            ik_status=self.stage_goal_check,view_error=self.view_error,
+            motion_issue=self.motion_issue,
             homed_y=self.y_control.state is not None and self.y_control.state['homed'],
             homed_z=self.z_control.state is not None and self.z_control.state['homed'])
         payload['exploration_ready']=bool(q is not None and y is not None and self.tracking_ready and self.stopped
             and max(abs(np.asarray(q)-np.radians(self.mc['exploration_joints_deg'])))<=self.mc['joint_arrival_rad']
             and abs(y-self.mc['exploration_y_m'])<=self.mc['linear_arrival_m']
             and abs(z-self.mc['exploration_z_m'])<=self.mc['linear_arrival_m'])
+        joint_error=None if q is None else (np.asarray(q)-np.radians(self.mc['exploration_joints_deg'])).tolist()
+        y_error=None if y is None else float(y-self.mc['exploration_y_m'])
+        z_error=None if z is None else float(z-self.mc['exploration_z_m'])
+        blocking=[]
+        if not self.tracking_ready:
+            blocking.append('not_initialized')
+        if not self.stopped:
+            blocking.append('stop_not_confirmed')
+        if joint_error is None:
+            blocking.append('joint_measurement_missing')
+        else:
+            blocking.extend(f'q{i+1}_position' for i,e in enumerate(joint_error)
+                if abs(e)>self.mc['joint_arrival_rad'])
+        for name,error in (('y',y_error),('z',z_error)):
+            if error is None:
+                blocking.append(name+'_measurement_missing')
+            elif abs(error)>self.mc['linear_arrival_m']:
+                blocking.append(name+'_position')
+        payload['exploration_check']=dict(ready=payload['exploration_ready'],blocking_conditions=blocking,
+            joint_error_rad=joint_error,y_error_m=y_error,z_error_m=z_error,
+            joint_tolerance_rad=self.mc['joint_arrival_rad'],linear_tolerance_m=self.mc['linear_arrival_m'],
+            stop=self.stop_diagnostics)
         self.status_pub.publish(String(data=json.dumps(payload,allow_nan=False)))
 
 
