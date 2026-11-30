@@ -217,7 +217,7 @@ def test_one_count_cannot_cross_configured_limit(backend):
     assert torque_writes(backend) == []
 
 
-@pytest.mark.parametrize('tolerance', [-1, 2, 0.5, float('nan'), True, '1'])
+@pytest.mark.parametrize('tolerance', [-1, 4, 0.5, float('nan'), True, '1'])
 def test_invalid_tolerance_rejected_before_io(backend, tolerance):
     backend.params['startup_hold_tolerance_ticks'] = tolerance
     with pytest.raises(ValueError, match='startup_hold_tolerance_ticks'):

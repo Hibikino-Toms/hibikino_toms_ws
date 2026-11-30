@@ -36,10 +36,50 @@ class TargetMemory:
         self.items.append(dict(group=dict(group),base=base_pose,camera=camera_pose,
                                time=now,result=result))
 
+    def remember_metric(self, point_map, target_id, camera_name, now, result):
+        point = np.asarray(point_map, dtype=float)
+        if point.shape != (3,) or not np.isfinite(point).all():
+            return
+        camera_name = str(camera_name)
+        if target_id is not None:
+            self.items = [
+                item for item in self.items
+                if not (item.get('camera_name') == camera_name and item.get('target_id') == target_id)
+            ]
+        self.items.append(dict(metric_map=point.tolist(), target_id=target_id,
+                               camera_name=camera_name, time=now, result=result))
+
+    def matched_metric_groups(self, group_points, camera_name, now, radius_m):
+        """Match each remembered truss to at most one observed group."""
+        self.items = [m for m in self.items if now - m['time'] < self.cfg[
+            'visited_ttl_sec' if m['result'] == 'approach_checked' else 'failed_ttl_sec']]
+        valid_points = {}
+        for group_id, point in group_points.items():
+            point = np.asarray(point, dtype=float)
+            if point.shape == (3,) and np.isfinite(point).all():
+                valid_points[group_id] = point
+        matched_groups = set()
+        for item in self.items:
+            remembered = item.get('metric_map')
+            if remembered is None:
+                continue
+            candidates = []
+            for group_id, point in valid_points.items():
+                distance = float(np.linalg.norm(point - remembered))
+                if distance <= radius_m:
+                    same_id = (item.get('camera_name') == str(camera_name)
+                               and item.get('target_id') == group_id)
+                    candidates.append((distance, not same_id, group_id))
+            if candidates:
+                matched_groups.add(min(candidates)[2])
+        return matched_groups
+
     def excluded(self, group, base_pose, camera_pose, now):
         self.items=[m for m in self.items if now-m['time']<self.cfg[
             'visited_ttl_sec' if m['result']=='approach_checked' else 'failed_ttl_sec']]
         for item in self.items:
+            if item.get('metric_map') is not None:
+                continue
             if base_pose is None or item['base'] is None:
                 continue
             if np.linalg.norm(np.array(base_pose[:2])-item['base'][:2])>self.cfg['base_radius_m']:
@@ -64,7 +104,7 @@ class TargetMemory:
         return False
 
 
-def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera):
+def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *, require_metric=False):
     eligible=[]
     left,top,right,bottom=cfg['roi_ratio']
     for group in groups:
@@ -74,10 +114,11 @@ def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera):
                 not group.get('detection_window_ready') or
                 group.get('detection_window_frames', 0)<cfg['detection_min_frames'] or
                 group.get('detection_fraction', 0)<cfg['detection_min_fraction'] or
+                require_metric and group.get('center_tracking_m') is None or
                 cfg['require_ripe'] and group.get('ripe_fraction', 0)<=0):
             continue
         group=dict(group,normalized_center=[u/width,v/height])
-        if memory.excluded(group,base,camera,now):
+        if memory is not None and memory.excluded(group,base,camera,now):
             continue
         distance=math.hypot((u-pixel[0])/width,(v-pixel[1])/height)
         score=cfg['center_weight']*distance+cfg['confidence_weight']*(1-group['confidence'])

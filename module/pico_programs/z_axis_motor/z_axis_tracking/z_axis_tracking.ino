@@ -63,7 +63,7 @@ bool beginMove(long mm,float speedMmS,unsigned long id){
   if(moving()){reject("BUSY_NO_QUEUE");return false;}
   if(!homed){reject("NOT_HOMED");return false;}
   if(!powered){reject("POWER_OFF");return false;}
-  if(!isfinite(speedMmS)||speedMmS<=0.f||speedMmS>20.f||mm<0||mm>450){reject("RANGE_OR_SPEED");return false;}
+  if(!isfinite(speedMmS)||speedMmS<=0.f||speedMmS>50.f||mm<0||mm>450){reject("RANGE_OR_SPEED");return false;}
   if(mm*STEPS_PER_MM<positionSteps && limitActive()){reject("LIMIT_DOWN_BLOCKED");return false;}
   targetSteps=mm*STEPS_PER_MM;maxSpeed=speedMmS;speed=0.f;
   commandId=id;fault="NONE";motionStart=millis();lastStepUs=lastRampUs=micros();
@@ -74,7 +74,7 @@ bool beginMove(long mm,float speedMmS,unsigned long id){
 bool beginHome(unsigned long id,float homeSpeedMmS=5.f){
   if(moving()){reject("BUSY_NO_QUEUE");return false;}
   if(!powered){reject("POWER_OFF");return false;}
-  if(!isfinite(homeSpeedMmS)||homeSpeedMmS<0.5f||homeSpeedMmS>20.f){reject("HOME_SPEED_RANGE");return false;}
+  if(!isfinite(homeSpeedMmS)||homeSpeedMmS<0.5f||homeSpeedMmS>50.f){reject("HOME_SPEED_RANGE");return false;}
   homed=false;commandId=id;fault="NONE";speed=0.f;maxSpeed=homeSpeedMmS;
   homeTravel=0;motionStart=millis();lastStepUs=lastRampUs=micros();
   phase=limitActive()?HOME_RELEASE:HOME_SEEK;
@@ -172,7 +172,9 @@ void setup(){
   // Hold first, no automatic home, and never pulse on startup.
   digitalWrite(AWO,LOW);pinMode(AWO,OUTPUT);
   pinMode(LIMIT_PIN,INPUT_PULLUP);pulsesOff();
-  downMotor.setSpeed(1000);upMotor.setSpeed(1000);
+  // 500 steps/rev at 1500 rpm gives an 80 us library step interval, leaving
+  // the outer 200 steps/mm speed limiter able to command 50 mm/s (100 us).
+  downMotor.setSpeed(1500);upMotor.setSpeed(1500);
   Serial.begin(115200);
 }
 void loop(){

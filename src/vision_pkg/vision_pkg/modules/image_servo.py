@@ -72,7 +72,10 @@ class ImageServo:
         self.yaw = math.radians(float(cfg['goal_yaw_deg']))
         configured_pixel = cfg.get('target_pixel')
         if configured_pixel is None:
-            configured_pixel = [(width-1)/2., (height-1)/2.]
+            y_ratio = float(cfg.get('target_pixel_y_ratio', 0.5))
+            if not 0.0 <= y_ratio <= 1.0:
+                raise ValueError('target_pixel_y_ratio must be between 0 and 1')
+            configured_pixel = [(width-1)/2., (height-1)*y_ratio]
         self.pixel = np.asarray(configured_pixel, float)
         if self.pixel.shape != (2,) or not np.isfinite(self.pixel).all():
             raise ValueError('target_pixel must contain two finite pixel coordinates')

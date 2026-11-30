@@ -278,6 +278,7 @@ def test_supervisor_faults_keep_motion_gated_and_do_not_retry(case):
     import time
     from harvest_task_pkg.patrol_supervisor import PatrolSupervisor
     p=PatrolSupervisor.__new__(PatrolSupervisor)
+    p.scout_enabled=False
     p.pending_start=False
     p.state='APPROACH'
     p.target=None

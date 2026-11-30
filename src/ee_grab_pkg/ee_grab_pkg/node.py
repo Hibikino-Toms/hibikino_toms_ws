@@ -11,7 +11,7 @@ import rclpy
 from rclpy.node import Node
 from ament_index_python.packages import get_package_share_directory
 from std_msgs.msg import String
-from .transport import request
+from .transport import LIMITS, request
 
 
 class Gripper(Node):
@@ -25,12 +25,14 @@ class Gripper(Node):
         self.cfg = yaml.safe_load(
             Path(self.get_parameter("config_file").value).read_text()
         )
+        self.cfg.setdefault("grasp_stable_sec", self.cfg["stable_sec"])
         for key in (
             "rate_hz",
             "command_timeout_sec",
             "move_timeout_sec",
             "arrival_deg",
             "stable_sec",
+            "grasp_stable_sec",
             "speed_deg_s",
             "acceleration_deg_s2",
             "contact_current_ma",
@@ -45,6 +47,17 @@ class Gripper(Node):
             raise ValueError("invalid current thresholds")
         if self.cfg["speed_deg_s"] > 20:
             raise ValueError("EE velocity exceeds commissioning bound")
+        self.limits = np.asarray(
+            [self.cfg[k + "_limits_deg"] for k in ("roll", "right", "left")], float
+        )
+        hardware_limits = np.asarray(list(LIMITS.values()), float)
+        self.initial = np.asarray(self.cfg["initial_deg"], float)
+        if (self.limits.shape != (3, 2) or not np.isfinite(self.limits).all()
+                or np.any(self.limits[:, 0] >= self.limits[:, 1])
+                or np.any(self.limits[:, 0] < hardware_limits[:, 0])
+                or np.any(self.limits[:, 1] > hardware_limits[:, 1])
+                or not self.valid_goal(self.initial)):
+            raise ValueError("invalid EE limits or initial_deg")
         if self.get_parameter("backend").value not in ("sim", "shared"):
             raise ValueError("backend must be sim or shared")
         self.sim = self.get_parameter("backend").value == "sim"
@@ -57,7 +70,7 @@ class Gripper(Node):
         self.command = None
         self.token = None
         self.done = False
-        self.position = np.array(self.cfg["initial_deg"], float)
+        self.position = self.initial.copy()
         self.velocity = np.zeros(3)
         self.goal = self.position.copy()
         self.contact = np.zeros(3, bool)
@@ -87,9 +100,14 @@ class Gripper(Node):
             except (OSError, ValueError, RuntimeError) as exc:
                 self.fault = "stop communication failed: " + str(exc)
         self.enabled = False
+        self.done = False
         self.velocity[:] = 0
         self.command = None
         self.reason = reason
+
+    def valid_goal(self, goal):
+        return (goal.shape == (3,) and np.isfinite(goal).all()
+                and np.all(goal >= self.limits[:, 0]) and np.all(goal <= self.limits[:, 1]))
 
     def receive(self, msg):
         try:
@@ -113,7 +131,7 @@ class Gripper(Node):
                 return
             if self.fault:
                 return
-            if d["op"] not in ("enable", "move", "grasp") or not isinstance(
+            if d["op"] not in ("enable", "move", "grasp", "home") or not isinstance(
                 d["token"], str
             ):
                 raise ValueError("invalid gripper operation/token")
@@ -125,15 +143,7 @@ class Gripper(Node):
                 raise ValueError("operation changed for same token")
             if d["op"] in ("move", "grasp"):
                 goal = np.asarray(d["degrees"], float)
-                limits = np.array(
-                    [self.cfg[k + "_limits_deg"] for k in ("roll", "right", "left")]
-                )
-                if (
-                    goal.shape != (3,)
-                    or not np.isfinite(goal).all()
-                    or np.any(goal < limits[:, 0])
-                    or np.any(goal > limits[:, 1])
-                ):
+                if not self.valid_goal(goal):
                     raise ValueError("gripper target outside configured limits")
                 if (
                     d["op"] == "grasp"
@@ -175,34 +185,40 @@ class Gripper(Node):
                 self.measured_valid = True
                 self.measurement_stamp = self.get_clock().now().nanoseconds / 1e9
             if (
-                self.enabled
-                and self.command
+                self.command
                 and now - self.command[1] > self.cfg["command_timeout_sec"]
             ):
+                if self.command[0]["op"] == "home":
+                    raise RuntimeError("EE homing command lease expired")
                 self.stop("command_expired")
             if self.command:
                 d = self.command[0]
                 if d["op"] == "enable" and not self.enabled:
+                    if not self.measured_valid:
+                        raise RuntimeError("fresh EE position required before enabling")
+                    self.goal = self.position.copy()
                     if not self.sim:
-                        request(
+                        hold = request(
                             self.cfg["socket"],
                             "enable",
                             owner=self.owner,
                             current_cap_ma=self.cfg["maximum_current_ma"],
                             speed_deg_s=self.cfg["speed_deg_s"],
                         )
+                        self.goal = np.asarray(hold["degrees"], float)
                     self.enabled = True
-                    self.goal = self.position.copy()
                     self.done = True
                     self.reason = "enabled_at_measured_position"
                     # Enabling performs several synchronous U2D2 transactions.
                     # Start the command lease after that work finishes, so an
                     # immediately queued move is not rejected as expired.
-                    self.command = (d, time.monotonic())
+                    self.started = self.progress_time = time.monotonic()
+                    self.progress_position = self.position.copy()
+                    self.command = (d, self.started)
                 elif d["op"] != "enable":
                     if not self.enabled:
                         raise RuntimeError("gripper disabled")
-                    target = np.array(d["degrees"])
+                    target = self.initial.copy() if d["op"] == "home" else np.array(d["degrees"])
                     if d["op"] == "grasp":
                         for i in (1, 2):
                             touching = (
@@ -239,11 +255,15 @@ class Gripper(Node):
                         self.position = self.goal.copy()
                         if d["op"] == "grasp":
                             self.current = np.where(
-                                abs(target - self.position) < 2, 150.0, 0.0
+                                abs(target - self.position) < 2,
+                                self.cfg["contact_current_ma"] + 20.0,
+                                0.0,
                             )
                     arrived = bool(
                         np.all(abs(target - self.position) <= self.cfg["arrival_deg"])
                     )
+                    if d["op"] == "home":
+                        arrived = arrived and self.valid_goal(self.position)
                     if d["op"] == "grasp":
                         # A grasp attempt has two measured outcomes. Bilateral
                         # current contact is a grasp estimate; reaching the
@@ -259,9 +279,13 @@ class Gripper(Node):
                             or self.grasp_stalled
                         )
                     self.stable_since = (self.stable_since or now) if arrived else None
+                    stable_duration = (
+                        self.cfg["grasp_stable_sec"]
+                        if d["op"] == "grasp" else self.cfg["stable_sec"]
+                    )
                     self.done = bool(
                         self.stable_since
-                        and now - self.stable_since >= self.cfg["stable_sec"]
+                        and now - self.stable_since >= stable_duration
                     )
                     self.reason = (
                         "grasp_estimated"
@@ -269,7 +293,8 @@ class Gripper(Node):
                         and self.contact[1] and self.contact[2]
                         else "grasp_no_contact"
                         if self.done and d["op"] == "grasp"
-                        else "arrived" if self.done else "moving"
+                        else "arrived" if self.done
+                        else "homing" if d["op"] == "home" else "moving"
                     )
                     if (
                         not self.done
@@ -300,12 +325,18 @@ class Gripper(Node):
                         self.progress_position = self.position.copy()
                         self.progress_time = now
                 if self.enabled and not self.sim:
-                    request(
-                        self.cfg["socket"],
-                        "move",
-                        owner=self.owner,
-                        degrees=self.goal.tolist(),
-                    )
+                    if d["op"] == "enable":
+                        # The enable operation already seeded a measured hold.
+                        request(self.cfg["socket"], "keepalive", owner=self.owner)
+                    elif d["op"] == "home":
+                        accepted = request(
+                            self.cfg["socket"], "home_step", owner=self.owner,
+                            degrees=self.goal.tolist(), home_degrees=self.initial.tolist(),
+                        )
+                        self.goal = np.asarray(accepted["degrees"], float)
+                    else:
+                        request(self.cfg["socket"], "move", owner=self.owner,
+                                degrees=self.goal.tolist())
             high = bool(np.any(abs(self.current) > self.cfg["maximum_current_ma"]))
             self.overload_since = (self.overload_since or now) if high else None
             if (

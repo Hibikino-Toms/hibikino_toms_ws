@@ -115,7 +115,7 @@ views:
   pitch_available: false
   stage_bounds_m: [0.0, 0.4398]
   z_bounds_m: [0.005, 0.450]
-  joint_limits_deg: [[5, 175], [-30, 175], [-150, 120]]
+  joint_limits_deg: [[5, 175], [-30, 175], [-175, 175]]
   links_m: [0.200, 0.180]
   fixed_camera_rotation_at_yaw_zero: [[1, 0, 0], [0, 0, 1], [0, -1, 0]]
 detector:

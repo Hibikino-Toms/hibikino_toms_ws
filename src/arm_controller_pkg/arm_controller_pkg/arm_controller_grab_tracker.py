@@ -7,20 +7,28 @@ import rclpy
 from std_msgs.msg import String
 from .arm_controller_patrol_tracker import PatrolTracker
 from .modules.joint_startup import JointStartup
+from .modules.stage_tracking import YStopFence
 
 GRAB_Y_DRIFT_TOLERANCE_M = 0.010
 
 
 class GrabTracker(PatrolTracker):
+    def camera_tf_height(self):
+        # Use the signed mount offset in the effective tracking config.
+        return None
+
     def __init__(self):
         super().__init__()
         self.declare_parameter("grab_segment_timeout_sec", 120.0)
         self.grab_command = None
         self.grab_token = None
         self.grab_done = False
+        self.grab_phase = "IDLE"
         self.grab_error = None
         self.grab_y = None
         self.grab_y_motion_active = False
+        self.entry_z_y_stop_fence = None
+        self.entry_z_y_stop_confirmed = False
         self.grab_pub = self.create_publisher(String, "/grab/motion_state", 1)
         self.create_subscription(
             String, "/grab/motion", self.receive_grab, 1, callback_group=self.goal_group
@@ -58,7 +66,7 @@ class GrabTracker(PatrolTracker):
                 raise ValueError("near-harvest Z target outside limits")
             if "y_m" in d:
                 y = float(d["y_m"])
-                if d.get("purpose") not in ("retreat", "restore", "release") or not np.isfinite(y) or not (
+                if d.get("purpose") not in ("retreat", "retreat_q1", "restore", "release") or not np.isfinite(y) or not (
                     0.0 <= y <= self.stage_cfg["goal_max_m"]
                 ):
                     raise ValueError("invalid near-harvest Y target")
@@ -129,16 +137,23 @@ class GrabTracker(PatrolTracker):
                 segment_timeout = self.get_parameter("grab_segment_timeout_sec").value
                 if d["token"] != self.grab_token:
                     target = np.asarray(d["joints"])
-                    # The configured release yaw is a single endpoint move;
-                    # allow its larger angular delta while retaining the
-                    # joint limits, following-error check, and segment timeout.
-                    long_segment = d.get("purpose") in ("retreat", "restore", "release")
-                    if ((not long_segment and max(abs(target - q)) > 0.35)
-                            or (not long_segment and abs(d["z_m"] - z) > 0.03)):
+                    # Planned entry includes a Z alignment that can span more
+                    # than 30 mm. The absolute axis limits, bounded speeds,
+                    # following-error check and deadline still apply.
+                    planned_segment = d.get("purpose") in (
+                        "entry", "entry_z", "entry_xy", "entry_retrace",
+                        "retreat", "retreat_q1", "restore", "release"
+                    )
+                    if not planned_segment and (max(abs(target - q)) > 0.35 or abs(d["z_m"] - z) > 0.03):
                         raise ValueError("near-harvest segment exceeds 20deg/30mm")
                     self.grab_token = d["token"]
                     self.grab_done = False
                     self.hold_sent = False
+                    self.entry_z_y_stop_fence = None
+                    self.entry_z_y_stop_confirmed = False
+                    self.grab_phase = (
+                        "Z_MOVING" if d.get("purpose") == "entry_z" else "XY_MOVING"
+                    )
                     self.motion = JointStartup(
                         [target.tolist()],
                         self.solver.limits,
@@ -158,12 +173,52 @@ class GrabTracker(PatrolTracker):
                 if "y_m" not in d and abs(y - self.grab_y) > GRAB_Y_DRIFT_TOLERANCE_M:
                     raise RuntimeError("Y moved outside the near-harvest retreat")
                 y_moving = self.y_control.state["direction"] != 0 or self.y_control.state["phase"] != 0
-                if "y_m" in d and (abs(target_y - y) > y_tolerance or y_moving):
+                z_unsettled = self.z_control.state["busy"] or abs(z - d["z_m"]) > 0.002
+                entry_z_waiting_for_y = False
+                if d.get("purpose") == "entry_z" and not self.entry_z_y_stop_confirmed:
+                    if self.entry_z_y_stop_fence is None:
+                        had_active_goal = self.y_control.goal_active
+                        if y_moving or had_active_goal:
+                            before_stop = self.y_control.state
+                            self.y_control.hold("grab_entry_z_wait_for_y_stop")
+                            if not had_active_goal:
+                                self.y_control.backend.send("YSTOP")
+                            self.entry_z_y_stop_fence = YStopFence(
+                                before_stop, now, self.y_control.cfg["settle_sec"]
+                            )
+                            entry_z_waiting_for_y = True
+                        else:
+                            self.entry_z_y_stop_confirmed = True
+                    elif self.entry_z_y_stop_fence.ready(self.y_control.state, now):
+                        self.entry_z_y_stop_fence = None
+                        self.entry_z_y_stop_confirmed = True
+                    else:
+                        entry_z_waiting_for_y = True
+
+                if entry_z_waiting_for_y:
+                    self.grab_done = False
+                    self.grab_phase = "WAITING_Y_STOP"
+                    self._hold_planar(q, "entry_z_waiting_for_y_stop")
+                elif d.get("purpose") == "entry_xy" and (z_unsettled or y_moving):
+                    raise ValueError("entry XY rejected: Y and Z must be stopped at the staged pose")
+                elif d.get("purpose") == "entry_z":
+                    self._hold_planar(q, "entry_z_waiting_for_measured_stop")
+                    if self.z_move_id is None and not self.z_control.state["busy"] and z_unsettled:
+                        self.z_move_id = self.z_control.backend.move(
+                            d["z_m"], self.z_control.cfg["speed_m_s"]
+                        )
+                    z_command_confirmed = (
+                        self.z_move_id is None
+                        or self.z_control.state["command_id"] == self.z_move_id
+                    )
+                    self.grab_done = bool(not z_unsettled and z_command_confirmed and self.stopped)
+                    self.grab_phase = "Z_STOPPED" if self.grab_done else "Z_MOVING"
+                elif "y_m" in d and (abs(target_y - y) > y_tolerance or y_moving):
                     self.grab_done = False
                     self._hold_arm_only(q, "grab_y_retreat")
                     self.grab_y_motion_active = True
                     self.y_control.command(target_y, now)
-                elif abs(d["z_m"] - z) > 0.002 or self.z_control.state["busy"]:
+                elif z_unsettled:
                     self._hold_planar(q, "grab_z_alignment")
                     if self.z_move_id is None:
                         self.z_move_id = self.z_control.backend.move(
@@ -178,6 +233,8 @@ class GrabTracker(PatrolTracker):
                     self.send_command(cmd)
                     self.last_command = list(cmd)
                     self.grab_done = bool(done and self.stopped)
+                    if self.grab_done:
+                        self.grab_phase = "XY_DONE"
                 if not self.grab_done and now - self.move_started > segment_timeout:
                     raise RuntimeError("near-harvest segment timeout")
             self.diag.update(
@@ -188,6 +245,7 @@ class GrabTracker(PatrolTracker):
             self.publish_actual(self.solver.forward_kinematics(q))
         except ValueError as exc:
             self.grab_error = str(exc)
+            self.grab_done = False
             self.y_control.hold("grab_plan_rejected")
             measured = self.backend.read_joints()
             self._hold_planar(measured, "grab_plan_rejected")
@@ -201,6 +259,7 @@ class GrabTracker(PatrolTracker):
                         stamp=self.get_clock().now().nanoseconds / 1e9,
                         token=self.grab_token,
                         done=self.grab_done,
+                        phase=self.grab_phase,
                         error=self.grab_error,
                         session=self.owner,
                         cycle=self.request[0]["cycle"],

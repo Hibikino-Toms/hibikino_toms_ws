@@ -1,6 +1,27 @@
-# Configuration for patrol_approach.launch.py only. Positions: m, angles: rad
+# Configuration for patrol_approach and vision_grab_harvest launches. Positions: m, angles: rad
 # except exploration_joints_deg. No EE or cutting sequence is launched.
 config_schema: patrol_approach/v1
+
+# The D435 is fixed above the q1/root axis and moves with the Y carriage.
+# Its optical origin is 524.5mm above the configured Z=5mm home pose.
+scout_camera:
+  enabled: true
+  serial_number: "827312071693"
+  usb_product_id: "0b07"
+  width: 640
+  height: 480
+  fps: 30
+  # Six stable frames must fit inside the selection's rolling time window.
+  inference_rate_hz: 5.0
+  frame_timeout_sec: 1.0
+  mount_translation_tracking_m: [0.0, 0.0, 0.5295]
+  mount_yaw_deg: 0.0   # D435 faces the robot's +Y forward direction.
+  mount_pitch_down_deg: 20.0
+  moves_with_y_stage: true
+  d405_standoff_xy_m: 0.30  # Coarse handover: D405 optical origin stays 300mm from the D435 fruit point.
+  d405_height_above_target_m: 0.05
+  d405_acquire_timeout_sec: 20.0
+  coarse_timeout_sec: 90.0
 
 # HOLD → fruit click → h → 0/+20/-20° observation → confirmed → c → RETURNING.
 # Distances m, angles deg only where named; no hook/EE motion in this phase.
@@ -102,6 +123,9 @@ clusters:
   max_fruit_aspect: 2.0
   fruit_gate_px: 55.0
   association_ambiguity_px: 5.0
+  # Used when both frames have valid 3D fruit points in tracking_base.
+  fruit_gate_m: 0.10
+  association_ambiguity_m: 0.012
   fruit_lost_sec: 3.0
   group_distance_diameters: 1.8
   group_diameter_diameters: 3.2
@@ -123,6 +147,7 @@ arrival:
 memory:
   visited_ttl_sec: 90.0
   failed_ttl_sec: 30.0
+  metric_position_radius_m: 0.10
   base_radius_m: 0.30
   base_yaw_rad: 0.25
   camera_joint_radius_rad: 0.10

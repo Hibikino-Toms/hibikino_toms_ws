@@ -16,11 +16,11 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture
 def geometry():
     cfg = yaml.safe_load((ROOT / "src/vision_pkg/config/grab_harvest.yaml").read_text())
-    return FingerGeometry(cfg, ROOT / "3dmodels/finger_B_slim.stl")
+    return FingerGeometry(cfg)
 
 
 @pytest.mark.parametrize("diameter", [0.030, 0.040, 0.050, 0.060, 0.070])
-def test_actual_cad_gap(geometry, diameter):
+def test_direct_drive_tip_gap(geometry, diameter):
     angles, gap = geometry.opening(diameter)
     assert 90 <= angles[1] <= 192 and 168 <= angles[2] <= 270
     assert gap >= diameter + 0.005
@@ -204,6 +204,9 @@ def test_lost_command_holds(controller):
 
 def test_real_grasp_needs_current_calibration(controller):
     node, _, module = controller
+    # The workspace YAML may enable calibration for a commissioned setup;
+    # force the uncalibrated branch explicitly so this remains a guard test.
+    node.cfg["force_calibration_valid"] = False
     from std_msgs.msg import String
     import json
 

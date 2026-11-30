@@ -54,7 +54,7 @@ z_tracking:
 | `stop_ratio` | 補正を完了する幅。0.05=1/20。開始幅より小さくする |
 | `step_m` | 一度に送るZ移動の上限。既定5mm。距離の推定値ではない |
 | `max_cycle_travel_m` | 1回の補正サイクルの累積指令移動量上限。既定100mm |
-| `speed_m_s` | Z速度。既定10mm/s、ファームウェア上限20mm/s |
+| `speed_m_s` | Z速度。統合Launchの設定は20mm/s、ROS/Picoの上限は50mm/s |
 | `move_timeout_sec` | 複数区間・画像待ちを含む補正全体の時間上限。既定30秒 |
 | `min_position_m` / `max_position_m` | 原点からのパルス位置のソフト制限。既定5～450mm |
 | `observation_timeout_sec` | 縦画素観測の許容経過時間。既定0.30秒 |
@@ -68,7 +68,7 @@ z_tracking:
 | `communication_timeout_sec` | Z状態通信のタイムアウト。既定0.60秒 |
 | `serial_number` / `baudrate` | Z用Picoの選択。E6613008E3567336 / 115200 |
 | `home_timeout_sec` | 原点復帰時間上限。既定120秒 |
-| `home_speed_m_s` | 原点復帰速度。統合YAMLは0.010（10mm/s）、省略時5mm/s。速度指定対応のPicoファームウェア更新が必要 |
+| `home_speed_m_s` | 原点復帰速度。統合YAMLは0.050（50mm/s）、省略時5mm/s。50mm/sを使うには速度上限更新版Picoの書き込みが必要 |
 | `sim_initial_position_m` / `sim_homed` | 模擬Zの開始位置225mm／原点確定true |
 
 設定を変更したらlaunchを再起動してください。Z位置・移動量・速度の単位はmと秒、画像観測は明示的にpxです。旧 `trigger_error_m` / `max_correction_m` は現在のZ画素制御では使いません。

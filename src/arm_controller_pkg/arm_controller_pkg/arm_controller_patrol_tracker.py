@@ -20,7 +20,7 @@ from std_msgs.msg import String, Float64MultiArray
 from .arm_controller_stage_tracker import StageTracker
 from .modules.joint_startup import JointStartup
 from .modules.stage_tracking import LateralArmPlanner, ConcurrentPixelZ, YStopFence
-from .modules.patrol_view import camera_pose, orbit
+from .modules.patrol_view import camera_pose, orbit, scout_coarse_goal
 
 
 class PatrolTracker(StageTracker):
@@ -47,7 +47,13 @@ class PatrolTracker(StageTracker):
         self.move_started=None
         self.z_move_id=None
         self.return_y_home=False
+        self.return_z_home=False
+        self.return_z_home_id=None
+        self.return_z_home_started=None
         self.return_stop_fence=None
+        self.coarse_goal=None
+        self.coarse_error=None
+        self.coarse_z_move_id=None
         self.samples=deque()
         self.stopped=False
         self.stop_diagnostics=dict(ready=False,blocking_conditions=['no_measurements'])
@@ -86,7 +92,8 @@ class PatrolTracker(StageTracker):
         try:
             d=json.loads(msg.data)
             now=self.get_clock().now().nanoseconds/1e9
-            if (d['tracker_boot']!=self.boot_id or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB')
+            if (d['tracker_boot']!=self.boot_id or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB','COARSE')
+                    or d.get('target_source','none') not in ('none','d435','d405')
                     or not isinstance(d['session'],str) or not d['session']
                     or type(d['cycle']) is not int or type(d['request']) is not int
                     or d['cycle']<0 or d['request']<0
@@ -99,7 +106,7 @@ class PatrolTracker(StageTracker):
                 if old and (d['request']<old[0]['request'] or d['cycle']<old[0]['cycle']
                             or d['stamp']<=old[0]['stamp']):
                     return
-                if old and d['request']==old[0]['request'] and any(d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','vision_boot','hook_view')):
+                if old and d['request']==old[0]['request'] and any(d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','target_source','vision_boot','hook_view')):
                     return
                 self.owner=d['session']
                 self.request=(d,time.monotonic())
@@ -160,6 +167,10 @@ class PatrolTracker(StageTracker):
 
     def _enter(self,command):
         previous_mode=self.mode
+        self.return_z_home=(command['mode']=='RETURN' and previous_mode=='GRAB'
+            and bool(self.mc.get('home_z_on_grab_return',False)))
+        self.return_z_home_id=None
+        self.return_z_home_started=None
         if previous_mode=='APPROACH' and self.z_control.cycle_started is not None:
             self.paused_z_budget=dict(session=self.applied[0],cycle=self.applied[1],
                 travel=self.z_control.cycle_travel,track_id=self.z_control.active_track_id,
@@ -173,7 +184,10 @@ class PatrolTracker(StageTracker):
         self.motion=None
         self.view_error=None
         self.stage_goal_check=None
-        if self.mode in ('RETURN','EXPLORE','VIEW'):
+        self.coarse_goal=None
+        self.coarse_error=None
+        self.coarse_z_move_id=None
+        if self.mode in ('RETURN','EXPLORE','VIEW','COARSE'):
             self.motion_issue=None
             self.paused_z_budget=None
         self.arrived=False
@@ -208,6 +222,107 @@ class PatrolTracker(StageTracker):
                 self.z_control.epoch_ros=self.get_clock().now().nanoseconds/1e9
         if self.mode=='RETURN' and self.tracking_ready:
             self._prepare_return()
+        elif self.mode=='COARSE':
+            try:
+                point=command.get('scout_target_world_m')
+                if command.get('target_source')!='d435' or point is None:
+                    raise ValueError('COARSE requires a locked D435 target point')
+                q=self.last_measured_q
+                y=self.stage_position()
+                if (not self.tracking_ready or q is None or y is None or
+                        self.planner is None or self.measurement_stamp is None or
+                        self.get_clock().now().nanoseconds/1e9-self.measurement_stamp>
+                            self.mission_cfg['patrol']['status_timeout_sec']):
+                    raise ValueError('coarse alignment needs fresh initialized arm and Y measurements')
+                scout=self.mission_cfg['scout_camera']
+                self.coarse_goal=scout_coarse_goal(self.solver,q,y,point,self.config['target'],
+                    float(scout['d405_standoff_xy_m']),float(scout['d405_height_above_target_m']))
+                if not self.z_control.cfg['min_position_m']<=self.coarse_goal['z_m']<=self.z_control.cfg['max_position_m']:
+                    raise ValueError(f"coarse Z target {self.coarse_goal['z_m']:.3f}m outside configured range")
+                plan=self.planner.solve(self.coarse_goal['tool_x_m'],self.coarse_goal['yaw_rad'],q,
+                    world_y=self.coarse_goal['tool_y_world_m'],stage_bounds=(0.,self.stage_cfg['goal_max_m']))
+                if plan is None:
+                    raise ValueError('D435 target coarse pose is outside arm/Y reachable workspace')
+                self.coarse_goal.update(preflight_arm_y_m=float(plan['arm_y']),
+                    preflight_stage_y_m=float(plan['stage_goal_m']))
+                self.get_logger().info('D435 coarse preflight feasible: '
+                    f"camera_goal={self.coarse_goal['camera_goal_tracking_m']} "
+                    f"tool_xy=({self.coarse_goal['tool_x_m']:.3f},{self.coarse_goal['tool_y_world_m']:.3f}) "
+                    f"yaw={math.degrees(self.coarse_goal['yaw_rad']):.1f}deg "
+                    f"z={self.coarse_goal['z_m']:.3f}m")
+            except (ValueError,KeyError,TypeError) as exc:
+                self.coarse_error=str(exc)
+                self.motion_issue='coarse_alignment_preflight: '+self.coarse_error
+                self.stage_goal_check='unreachable'
+                self.get_logger().warning(self.motion_issue)
+
+    def _refresh_coarse_goal(self):
+        if self.coarse_goal is None:
+            return
+        msg=PoseStamped()
+        msg.header.frame_id=self.get_parameter('frame_id').value
+        msg.header.stamp=self.get_clock().now().to_msg()
+        msg.pose.position.x=self.coarse_goal['tool_x_m']
+        msg.pose.position.y=self.coarse_goal['tool_y_world_m']
+        msg.pose.position.z=self.current_z()
+        yaw=self.coarse_goal['yaw_rad']
+        msg.pose.orientation.z=math.sin(yaw/2.)
+        msg.pose.orientation.w=math.cos(yaw/2.)
+        # Feed the existing StageTracker world-goal path; its normal IK/Y
+        # allocator remains the sole owner of planar arm and stage commands.
+        super().goal_callback(msg)
+
+    def _coarse_control_tick(self,now):
+        timeout=float(self.mission_cfg['scout_camera']['coarse_timeout_sec'])
+        if self.coarse_error is None and now-self.move_started>timeout:
+            self.coarse_error=f'coarse alignment exceeded {timeout:.1f}s'
+            self.motion_issue='coarse_alignment_timeout: '+self.coarse_error
+            self.get_logger().warning(self.motion_issue)
+        if self.coarse_error is not None:
+            with self.goal_lock:
+                self.latest=None
+            if self.z_control.state is not None and self.z_control.state.get('busy'):
+                self.z_control.backend.stop()
+            super()._control_tick()
+            q=self.diag.get('measured_joints')
+            y,z=self.stage_position(),self.current_z()
+            if q is not None and y is not None and z is not None:
+                self._measure_stop(q,y,z,time.monotonic())
+            self.arrived=False
+            self.diag.update(reason='coarse_alignment_held',motion_issue=self.motion_issue)
+            return
+        self._refresh_coarse_goal()
+        super()._control_tick()
+        q=self.diag.get('measured_joints')
+        y,z=self.stage_position(),self.current_z()
+        state=self.z_control.state or {}
+        if (self.coarse_z_move_id is None and self.stage_goal_check == 'feasible'
+                and state.get('homed') and not state.get('busy')):
+            self.coarse_z_move_id=self.z_control.backend.move(
+                self.coarse_goal['z_m'],self.z_control.cfg['speed_m_s'])
+            self.get_logger().info(f"D405 coarse height command id={self.coarse_z_move_id} "
+                f"target={self.coarse_goal['z_m']:.3f}m")
+        if q is not None and y is not None and z is not None:
+            self._measure_stop(q,y,z,time.monotonic())
+            actual=self.diag.get('world_actual_pose')
+            yaw=self.coarse_goal['yaw_rad']
+            self.arrived=bool(actual is not None and
+                abs(float(actual[0])-self.coarse_goal['tool_x_m'])<=self.mc['linear_arrival_m'] and
+                abs(float(actual[1])-self.coarse_goal['tool_y_world_m'])<=self.mc['linear_arrival_m'] and
+                abs(self.solver.wrap(float(actual[2])-yaw))<=self.mc['joint_arrival_rad'] and
+                abs(z-self.coarse_goal['z_m'])<=self.mc['linear_arrival_m'] and
+                self.coarse_z_move_id is not None and not state.get('busy') and
+                state.get('command_id')==self.coarse_z_move_id and self.stopped)
+        else:
+            self.arrived=False
+        if self.stage_goal_check=='unreachable':
+            self.coarse_error='existing arm/Y allocator rejected the coarse pose'
+            self.motion_issue='coarse_alignment_ik_unreachable'
+            if state.get('busy'):
+                self.z_control.backend.stop()
+        self.diag.update(reason='mission_coarse_alignment',coarse_goal=self.coarse_goal,
+            coarse_z_command_id=self.coarse_z_move_id,measured_joints=q,
+            arrived=self.arrived,stopped=self.stopped)
 
     def _prepare_return(self):
         self.motion=self._return_motion()
@@ -298,6 +413,12 @@ class PatrolTracker(StageTracker):
             if self.tracking_ready:
                 self._prepare_return()
             return
+        if self.mode=='COARSE':
+            try:
+                self._coarse_control_tick(now)
+            except Exception as exc:
+                self._fault('D435 coarse alignment: '+str(exc))
+            return
         if self.mode=='APPROACH' and self.motion_issue is None:
             # During final depth-confirmed alignment, use a tighter Z band so
             # Y approach cannot enlarge a residual vertical error just below
@@ -320,7 +441,14 @@ class PatrolTracker(StageTracker):
         try:
             self.y_control.poll(now)
             self.z_control.state=self.z_control.backend.tick(now)
-            if self.z_control.state is None or not self.z_control.state['homed']:
+            z_state = self.z_control.state
+            own_z_home = (
+                z_state is not None and self.mode == 'RETURN' and self.return_z_home
+                and self.return_z_home_id is not None
+                and z_state.get('command_id') == self.return_z_home_id
+                and z_state.get('busy') is True
+            )
+            if z_state is None or (not z_state['homed'] and not own_z_home):
                 raise RuntimeError('Z state missing or not homed during owned motion')
             q=self.backend.read_joints()
             y,z=self.stage_position(),self.current_z()
@@ -347,6 +475,31 @@ class PatrolTracker(StageTracker):
                     return
                 self.return_y_home=False
                 y=self.stage_position()
+            if self.mode=='RETURN' and self.return_z_home:
+                if self.return_z_home_id is None:
+                    self.return_z_home_id=self.z_control.backend.home()
+                    self.return_z_home_started=now
+                    self.hold_sent=False
+                    self.get_logger().info('Harvest return: start measured Z homing before exploration posture')
+                if now-self.return_z_home_started>self.mc['return_timeout_sec']:
+                    raise RuntimeError('Z homing timeout after near harvest')
+                state=self.z_control.state or {}
+                if state.get('fault') not in (None,'NONE',''):
+                    raise RuntimeError('Z homing fault after near harvest: '+str(state.get('fault')))
+                self._hold_planar(q,'return_z_homing')
+                self.publish_actual(self.solver.forward_kinematics(q))
+                self.stopped=False
+                if not (state.get('homed') is True and state.get('busy') is False
+                        and state.get('command_id')==self.return_z_home_id):
+                    self.diag.update(reason='return_z_homing',z_home_command_id=self.return_z_home_id,
+                        z_state=state,measured_joints=list(q))
+                    return
+                self.return_z_home=False
+                self.return_z_home_id=None
+                self.return_z_home_started=None
+                self.move_started=now
+                self.hold_sent=False
+                self.get_logger().info('Harvest return: Z origin verified; move to exploration posture')
             if y is None:
                 raise RuntimeError('Y reference lost during mission; restart required')
             self.publish_actual(self.solver.forward_kinematics(q))
@@ -437,6 +590,9 @@ class PatrolTracker(StageTracker):
                 reason='failed_to_hold_recoverable_motion: '+str(exc)
         super()._fault(reason)
 
+    def camera_tf_height(self):
+        return self.mission_cfg.get('hook_observation', {}).get('camera_height_above_j3_m', .120)
+
     def control_tick(self):
         self.control_busy=True
         try:
@@ -447,7 +603,7 @@ class PatrolTracker(StageTracker):
                 y,z=self.stage_position(),self.current_z()
                 if y is not None and z is not None:
                     matrix=camera_pose(self.solver,self.last_measured_q,y,z,self.config['target'],
-                        self.mission_cfg.get('hook_observation',{}).get('camera_height_above_j3_m',.120))
+                        self.camera_tf_height())
                     transform=TransformStamped()
                     transform.header.stamp=self.get_clock().now().to_msg()
                     transform.header.frame_id=self.get_parameter('frame_id').value

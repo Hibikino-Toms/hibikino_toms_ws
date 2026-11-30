@@ -1,0 +1,551 @@
+# 統合収穫Launch用の設定。長さはm、*_degは度、*_radはradです。
+# software_limitsが関節・ID2〜4の角度制限の唯一の設定元です。
+config_schema: vision_grab_harvest/v1  # 設定ファイルの形式バージョン
+software_limits:  # 関節・Dynamixelの角度制限をまとめて指定
+  joint_limits_deg:  # Q1〜Q3の関節角ソフトリミット
+    q1:  # Q1の関節角下限・上限
+      min_deg: 0.0  # 角度の下限（度）
+      max_deg: 180.0  # 角度の上限（度）
+    q2:  # Q2の関節角下限・上限
+      min_deg: -130.0  # 角度の下限（度）
+      max_deg: 130.0  # 角度の上限（度）
+    q3:  # Q3の関節角下限・上限
+      min_deg: -130.0  # 角度の下限（度）
+      max_deg: 130.0  # 角度の上限（度）
+  dynamixel_limits_deg:  # ID2〜ID4のサーボ角ソフトリミット
+    id2:  # Dynamixel ID2の角度制限
+      min_deg: 90.0  # 角度の下限（度）
+      max_deg: 270.0  # 角度の上限（度）
+    id3:  # Dynamixel ID3の角度制限
+      min_deg: 90.0  # 角度の下限（度）
+      max_deg: 190.0  # 角度の上限（度）
+    id4:  # Dynamixel ID4の角度制限
+      min_deg: 170.0  # 角度の下限（度）
+      max_deg: 270.0  # 角度の上限（度）
+patrol:  # 巡回・房選択・接近前処理の設定
+  config_schema: patrol_approach/v1  # 設定ファイルの形式バージョン
+  scout_camera:  # 遠方探索用D435カメラ
+    enabled: true  # 機能を有効にするか
+    serial_number: '827312071693'  # 接続機器のシリアル番号
+    usb_product_id: 0b07  # USB機器の製品ID
+    width: 640  # 画像の幅（ピクセル）
+    height: 480  # 画像の高さ（ピクセル）
+    fps: 30  # カメラのフレームレート
+    inference_rate_hz: 5.0  # 画像認識の周期
+    frame_timeout_sec: 1.0  # 画像受信のタイムアウト
+    mount_translation_tracking_m:  # tracking座標でのカメラ取付位置（XYZ）
+    - 0.0
+    - 0.0
+    - 0.5295
+    mount_yaw_deg: 0.0  # カメラの水平向き
+    mount_pitch_down_deg: 20.0  # カメラの下向き傾斜
+    moves_with_y_stage: true  # Yステージ移動に連動するか
+    d405_standoff_xy_m: 0.3  # D405を房から離す水平距離
+    d405_height_above_target_m: 0.05  # D405光学中心の目標高さ
+    d405_acquire_timeout_sec: 20.0  # D405が房を認識するまでの上限時間
+    coarse_timeout_sec: 90.0  # 粗位置合わせの上限時間
+  patrol:  # 巡回監督ノードの周期・待機設定
+    control_rate_hz: 10.0  # 制御ループの周期
+    status_timeout_sec: 0.8  # 機構状態通知の有効時間
+    camera_timeout_sec: 1.0  # カメラ画像の受信待ち上限
+    approach_timeout_sec: 90.0  # 房への接近上限時間
+    settle_timeout_sec: 12.0  # 姿勢安定待ちの上限時間
+    exploration_correction_enabled: true  # 探索姿勢の自動補正を使うか
+    exploration_correction_confirm_sec: 1.0  # 補正後に安定を確認する時間
+    exploration_correction_max_attempts: 3  # 探索姿勢を補正する最大回数
+  recovery:  # 対象消失・通信遅延時の再取得設定
+    enabled: true  # 機能を有効にするか
+    wait_timeout_sec: 20.0  # 状態回復を待つ上限時間
+    stable_sec: 0.6  # 安定状態の確認時間
+    fresh_samples: 3  # 新しい観測サンプル数
+    target_reacquire_sec: 8.0  # 対象を再取得する上限時間
+    retry_delay_sec: 1.0  # 再試行までの待ち時間
+    max_attempts: 3  # 再試行の最大回数
+    observation_max_age_sec: 0.4  # 観測データの最大許容経過時間
+    pose_sync_tolerance_sec: 0.15  # 画像とアーム姿勢の時刻許容差
+    unreachable_confirm_sec: 1.0  # 到達不能と確定するまでの時間
+  mechanism:  # アーム・ステージの初期姿勢と停止判定
+    exploration_joints_deg:  # 巡回・探索時のQ1〜Q3姿勢
+    - 10.0
+    - 120.0
+    - -40.0
+    exploration_y_m: 0.0  # 探索時のYステージ位置
+    exploration_z_m: 0.005  # 探索時のZ軸位置
+    command_lease_sec: 0.6  # 指令を有効とする時間
+    minimum_return_duration_sec: 3.0  # 復帰動作の最短時間
+    return_timeout_sec: 90.0  # 復帰動作の上限時間
+    initialization_timeout_sec: 180.0  # 起動時初期化の上限時間
+    joint_arrival_rad: 0.017453292519943295  # 関節の到達許容誤差
+    linear_arrival_m: 0.004  # 直動軸の到達許容誤差
+    stop_window_sec: 0.5  # 停止判定に使う観測時間幅
+    stop_joint_span_rad: 0.007  # 停止とみなす関節角の変動幅
+    stop_linear_span_m: 0.0025  # 停止とみなす直動位置の変動幅
+    stop_max_sample_gap_sec: 0.5  # 停止判定サンプル間隔の上限
+  navigation:  # Nav2とクローラの巡回設定
+    action_name: /navigate_to_pose  # Nav2移動アクション名
+    frame_id: map  # 出力位置の座標系
+    input_velocity_topic: /cmd_vel  # Nav2から受ける速度トピック
+    output_velocity_topic: /cmd_vel_cr  # クローラへ送る速度トピック
+    odom_topic: /odom  # オドメトリのトピック
+    odom_timeout_sec: 0.5  # オドメトリの有効時間
+    velocity_timeout_sec: 0.3  # 速度指令の有効時間
+    stop_linear_m_s: 0.005  # 停止とみなす並進速度
+    stop_angular_rad_s: 0.01  # 停止とみなす旋回速度
+    stop_confirm_sec: 0.5  # 停止状態の継続確認時間
+    stop_timeout_sec: 12.0  # 停止確認の上限時間
+    server_wait_timeout_sec: 30.0  # Nav2サーバー接続の上限時間
+    goal_response_timeout_sec: 5.0  # Nav2目標応答の上限時間
+    feedback_timeout_sec: 6.0  # Nav2進捗通知の上限時間
+    waypoints:  # 巡回する地図上の目標地点
+    - x: 5.0  # 地図上のX座標（m）
+      y: -0.45  # 地図上のY座標（m）
+      yaw: 0.0  # 地図上での目標向き（rad）
+  selection:  # 房候補の採択条件
+    rate_hz: 1.0  # ノードの更新周期
+    roi_ratio:  # 画像の選択領域比率
+    - 0.25
+    - 0.15
+    - 0.75
+    - 0.85
+    detection_window_sec: 2.0  # 検出安定性を集計する時間窓
+    detection_min_frames: 6  # 安定判定に必要な検出フレーム数
+    detection_min_fraction: 0.6  # 時間窓内で必要な検出割合
+    observation_max_age_sec: 0.4  # 観測データの最大許容経過時間
+    lost_timeout_sec: 3.0  # 対象消失とみなすまでの時間
+    center_weight: 1.0  # 画像中央への近さの評価重み
+    confidence_weight: 0.2  # 検出信頼度の評価重み
+    require_ripe: true  # 熟果を含む房だけを選ぶか
+  clusters:  # 果実検出と房グループ化の条件
+    min_confidence: 0.45  # 新規検出に必要な信頼度
+    tracking_min_confidence: 0.25  # 追跡保持の信頼度下限
+    min_fruit_area_px: 80.0  # 果実マスクの最小面積
+    max_fruit_area_px: 70000.0  # 果実マスクの最大面積
+    min_fruit_aspect: 0.5  # 果実枠の最小縦横比
+    max_fruit_aspect: 2.0  # 果実枠の最大縦横比
+    fruit_gate_px: 55.0  # 画像上で同じ果実とみなす距離
+    association_ambiguity_px: 5.0  # 画像上の対応付けを保留する曖昧さ幅
+    fruit_gate_m: 0.1  # 3Dで同じ果実とみなす距離
+    association_ambiguity_m: 0.012  # 3D対応付けを保留する曖昧さ幅
+    fruit_lost_sec: 3.0  # 果実追跡を保持する時間
+    group_distance_diameters: 1.8  # 房にまとめる果実間距離（果径単位）
+    group_diameter_diameters: 3.2  # 房グループの最大広がり（果径単位）
+    depth_coherence_m: 0.07  # 房内果実に許す深度差
+    center_filter_alpha: 0.35  # 房中心を平滑化する係数
+    max_center_step_px: 70.0  # 房中心の1回の最大画素移動
+    edge_margin_px: 15.0  # 画面端から除外する余白
+  arrival:  # 房追従の到達判定
+    horizontal_px: 8.0  # 水平方向の到達許容誤差
+    vertical_px: 24.0  # 垂直方向の到達許容誤差
+    z_final_trigger_px: 24.0  # 最終Z補正を始める画素誤差
+    z_final_stop_px: 16.0  # Z補正を止める画素誤差
+    distance_m: 0.01  # 目標距離の到達許容誤差
+    yaw_rad: 0.035  # 向きの到達許容誤差
+    confirm_sec: 0.6  # 到達状態を継続確認する時間
+    exit_multiplier: 1.5  # 到達後に判定を解除するヒステリシス倍率
+  memory:  # 処理済み房・失敗房を記憶する条件
+    visited_ttl_sec: 90.0  # 接近済み対象を記憶する時間
+    failed_ttl_sec: 30.0  # 失敗対象を記憶する時間
+    metric_position_radius_m: 0.1  # 3D位置で同じ房とみなす半径
+    base_radius_m: 0.3  # 台車位置の照合半径
+    base_yaw_rad: 0.25  # 台車向きの照合許容差
+    camera_joint_radius_rad: 0.1  # カメラ関節姿勢の照合許容差
+    camera_linear_radius_m: 0.02  # カメラ直動位置の照合許容差
+    image_radius_ratio: 0.15  # 画像内で対象位置を照合する半径比
+tracking:  # カメラ・アーム追従ノードの設定
+  config_schema: vision_xy_tracking/v1  # 設定ファイルの形式バージョン
+  y_stage_tracking:  # Yステージの換算・制御設定
+    serial_number: 747F540D5ED71B75  # 接続機器のシリアル番号
+    baudrate: 115200  # 機器とのシリアル通信速度
+    frame_id: y_stage_base  # 出力位置の座標系
+    world_frame_id: tracking_base  # ステージとアームを統合する座標系
+    joint_name: stage_y_joint  # TFで使うステージ関節名
+    control_rate_hz: 10.0  # 制御ループの周期
+    goal_timeout_sec: 0.3  # 目標指令の有効時間
+    goal_future_tolerance_sec: 0.05  # 未来時刻の許容幅
+    communication_timeout_sec: 0.5  # 機器通信のタイムアウト
+    startup_timeout_sec: 3.0  # 起動時通信確認の上限時間
+    max_position_m: 0.45  # Z軸の最大位置
+    upper_margin_m: 0.01  # 上限位置に残す余裕
+    gear_module_mm: 2.0  # ラック・ピニオンのモジュール
+    pinion_teeth: 15  # ピニオン歯数
+    gear_ratio: 50.0  # モーター減速比
+    motor_pulses_per_revolution: 12  # モーター1回転あたりのパルス数
+    position_tolerance_m: 0.002  # 位置到達許容誤差
+    stop_advance_m: 0.001  # リミット検出後に進む停止余裕
+    stall_timeout_sec: 1.0  # 停止・ストール判定時間
+    settle_sec: 0.2  # 動作後の整定時間
+    reversal_rest_sec: 5.0  # 回転方向を反転する前の休止時間
+    jog_duration_sec: 0.1  # 短時間ジョグの継続時間
+    jog_max_pulses: 12  # 短時間ジョグのパルス上限
+    home_max_travel_m: 0.45  # 原点復帰で許す最大移動距離
+    home_timeout_sec: 0.0  # 原点復帰の上限時間
+    continuous_run_sec: 7.0  # 連続運転の最大時間
+    sim_speed_m_s: 0.02  # シミュレーション上のステージ速度
+    arm_y_adjustment_m: 0.06  # アーム座標に加えるY補正量
+    arm_y_search_step_m: 0.002  # アームY方向の探索刻み
+    joint_reserve_margin_deg: 3.0  # 関節制限から確保する余裕角
+  tracking:  # カメラ・アーム追従ノードの設定
+    control_rate_hz: 10.0  # 制御ループの周期
+    goal_topic: /arm_xy/goal  # 目標位置を受け取るトピック
+    frame_id: arm_base  # 出力位置の座標系
+    goal_timeout_sec: 0.5  # 目標指令の有効時間
+    stamp_max_age_sec: 2.0  # 古い目標時刻として拒否する時間
+    stamp_future_tolerance_sec: 0.2  # 未来の目標時刻に許す差
+    max_goal_xy_m: 1.0  # 目標位置として許可するXY距離上限
+    plane_z_m: 0.0  # 追従計算で使う固定平面Z位置
+    max_joint_velocity_rad_s: 0.25  # 関節角速度上限（0.25 rad/s = 14.3 deg/s。RMD上限15 deg/s以下）
+    max_joint_acceleration_rad_s2: 0.8  # 関節角加速度上限（RMD速度指令との追従を優先）
+    tracking_position_tolerance_m: 0.01  # 追従位置誤差の許容値
+    tracking_angle_tolerance_rad: 0.01  # 追従角度誤差の許容値
+    tracking_correction_resolution_m: 0.005  # 位置補正を出す最小刻み
+    tracking_correction_resolution_rad: 0.01  # 角度補正を出す最小刻み
+    max_following_error_rad: 0.15  # 目標と実測の関節角差の上限
+    control_conflict_services:  # 同時制御を禁止する既存サービス
+    - /arm_service
+    - /arm_service_d435
+  backend: sim  # 使用する制御バックエンド
+  initial_joints_deg:  # シミュレーションの初期関節角
+  - 9.38866738
+  - 93.87929147
+  - -38.57742594
+  startup:  # 起動時に移動する関節姿勢
+    home_joints_deg:  # 起動時ホーム姿勢
+    - 10.0
+    - 120.0
+    - -40.0
+    demo_joints_deg:  # 追従開始前のデモ姿勢
+    - 10.0
+    - 120.0
+    - -40.0
+    minimum_segment_duration_sec: 3.0  # 姿勢移動の最短時間
+    segment_timeout_sec: 60.0  # 各姿勢移動の上限時間
+    arrival_tolerance_rad: 0.03  # 姿勢到達の角度許容誤差
+  simulator:  # シミュレーション設定
+    sim_max_joint_speed_rad_s: 0.8  # シミュレーション関節速度上限
+  z_tracking:  # Z軸の原点・速度・追従設定
+    serial_number: E6613008E3567336  # 接続機器のシリアル番号
+    baudrate: 115200  # 機器とのシリアル通信速度
+    trigger_ratio: 0.1  # Z補正開始となる画像高さ比
+    stop_ratio: 0.05  # Z補正停止となる画像高さ比
+    step_m: 0.005  # Z軸の1回の補正量
+    max_cycle_travel_m: 0.1  # 1サイクルのZ移動上限
+    speed_m_s: 0.04  # 通常のZ移動速度。許容上限0.05m/s
+    home_speed_m_s: 0.04  # Z原点復帰速度。許容上限0.05m/s（Pico更新後に有効）
+    min_position_m: 0.005  # Z軸の最小位置
+    max_position_m: 0.45  # Z軸の最大位置
+    observation_timeout_sec: 0.3  # センサ観測の有効時間
+    observation_recovery_samples: 3  # 観測回復に必要なサンプル数
+    communication_timeout_sec: 0.6  # 機器通信のタイムアウト
+    xy_stop_speed_rad_s: 0.02  # XY停止とみなす関節速度
+    xy_stop_window_sec: 0.5  # XY停止判定の時間窓
+    xy_stop_position_tolerance_rad: 0.0035  # XY停止判定の関節位置許容差
+    xy_stop_max_sample_gap_sec: 0.25  # XY停止判定サンプル間隔上限
+    xy_stop_samples: 3  # XY停止確認に必要なサンプル数
+    xy_stop_timeout_sec: 5.0  # XY停止確認の上限時間
+    settle_sec: 0.3  # 動作後の整定時間
+    move_timeout_sec: 30.0  # Z移動の上限時間
+    home_timeout_sec: 120.0  # 原点復帰の上限時間
+    sim_initial_position_m: 0.225  # Zシミュレーション初期位置
+    sim_homed: true  # Zシミュレーションを原点復帰済みにするか
+  ik_solver_params:  # 逆運動学のリンク寸法・収束設定
+    Link1: 200.0  # Q1からQ2までのリンク長（mm）
+    Link2: 0.0  # 固定オフセット寸法（mm）
+    Link3: 180.0  # Q2からQ3までのリンク長（mm）
+    Link4: 150.0  # Q3からツール基準点までの長さ（mm）
+    MAX_LOOP_NUM: 80  # 逆運動学の最大反復回数
+    GOAL_DIS: 0.01  # 位置誤差の収束目標
+    GOAL_ANG: 0.05  # 角度誤差の収束目標
+    position_tolerance_m: 0.01  # 位置到達許容誤差
+    angle_tolerance_rad: 0.03  # 角度到達の許容誤差
+    max_joint_step_rad: 0.3  # 1回のIK更新で許す関節角変化
+    damping: 0.025  # IK計算の減衰係数
+    angle_length_m: 0.15  # 角度誤差評価に使う長さ
+  can_mixed_backend:  # RMD CAN軸とDynamixel軸の校正
+    arduino_serial_number: '24236323730351504241'  # CANブリッジArduinoのシリアル番号
+    baudrate: 115200  # 機器とのシリアル通信速度
+    communication_timeout_sec: 0.8  # 機器通信のタイムアウト
+    max_command_speed_dps: 15  # RMD軸の指令速度上限
+    calibration_valid: true  # 機構寸法の校正を有効にするか
+    q1:  # Q1軸の設定
+      direction: -1  # 正負の回転方向（+1または−1）
+      reference_joint_deg: 90.0  # 基準時の関節角
+      reference_motor_cdeg: -11000  # 基準時のモーター角（0.01度単位）
+      angle_trim_deg: 0.0  # 関節角表示に加える補正量
+    q2:  # Q2軸の設定
+      direction: -1  # 正負の回転方向（+1または−1）
+      reference_joint_deg: 0.0  # 基準時の関節角
+      reference_motor_cdeg: 17000  # 基準時のモーター角（0.01度単位）
+      angle_trim_deg: 0.0  # 関節角表示に加える補正量
+    q3:  # Q3軸の設定
+      direction: -1  # 正負の回転方向（+1または−1）
+      angle_trim_deg: 0.0  # 関節角表示に加える補正量
+  dxl_params:  # Dynamixel接続・レジスタ・プロファイル設定
+    U2D2_SERIAL_NUMBER: FTAK87XF  # U2D2のシリアル番号
+    BAUDRATE: 4000000  # Dynamixel通信速度
+    PROTOCOL_VERSION: 2.0  # Dynamixelプロトコル版
+    DXL_IDs:  # このノードが扱うDynamixel ID一覧
+    - 5
+    q3_motor_id: 5  # Q3に使うDynamixel ID
+    ADDR_TORQUE_ENABLE: 64  # トルク有効レジスタ番号
+    ADDR_OPERATING_MODE: 11  # 動作モードレジスタ番号
+    ADDR_DRIVE_MODE: 10  # 駆動モードレジスタ番号
+    ADDR_GOAL_POSITION: 116  # 目標位置レジスタ番号
+    LEN_GOAL_POSITION: 4  # 目標位置データ長（byte）
+    ADDR_PRESENT_POSITION: 132  # 現在位置レジスタ番号
+    LEN_PRESENT_POSITION: 4  # 現在位置データ長（byte）
+    ADDR_PROFILE_ACCEL: 108  # プロファイル加速度レジスタ番号
+    ADDR_PROFILE_VELO: 112  # プロファイル速度レジスタ番号
+    PROFILE_ACCELS:  # 各IDの加速度プロファイル値
+    - 7
+    - 7
+    - 7
+    - 7
+    - 7
+    stream_profile_velocities:  # 各IDの速度プロファイル値
+    - 30
+    - 30
+    - 30
+    - 30
+    - 30
+    DXL_MIN_POSITION_VALUE: 0  # 位置レジスタの最小値
+    DXL_MAX_POSITION_VALUE: 4095  # 位置レジスタの最大値
+    MAX_ANGLE: 360.0  # 位置値を角度へ換算する1回転角
+    communication_timeout_ms: 100  # Dynamixel通信のタイムアウト
+    startup_readback_timeout_ms: 450  # 起動時の位置読戻し上限時間
+    startup_hold_tolerance_ticks: 3  # 起動時保持確認で許す最大tick差（0～3、3 tickは約0.264°）
+  processing_rate_hz: 15.0  # 画像処理の目標周期
+  window_name: D405 tomato realtime  # 表示ウィンドウ名
+  camera:  # D405カメラ設定
+    serial_number: ''  # 接続機器のシリアル番号
+    usb_product_id: 0b5b  # USB機器の製品ID
+    width: 640  # 画像の幅（ピクセル）
+    height: 480  # 画像の高さ（ピクセル）
+    fps: 30  # カメラのフレームレート
+    frame_timeout_sec: 2.0  # 画像受信のタイムアウト
+    reconnect_interval_sec: 3.0  # カメラ再接続の間隔
+  detector:  # 物体検出モデルの設定
+    model_type: yolo  # 検出モデルの種類
+    weights: ../../../test/yolo26l_tomato_bigsizev2-100.pt  # 推論モデルファイルのパス
+    tomato_class_name: tomato  # 追跡対象にするトマトのクラス名
+    display_classes:  # 画面に表示するクラス名
+    - tomato
+    - peduncLe
+    - main-stem
+    confidence: 0.25  # 検出信頼度のしきい値
+    iou: 0.45  # 検出枠の重なり抑制しきい値
+    duplicate_masks:  # 重複マスク除去の設定
+      enabled: true  # 機能を有効にするか
+      mask_iou: 0.95  # マスク重複と判定するIoU
+      box_iou: 0.9  # 枠重複と判定するIoU
+      center_distance_px: 3.0  # 重複マスク中心間の最大距離
+    image_size: 640  # YOLO入力画像の一辺の画素数
+    device: auto  # 推論デバイス（auto/GPU/CPU）
+    half_precision: true  # GPUでFP16推論を使うか
+  visualization:  # 画像表示設定
+    show_segmentation: true  # セグメンテーションを表示するか
+    mask_alpha: 0.35  # マスク重ね表示の濃さ
+  ripeness:  # 熟度判定の設定
+    enabled: true  # 機能を有効にするか
+    ripe_threshold: 0.6  # 熟度をRIPEとする赤色割合
+    uncertainty_margin: 0.05  # 熟度判定の不確かさ幅
+    hue_low_max: 10  # 赤色判定の低い色相上限
+    hue_high_min: 170  # 赤色判定の高い色相下限
+    min_saturation: 60  # 赤色判定の最小彩度
+    min_value: 40  # 赤色判定の最小明度
+    mask_erode_px: 2  # マスク境界から除く画素数
+    min_mask_pixels: 200  # 熟度判定に必要なマスク画素数
+    min_valid_pixels: 100  # 熟度判定に必要な有効画素数
+    min_valid_fraction: 0.5  # 必要な有効画素の割合
+  target:  # 画像目標・カメラ座標変換・接近設定
+    actual_topic: /arm_xy/actual  # アーム実測値のトピック
+    goal_topic: /arm_xy/goal  # 目標位置を受け取るトピック
+    frame_id: arm_base  # 出力位置の座標系
+    fixed_z_m: 0.0  # 追従で固定するZ位置
+    camera_reference_yaw_deg: 90.0  # カメラ座標の基準yaw角
+    actual_max_age_sec: 0.25  # アーム実測値の最大経過時間
+    max_depth_m: 2.0  # 利用する深度の上限
+    depth_patch_radius_px: 5  # 深度を集計する画素半径
+    camera_to_end_effector:  # カメラから手先への4x4変換行列
+    - - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+    - - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+    - - 0.0
+      - -1.0
+      - 0.0
+      - 0.0
+    - - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    goal_yaw_deg: 90.0  # 追従時の目標手先yaw
+    target_pixel: null  # 画像内の目標画素（未指定なら比率を使用）
+    target_pixel_y_ratio: 0.5  # 画像高さに対する目標Y位置
+    target_pixel_offset_x_px: 0.0  # 目標画素に加えるX補正
+    target_pixel_offset_y_px: 0.0  # 目標画素に加えるY補正
+    desired_distance_m: 0.2  # カメラから対象までの目標距離
+    image_approach:  # 画像だけで接近する制御
+      enabled: true  # 機能を有効にするか
+      forward_speed_m_s: 0.1  # 画像接近中の前進速度
+      lateral_gain_m_s_per_rad: 0.25  # 左右誤差から横速度を求めるゲイン
+      forward_gate_ratio: 0.25  # 前進を許可する画像領域比
+      max_speed_m_s: 0.15  # 接近速度の上限
+      max_acceleration_m_s2: 0.5  # 接近加速度の上限
+      goal_horizon_sec: 0.25  # 速度指令を先読みする時間
+      max_step_m: 0.3  # 1回の接近目標の最大移動量
+      max_blind_travel_m: 0.2  # 深度なしで許す接近距離
+      max_blind_time_sec: 30.0  # 深度なしで許す接近時間
+      travel_deadband_m: 0.01  # 移動指令を出さない距離誤差
+      depth_switch_max_m: 0.35  # 深度制御へ切り替える距離上限
+      depth_confirm_frames: 3  # 深度切替に必要な連続フレーム数
+      depth_confirm_spread_m: 0.03  # 深度切替時の許容ばらつき
+      depth_confirm_window_sec: 0.5  # 深度切替判定の集計時間窓
+      depth_confirm_band_m: 0.02  # 深度一致とみなす距離幅
+      depth_confirm_min_frames: 4  # 深度確定に必要な有効フレーム数
+      depth_confirm_min_support: 0.85  # 深度帯の最小支持率
+      depth_switch_hysteresis_m: 0.03  # 深度切替のヒステリシス幅
+      depth_control_max_speed_m_s: 0.04  # 深度制御時の速度上限
+    stable_depth_frames: 6  # 深度安定判定に必要なフレーム数
+    stable_depth_spread_m: 0.01  # 深度安定判定の許容ばらつき
+    gain_per_sec: 20.0  # 画素誤差を速度へ変換するゲイン
+    pixel_deadband_px: 3.0  # 無視する画素誤差
+    distance_deadband_m: 0.01  # 無視する距離誤差
+    max_speed_m_s: 1.5  # 接近速度の上限
+    max_acceleration_m_s2: 3.0  # 接近加速度の上限
+    max_step_m: 0.3  # 1回の接近目標の最大移動量
+    min_depth_m: 0.07  # 利用する深度の下限
+    depth_spread_m: 0.03  # 深度サンプルの許容ばらつき
+    depth_jump_m: 0.05  # 異常な深度跳躍とみなす量
+    observation_max_age_sec: 0.25  # 観測データの最大許容経過時間
+    pose_sync_tolerance_sec: 0.25  # 画像とアーム姿勢の時刻許容差
+    tracking_confidence: 0.4  # 追跡継続に必要な信頼度
+    association_gate_px: 45.0  # 前回対象と対応づける画素距離
+    ambiguity_margin_px: 8.0  # 対象対応付けを保留する画素差
+    min_bbox_aspect: 0.5  # 検出枠の最小縦横比
+    max_bbox_aspect: 2.0  # 検出枠の最大縦横比
+    min_bbox_area_px: 80.0  # 検出枠の最小面積
+    max_bbox_area_px: 70000.0  # 検出枠の最大面積
+    lost_timeout_sec: 1.5  # 対象消失とみなすまでの時間
+  simulation:  # シミュレーション対象設定
+    initial_target_camera_m:  # シミュレーション対象のカメラ座標
+    - 0.025
+    - 0.015
+    - 0.25
+harvest:  # 近接把持・収穫シーケンスの設定
+  frame_id: tracking_base  # 出力位置の座標系
+  maximum_observation_age_sec: 0.6  # 利用可能な観測の最大経過時間
+  capture_stable_sec: 0.6  # 計画前に観測を安定させる時間
+  reobserve_surface_to_centre_m: 0.025  # 表面から中心までの再観測用仮定距離
+  phase_timeout_sec: 180.0  # 通常工程の待ち時間上限
+  retreat_timeout_sec: 360.0  # 退避工程の待ち時間上限
+  entry_reobserve_timeout_sec: 30.0  # 進入中の再観測待ち時間
+  entry_result_valid_sec: 15.0  # 進入計画結果を再利用できる時間
+  retreat_initial_pull_m: 0.05  # 引き戻しの最初の距離
+  retreat_distance_m: 0.05  # 進入方向と逆へ引く距離
+  retreat_q1_distance_m: 0.15  # Q1側へ追加で引く距離
+  grasp_no_contact_retries: 3  # 把持接触なしの再試行回数
+  grasp_retry_step_m: 0.01  # 把持再試行1回あたりの移動量
+  retry_near_truss_m: 0.05  # 房中心近くで上方向再試行する距離条件
+  initial_ee_degrees:  # 収穫工程開始時のID2・ID3・ID4角度
+  - 180.0
+  - 150.0
+  - 210.0
+  no_ripe_auto_reset: true  # 熟果なし確定後にEEを初期角へ戻して原点復帰へ進むか
+  camera_height_m: -0.026  # Q1基準のD405深度原点高さ
+  camera_pitch_down_deg: 20.0  # D405の下向き取付角
+  calibration_valid: true  # 機構寸法の校正を有効にするか
+  horn_half_spacing_m: 0.0145  # 指ホーン中心間の半分の距離
+  horn_forward_m: 0.0  # ホーンから前方へのオフセット
+  finger_thickness_m: 0.004  # 指の厚み
+  cushion_thickness_m: 0.005  # 指クッションの厚み
+  finger_length_m: 0.07  # ホーン軸から指先までの長さ
+  finger_tip_gap_straight_m: 0.028  # 指が直線時の先端内側間隔
+  finger_tip_box_m:  # 干渉判定に使う指先簡易寸法（XYZ）
+  - 0.001
+  - 0.003
+  - 0.001
+  grasp_close_degrees:  # 統合LaunchがID3上限・ID4下限から上書きする閉じ位置
+  - 190.0
+  - 170.0
+  grasp_depth_m: 0.05  # 果実へ進入する把持深さ
+  grasp_z_offset_m: 0.0  # 果実中心に対する把持高さ補正
+  j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
+  - 0.0
+  - 0.08
+  - -0.113
+  camera_depth_origin_x_m: -0.009  # 深度原点の左右補正
+  opening_margin_m: 0.005  # 果径に加える指の開き余裕
+  minimum_diameter_m: 0.025  # 扱う果実直径の下限
+  maximum_diameter_m: 0.07  # 扱う果実直径の上限
+  maximum_sphere_fit_error_m: 0.003  # 球近似を許す最大誤差
+  position_uncertainty_m: 0.003  # 位置推定の不確かさ
+  clearance_margin_m: 0.001  # 障害物との必要余裕
+  minimum_valid_depth_fraction: 0.3  # 果径推定に必要な有効深度割合
+  minimum_surface_points: 80  # 果径推定に必要な深度点数
+  maximum_depth_spread_m: 0.05  # 果径推定で許す深度範囲
+  waypoint_step_m: 0.01  # 進入経路の補間間隔
+  maximum_entry_m: 0.25  # 進入距離上限
+  maximum_diameter_change_m: 0.03  # 再観測で許す果径変化
+  maximum_correction_m: 0.01  # 進入中に許す位置補正量
+  moving_opening_extra_m: 0.005  # 果実移動時に追加する指開き
+  maximum_fruit_shift_m: 0.05  # 同じ果実とみなす最大移動量
+  replan_target_gate_m: 0.02  # 再計画で同じ果実とみなす距離
+  maximum_entry_replans: 2  # 進入経路の再計画回数
+  roll_candidates_deg:  # 評価するロール角候補
+  - 180.0
+  - 150.0
+  - 210.0
+  - 135.0
+  - 225.0
+  yaw_offsets_deg:  # 評価するyaw角補正候補
+  - 0.0
+  - -10.0
+  - 10.0
+  - -20.0
+  - 20.0
+  reobserve_angles_deg:  # 正面視点から房の周囲へ移動する相対yaw角。進入yaw候補とは別設定
+  - 20.0
+  maximum_reobservations: 1  # 別視点での再観測回数上限。角度リストと小さい方まで実行
+  view_search_exhausted_auto_return: true  # 別視点でも進入候補がない場合にEE初期化後、原点復帰して探索へ戻る
+  settling_sec: 1.0  # 房の揺れが収まる待ち時間
+  release_overall_yaw_deg: 90.0  # 放果時の手先全体yaw目標
+  release_calibration_valid: true  # 放果姿勢の校正を有効にするか
+  result_unknown_retry: false  # 結果不明時に再試行するか
+  maximum_entries_per_truss: 10  # 1房あたりの進入回数上限
+  no_ripe_confirm_frames: 5  # 熟果なし確定に必要な別フレーム数
+  entry_target_association_gate_m: 0.12  # 進入中に対象果とみなす3D距離
+  entry_target_association_ambiguity_m: 0.01  # 進入中の対象対応付け保留幅
+  target_visibility_depth_gate_m: 0.12  # 対象果の視認継続を許す深度幅
+  completed_fruit_gate_m: 0.01  # 収穫済み果実を除外する距離
+  truss_member_gate_m: 0.1  # 同じ房の果実とみなす距離
+  simulation_target_camera_m:  # シミュレーション房のカメラ相対位置
+  - 0.01
+  - -0.05
+  - 0.25
+  simulation_z_initial_m: 0.005  # シミュレーションZ軸の初期位置
+  require_ripe: true  # 熟果を含む房だけを選ぶか
+ee:  # 2本指エンドエフェクタの設定
+  socket: /tmp/toms_grab_dxl.sock  # 共有Dynamixel制御プロセスとの通信ソケット
+  rate_hz: 10.0  # ノードの更新周期
+  command_timeout_sec: 0.6  # 指令の有効時間
+  move_timeout_sec: 120.0  # Z移動の上限時間
+  arrival_deg: 1.0  # 位置到達とみなす角度誤差
+  stable_sec: 0.3  # 安定状態の確認時間
+  grasp_stable_sec: 1.0  # 把持状態の保持確認時間
+  speed_deg_s: 6.0  # ロール実測速度約6.5°/sを超えない指令速度
+  acceleration_deg_s2: 20.0  # サーボの角加速度指令
+  force_calibration_valid: true  # 電流による接触判定校正を有効にするか
+  contact_current_ma: 240.0  # 把持接触とみなす電流
+  maximum_current_ma: 350.0  # 許容電流の上限
+  maximum_current_duration_sec: 1.0  # 最大電流を許す継続時間
+  contact_confirm_sec: 0.2  # 接触判定の継続確認時間
+  stall_sec: 2.0  # ストール判定までの時間
+  initial_deg:  # EE起動時のID2・ID3・ID4角度
+  - 180.0
+  - 150.0
+  - 210.0
+  maximum_following_error_deg: 10.0  # 指令角と実測角に許す最大差

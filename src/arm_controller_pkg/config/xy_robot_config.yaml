@@ -20,7 +20,7 @@ z_tracking:
   stop_ratio: 0.05     # Continue until <= 1/20; no depth conversion.
   step_m: 0.005        # Bounded move, reobserve before the next one.
   max_cycle_travel_m: 0.100
-  speed_m_s: 0.010
+  speed_m_s: 0.010        # 通常移動速度。ROS/Picoの上限は0.050m/s。
   min_position_m: 0.005
   max_position_m: 0.450
   observation_timeout_sec: 0.30
@@ -52,14 +52,14 @@ ik_solver_params:
   max_joint_step_rad: 0.08
   damping: 0.025
   angle_length_m: 0.15
-# Joint-space limits retained from the existing five-Dynamixel mapping:
-# q1=[DXL1 80..270]-90, q2=[DXL3 60..265]-90, q3=[DXL5 15..315]-180.
+# Joint-space software limits. q3 is mounted upside down, so its -130..130°
+# joint range maps to Dynamixel motor angles 50..310° around the 180° reference.
 # These are configured software limits; confirm the mechanical envelope after
 # changing the first two actuators.
 joint_limits_deg:
-  - [5.0, 175.0] #q1
-  - [-30.0, 175.0] #q2
-  - [-150.0, 120.0] #q3
+  - [0.0, 180.0] #q1
+  - [-130.0, 130.0] #q2
+  - [-130.0, 130.0] #q3
 # q1/q2 CAN adapter through Arduino Uno R3. Assembly calibration measured
 # with base/q2/q3 axes collinear along +Y: q1=90 deg, q2=q3=0 deg.
 can_mixed_backend:
@@ -82,8 +82,10 @@ can_mixed_backend:
     reference_motor_cdeg: 17000  # Operator measured raw=170 deg at +Y straight.
     angle_trim_deg: 0.0
   q3:
-    # q3[deg] = Dynamixel_motor_deg - 180 + angle_trim_deg.
-    # Operator measured existing q3 display=0 deg at the same +Y straight pose.
+    # q3[deg] = direction*(Dynamixel_motor_deg - 180) + angle_trim_deg.
+    # The ID5 servo is mounted upside down; reverse its joint direction while
+    # retaining 180deg motor position as q3=0 until the straight-pose offset is remeasured.
+    direction: -1
     angle_trim_deg: 0.0
 dxl_params:
   U2D2_SERIAL_NUMBER: "FTAK87XF"
@@ -110,17 +112,17 @@ dxl_params:
   DXL_1_MAX_DEG: 270.0
   DXL_2_MIN_DEG: 90.0
   DXL_2_MAX_DEG: 280.0
-  DXL_3_MIN_DEG: 60.0
-  DXL_3_MAX_DEG: 265.0
-  DXL_4_MIN_DEG: 95.0
-  DXL_4_MAX_DEG: 300.0
-  DXL_5_MIN_DEG: 15.0
-  DXL_5_MAX_DEG: 315.0
+  DXL_3_MIN_DEG: 90.0
+  DXL_3_MAX_DEG: 190.0
+  DXL_4_MIN_DEG: 170.0
+  DXL_4_MAX_DEG: 270.0
+  DXL_5_MIN_DEG: 50.0
+  DXL_5_MAX_DEG: 310.0
   communication_timeout_ms: 40
   # Startup-only Goal Position readback polling (not an arrival wait).
   startup_readback_timeout_ms: 250
-  # Only 0 (strict) or 1 encoder count. See README for current-position checks.
-  startup_hold_tolerance_ticks: 1
+  # Allowed range is 0..3; 3 counts are about 0.264 degrees. See README for current-position checks.
+  startup_hold_tolerance_ticks: 3
 
 # The vision launch enables this cycle; circle/legacy tracker defaults stay disabled.
 harvest_cycle:

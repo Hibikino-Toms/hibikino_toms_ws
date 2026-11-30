@@ -183,6 +183,10 @@ class RealtimeTomatoDetector(Node):
         self.y_stage_enabled = bool(self.get_parameter('y_stage_enabled').value)
         if self.y_stage_enabled:
             self.frame_id = str(cfg['y_stage_tracking'].get('world_frame_id', 'tracking_base'))
+        self.y_stage_sample = None
+        self.y_stage_sub = (self.create_subscription(
+            String, '/arm_xy/y/state', self.y_stage_state_callback, 5)
+            if self.y_stage_enabled else None)
         self.fixed_z_m = float(self.target_cfg["fixed_z_m"])
         self.camera_reference_yaw = math.radians(float(
             self.target_cfg.get("camera_reference_yaw_deg", 100.0)))
@@ -232,24 +236,44 @@ class RealtimeTomatoDetector(Node):
                                                   reliability=ReliabilityPolicy.RELIABLE))
         self.declare_parameter("synthetic_camera", False)
         self.declare_parameter("show_window", True)
+        self.declare_parameter("record_video", False)
+        self.declare_parameter("video_output", "")
+        self.declare_parameter("video_fps", 15.0)
         self.declare_parameter('z_tracking_enabled', False)
         self.z_enabled = bool(self.get_parameter('z_tracking_enabled').value)
         self.z_status = None
         self.actual_z_m = self.fixed_z_m
         self.synthetic = bool(self.get_parameter("synthetic_camera").value)
         self.show_window = bool(self.get_parameter("show_window").value)
+        self.record_video = bool(self.get_parameter("record_video").value)
+        self.video_output = str(self.get_parameter("video_output").value).strip()
+        self.video_fps = float(self.get_parameter("video_fps").value)
+        if not math.isfinite(self.video_fps) or not 1.0 <= self.video_fps <= 60.0:
+            raise ValueError("video_fps must be within 1..60")
+        if self.record_video and self.video_output and not self.video_output.lower().endswith(".mp4"):
+            raise ValueError("video_output must use the .mp4 extension")
+        self.video_writer = None
+        self.video_frame_count = 0
+        self.grab_tool_points = None
+        self.grab_tool_points_received = 0.0
+        self.create_subscription(String, "/grab/tool_points", self.grab_tool_points_callback, 1)
         self.ready = False
         self.pose_history = deque(maxlen=100)
         self.sim_world = None
         self.last_capture = None
         self.last_frame_time = time.monotonic()
+        self.was_using_scout = False
         self.diag = {}
         weights = resolve_weights(self.config_path, self.detector_cfg["weights"])
         self.device = "synthetic"
+        self.half_precision = False
         if not self.synthetic:
             import torch
             device = self.detector_cfg.get("device", "auto")
             self.device = (0 if torch.cuda.is_available() else "cpu") if device == "auto" else device
+            self.half_precision = bool(self.detector_cfg.get("half_precision", False)) and (
+                torch.cuda.is_available() and str(self.device).lower() != "cpu"
+            )
             self._load_detector(weights)
 
         self.actual_pose = None
@@ -275,6 +299,9 @@ class RealtimeTomatoDetector(Node):
         self.window_created = False
         self.frame_count = 0
         self.last_rate_log = time.monotonic()
+        self.last_direction_log = time.monotonic()
+        self.direction_log_anchor = None
+        self.direction_pose_sample = None
         self.rate_samples = []
         if self.synthetic:
             self.color_intrinsics = rs.intrinsics()
@@ -289,6 +316,7 @@ class RealtimeTomatoDetector(Node):
         self.get_logger().info(
             f"Realtime tomato detector started: weights={weights}, target={self.rate_hz:g} Hz, "
             f"device={self.device}, python={sys.executable}, "
+            f"half_precision={self.half_precision}, "
             f"tracking_class={self.class_name}, display_classes={self.display_classes}, "
             f"masks={self.show_segmentation}, goal={'/arm_xy/world_goal' if self.y_stage_enabled else self.target_cfg.get('goal_topic', '/arm_xy/goal')}")
         self.get_logger().info(
@@ -302,6 +330,7 @@ class RealtimeTomatoDetector(Node):
         self._show_status("Waiting for D405 frames" if not self.synthetic else "Starting synthetic camera")
         self.declare_parameter('mission_enabled', False)
         self.declare_parameter('mission_config', '')
+        self.declare_parameter('d435_scout_enabled', False)
         self.mission = None
         if self.get_parameter('mission_enabled').value:
             if self.cut_scene is not None or self.harvest_enabled or not self.y_stage_enabled:
@@ -407,14 +436,39 @@ class RealtimeTomatoDetector(Node):
         for sensor in device.query_sensors():
             if sensor.supports(rs.option.global_time_enabled):
                 sensor.set_option(rs.option.global_time_enabled, 1.)
-        config = rs.config()
-        config.enable_device(self.camera_serial)
-        config.enable_stream(rs.stream.color, self.width, self.height, rs.format.bgr8,
-                             self.camera_fps)
-        config.enable_stream(rs.stream.depth, self.width, self.height, rs.format.z16,
-                             self.camera_fps)
-        self.pipeline = rs.pipeline(context)
-        self.profile = self.pipeline.start(config)
+        def start_pipeline(color_format):
+            config = rs.config()
+            config.enable_device(self.camera_serial)
+            config.enable_stream(rs.stream.color, self.width, self.height,
+                                 color_format, self.camera_fps)
+            config.enable_stream(rs.stream.depth, self.width, self.height,
+                                 rs.format.z16, self.camera_fps)
+            pipeline = rs.pipeline(context)
+            try:
+                profile = pipeline.start(config)
+            except Exception:
+                try:
+                    pipeline.stop()
+                except RuntimeError:
+                    pass
+                raise
+            return pipeline, profile
+
+        try:
+            self.pipeline, self.profile = start_pipeline(rs.format.bgr8)
+            self.d405_color_format = 'BGR8'
+        except RuntimeError as bgr_error:
+            # Some D405 USB/profile combinations expose YUYV but not BGR8.
+            # Fall back only for an explicit format-negotiation failure; do not
+            # hide USB-busy, disconnect, or other camera-start errors.
+            detail = str(bgr_error)
+            if 'Failed to resolve the request' not in detail or 'BGR8' not in detail or 'YUYV' not in detail:
+                raise
+            self.get_logger().warning(
+                'D405 does not expose BGR8 at the requested profile; '
+                'retrying with YUYV and converting frames to BGR for inference')
+            self.pipeline, self.profile = start_pipeline(rs.format.yuyv)
+            self.d405_color_format = 'YUYV'
         self.align = rs.align(rs.stream.color)
         self.color_intrinsics = rs.video_stream_profile(
             self.profile.get_stream(rs.stream.color)).get_intrinsics()
@@ -424,6 +478,7 @@ class RealtimeTomatoDetector(Node):
             f"Opened RealSense product={product} line={product_line}, "
             f"serial={self.camera_serial}, "
             f"color/depth={self.width}x{self.height}@{self.camera_fps}fps, "
+            f"color_format={self.d405_color_format}, "
             f"depth_scale={self.depth_scale:g}m/unit")
 
     def _stop_camera(self):
@@ -493,6 +548,25 @@ class RealtimeTomatoDetector(Node):
 
     def ready_callback(self, msg):
         self.ready = msg.data
+
+    def y_stage_state_callback(self, msg):
+        try:
+            state = json.loads(msg.data)
+            position = state.get('position_m')
+            # YAxisNode nests Pico homing telemetry under `firmware`; older
+            # status producers may expose `homed` at the top level. Accept the
+            # nested value when the compatibility field is absent.
+            homed = state.get('homed')
+            if homed is None:
+                firmware = state.get('firmware')
+                homed = firmware.get('homed') if isinstance(firmware, dict) else None
+            if (homed is not True or position is None or
+                    not math.isfinite(float(position)) or not math.isfinite(float(state['stamp']))):
+                return
+            if self.y_stage_sample is None or float(state['stamp']) > self.y_stage_sample[0]:
+                self.y_stage_sample = (float(state['stamp']), float(position), time.monotonic())
+        except (ValueError, KeyError, TypeError):
+            return
 
     def z_state_callback(self, msg):
         try:
@@ -616,6 +690,60 @@ class RealtimeTomatoDetector(Node):
                 delta[2] = (delta[2]+math.pi) % (2*math.pi)-math.pi
                 return pa + delta*((stamp-ta)/(tb-ta)), gap
         return nearest[1].copy(), gap
+
+    def _record_camera_direction(self, pose, stamp, target):
+        """Record signed image-right and measured camera-motion quantities."""
+        if pose is None:
+            return
+        camera_rotation = self.servo.camera_rotation(float(pose[2]))
+        right = np.asarray(camera_rotation[:2, 0], dtype=float)
+        norm = float(np.linalg.norm(right))
+        if not math.isfinite(norm) or norm < 1e-9:
+            return
+        right /= norm
+        offset = self.camera_to_ee[:3, 3]
+        camera_origin = pose[:2] + rotation(pose[2] - self.servo.reference)[:2] @ offset
+        values = dict(camera_right_axis_arm_base=right.tolist(),
+                      camera_origin_arm_base_xy_m=camera_origin.tolist(),
+                      direction_frame=self.frame_id,
+                      direction_sign_convention={
+                          'pixel_error_u_px': 'positive means target is right in image',
+                          'camera_right_command_m': 'positive means camera moves right',
+                          'camera_right_measured_step_m': 'positive means measured camera moved right'})
+        if self.direction_pose_sample is not None:
+            previous_stamp, previous_origin, previous_right = self.direction_pose_sample
+            if stamp <= previous_stamp:
+                return
+            values['camera_right_measured_step_m'] = float(
+                np.dot(camera_origin - previous_origin, previous_right))
+        self.direction_pose_sample = (stamp, camera_origin, right)
+
+        command_m = None
+        if target is not None:
+            target_origin = target[:2] + rotation(target[2] - self.servo.reference)[:2] @ offset
+            command_m = float(np.dot(target_origin - camera_origin, right))
+            values.update(camera_right_command_m=command_m, camera_right_command_direction=(
+                'RIGHT' if command_m > 1e-7 else 'LEFT' if command_m < -1e-7 else 'NEGLIGIBLE'))
+
+        now = time.monotonic()
+        if self.direction_log_anchor is None:
+            self.direction_log_anchor = (camera_origin, right)
+            self.last_direction_log = now
+        elif now - self.last_direction_log >= 1.0:
+            anchor_origin, anchor_right = self.direction_log_anchor
+            moved_right_m = float(np.dot(camera_origin - anchor_origin, anchor_right))
+            values['camera_right_measured_interval_m'] = moved_right_m
+            self.get_logger().info(
+                '[XY_DIRECTION] '
+                f"track={self.diag.get('track_id')} "
+                f"error_u_px={self.diag.get('pixel_error_u_px')} "
+                f"command_right_mm={None if command_m is None else round(1000*command_m, 3)} "
+                f"measured_right_mm={round(1000*moved_right_m, 3)} "
+                f"command={values.get('camera_right_command_direction', 'NONE')} "
+                '(positive=right, negative=left)')
+            self.direction_log_anchor = (camera_origin, right)
+            self.last_direction_log = now
+        self.diag.update(values)
 
     def _synthetic_frame(self):
         if getattr(self,'mission',None) is not None:
@@ -758,8 +886,27 @@ class RealtimeTomatoDetector(Node):
                          goal_yaw_rad=self.servo.yaw, vertical_controlled=getattr(self, 'z_enabled', False))
         allow_approach = (self.mission.begin() if getattr(self, 'mission', None) is not None
                           else self.harvest_allows_vision())
+        scout_active = bool(not self.synthetic and getattr(self, 'mission', None) is not None
+                            and self.mission.scout_inference_active())
         self.diag['harvest_state'] = getattr(self, 'harvest_mode', 'DISABLED')
         try:
+            if scout_active:
+                self.was_using_scout = True
+                self.diag['reason'] = 'd435_scout_active'
+                self.mission.process_scout()
+                preview = self.mission.scout_preview
+                if preview is not None:
+                    self._show_window(
+                        preview.copy(), capture_stamp=self.mission.scout_last_capture
+                    )
+                else:
+                    self._show_status('Waiting for D435 scout observations')
+                return
+            if self.was_using_scout:
+                self.was_using_scout = False
+                # Start the capture watchdog when D405 polling resumes.
+                self.last_frame_time = time.monotonic()
+                self.mission.scout_preview = None
             if self.synthetic:
                 if self.cut_scene is not None and self.actual_pose is not None:
                     if not hasattr(self, 'cut_simulation'):
@@ -798,7 +945,21 @@ class RealtimeTomatoDetector(Node):
                     self._show_status("D405 color or depth frame missing; no arm goal is sent.")
                     self._maybe_reconnect_camera()
                     return
-                image = np.asanyarray(color_frame.get_data()).copy()
+                color_data = np.asanyarray(color_frame.get_data())
+                if getattr(self, 'd405_color_format', 'BGR8') == 'YUYV':
+                    # librealsense exposes packed YUYV as uint16 HxW on some
+                    # builds, so reinterpret its bytes before OpenCV conversion.
+                    if (color_data.dtype == np.uint16 and
+                            color_data.shape == (self.height, self.width)):
+                        color_data = color_data.view(np.uint8).reshape(
+                            self.height, self.width, 2)
+                    elif (color_data.ndim == 2 and
+                          color_data.shape == (self.height, self.width * 2)):
+                        color_data = color_data.reshape(
+                            self.height, self.width, 2)
+                    image = cv2.cvtColor(color_data, cv2.COLOR_YUV2BGR_YUY2)
+                else:
+                    image = color_data.copy()
                 depth_image = np.asanyarray(depth_frame.get_data()) if depth_frame else None
                 self.last_frame_time = time.monotonic()
                 domain = color_frame.get_frame_timestamp_domain()
@@ -811,7 +972,9 @@ class RealtimeTomatoDetector(Node):
                 stamp = color_frame.get_timestamp()/1000. + self.get_clock().now().nanoseconds/1e9-time.time()
                 result = self.model.predict(source=image, imgsz=self.image_size,
                     conf=min(self.confidence,self.hook_peduncle_confidence) if self.hook_observations else self.confidence,
-                    iou=self.iou, device=self.device, verbose=False)[0]
+                    iou=self.iou, device=self.device,
+                    quantize=16 if self.half_precision else None,
+                    verbose=False)[0]
                 if self.hook_observations and result.boxes is not None and self.hook_peduncle_confidence!=self.confidence:
                     import torch
                     thresholds=torch.full_like(result.boxes.conf,self.confidence)
@@ -882,7 +1045,7 @@ class RealtimeTomatoDetector(Node):
                 if self.config['cutting']['observation_only']:
                     self.last_capture = stamp
                     self.diag['reason'] = scene['reason']
-                    self._draw(image, display_detections, selected, None, None)
+                    self._draw(image, display_detections, selected, None, None, stamp)
                     self.frame_count += 1
                     self.rate_samples.append(time.monotonic()-cycle_start)
                     return
@@ -925,7 +1088,8 @@ class RealtimeTomatoDetector(Node):
                 self.diag.update(track_id=self.servo.track_id, center_source=selected['center_source'],
                                  confidence=selected['confidence'], bbox=list(selected['box']),
                                  center=[float(u), float(v)],
-                                 pixel_error=(np.array([u, v])-self.servo.pixel).tolist(), depth_m=depth_m)
+                                 pixel_error=(np.array([u, v])-self.servo.pixel).tolist(),
+                                 pixel_error_u_px=float(u-self.servo.pixel[0]), depth_m=depth_m)
                 z_holds_xy = False
                 if getattr(self, 'z_enabled', False):
                     # Z uses the 2-D detection independently of depth validity.
@@ -979,7 +1143,7 @@ class RealtimeTomatoDetector(Node):
             elif target is not None:
                 self._publish_goal(target)
                 self.diag['goal_pose'] = target.tolist()
-            self._draw(image, display_detections, selected, target, depth_m)
+            self._draw(image, display_detections, selected, target, depth_m, stamp)
             self.frame_count += 1
             self.rate_samples.append(time.monotonic()-cycle_start)
         except Exception as exc:
@@ -1002,13 +1166,19 @@ class RealtimeTomatoDetector(Node):
                     + '\ncycle_context=' + json.dumps(context, default=str))
                 self.last_cycle_error_log = time.monotonic()
             self._show_status(str(exc)[:160])
+        else:
+            try:
+                self._record_camera_direction(pose, stamp, target if reason is None else None)
+            except Exception as exc:
+                self.get_logger().warning(f'XY direction diagnostics failed: {exc}',
+                                          throttle_duration_sec=5.)
         finally:
             self.diag.update(processing_sec=time.monotonic()-cycle_start,
                              stamp=self.get_clock().now().nanoseconds/1e9,
                              camera_frame_age_sec=max(0., time.monotonic()-self.last_frame_time),
                              camera_reconnect_count=getattr(self, 'camera_reconnect_count', 0),
                              segmentation_display=self.show_segmentation)
-            if getattr(self, 'mission', None) is not None:
+            if getattr(self, 'mission', None) is not None and not scout_active:
                 self.mission.finish(getattr(self, 'capture_stamp', 0.))
             try:
                 self.diag_pub.publish(String(data=json.dumps(self.diag, allow_nan=False)))
@@ -1034,15 +1204,15 @@ class RealtimeTomatoDetector(Node):
                         .55, (0, 220, 255), 1)
         self._show_window(image)
 
-    def _show_window(self, image):
-        if not self.show_window:
+    def _show_window(self, image, capture_stamp=None):
+        if not self.show_window and not self.record_video:
             return
         # A mutually-exclusive ROS callback group prevents overlap, but a
         # thread pool can still move successive callbacks between workers.
         # Qt-backed HighGUI requires a stable GUI thread, including cleanup.
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("OpenCV GUI must run on the main thread; use SingleThreadedExecutor")
-        if not self.window_created:
+        if self.show_window and not self.window_created:
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
             if self.cut_scene is not None:
                 cv2.setMouseCallback(self.window_name, self._cut_mouse)
@@ -1051,6 +1221,10 @@ class RealtimeTomatoDetector(Node):
             self.cut_scene.draw(image)
         if getattr(self,'mission',None) is not None:
             self.mission.draw(image)
+        if self.record_video:
+            self._write_video_frame(image, capture_stamp)
+        if not self.show_window:
+            return
         cv2.imshow(self.window_name, image)
         key = cv2.waitKey(1) & 0xFF
         if key in (ord('q'), 27):
@@ -1104,7 +1278,7 @@ class RealtimeTomatoDetector(Node):
         return {'tomato': (0, 0, 255), 'peduncle': (0, 200, 255),
                 'main-stem': (0, 200, 0)}.get(class_name.lower(), (255, 180, 0))
 
-    def _draw(self, image, detections, selected, target, depth_m):
+    def _draw(self, image, detections, selected, target, depth_m, capture_stamp=None):
         if getattr(self,'mission',None) is not None:
             roi=self.mission.cfg['selection']['roi_ratio']
             h,w=image.shape[:2]
@@ -1174,14 +1348,84 @@ class RealtimeTomatoDetector(Node):
                 f"unripe < {(self.ripeness.threshold-self.ripeness.margin)*100:.0f}% | display only"]
         for i, line in enumerate(text):
             cv2.putText(image, line, (10, 25+25*i), cv2.FONT_HERSHEY_SIMPLEX, .45, (255,255,255), 1)
+        if self._draw_grab_tool_points(image, capture_stamp):
+            cv2.putText(image, "Purple: EE fingertip obstacle samples",
+                        (10, image.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                        .42, (255, 0, 255), 1)
         # Show exactly one fully annotated image per successful cycle. A raw
         # preview here and another imshow after inference causes flickering.
-        self._show_window(image)
+        self._show_window(image, capture_stamp=capture_stamp)
+
+    def grab_tool_points_callback(self, msg):
+        try:
+            payload = json.loads(msg.data)
+            stamp = float(payload["stamp"])
+            points = payload["points"]
+            if not math.isfinite(stamp) or not isinstance(points, list):
+                return
+            parsed = []
+            for point in points:
+                if (not isinstance(point, list) or len(point) != 2
+                        or not all(math.isfinite(float(value)) for value in point)):
+                    return
+                parsed.append((int(round(float(point[0]))), int(round(float(point[1])))))
+            self.grab_tool_points = (stamp, parsed)
+            self.grab_tool_points_received = time.monotonic()
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return
+
+    def _draw_grab_tool_points(self, image, capture_stamp):
+        sample = self.grab_tool_points
+        if (sample is None or not sample[1]
+                or time.monotonic() - self.grab_tool_points_received > 0.25
+                or capture_stamp is None
+                or abs(float(capture_stamp) - sample[0]) > 0.25):
+            return False
+        h, w = image.shape[:2]
+        for u, v in sample[1]:
+            if 0 <= u < w and 0 <= v < h:
+                cv2.circle(image, (u, v), 2, (255, 0, 255), -1)
+        return True
+
+    def _write_video_frame(self, image, capture_stamp=None):
+        if self.video_writer is None:
+            from datetime import datetime
+            from pathlib import Path
+
+            path = Path(self.video_output).expanduser() if self.video_output else (
+                Path.cwd() / "records" / ("camera_view_%s.mp4" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.video_output = str(path.resolve())
+            self.video_writer = cv2.VideoWriter(
+                self.video_output, cv2.VideoWriter_fourcc(*"mp4v"),
+                self.video_fps, (int(image.shape[1]), int(image.shape[0])),
+            )
+            if not self.video_writer.isOpened():
+                self.get_logger().error("MP4 recorder could not open: " + self.video_output)
+                self.video_writer.release()
+                self.video_writer = None
+                self.record_video = False
+                return
+            self.get_logger().info(
+                f"Camera view recording started: {self.video_output} at {self.video_fps:g} fps"
+            )
+        self.video_writer.write(image)
+        self.video_frame_count += 1
 
     def destroy_node(self):
         try:
+            if getattr(self,'mission',None) is not None:
+                self.mission.stop_scout_camera()
             self._stop_camera()
         finally:
+            if self.video_writer is not None:
+                self.video_writer.release()
+                self.get_logger().info(
+                    f"Camera view recording saved: {self.video_output}; "
+                    f"frames={self.video_frame_count}"
+                )
+                self.video_writer = None
             if self.window_created:
                 cv2.destroyAllWindows()
             super().destroy_node()

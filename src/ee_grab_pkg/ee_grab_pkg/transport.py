@@ -11,7 +11,7 @@ import socketserver
 import threading
 import time
 
-LIMITS = {2: (90.0, 270.0), 3: (90.0, 192.0), 4: (168.0, 270.0)}
+LIMITS = {2: (90.0, 270.0), 3: (90.0, 190.0), 4: (170.0, 270.0)}
 
 
 def request(path, operation, **fields):
@@ -186,6 +186,7 @@ class SharedDxlServer:
             speed = float(message.get("speed_deg_s", 3.0))
             if not math.isfinite(speed) or not 0 < speed <= 20:
                 raise ValueError("invalid EE speed")
+            held_degrees = []
             for ident in (2, 3, 4):
                 desired = 3 if ident == 2 else 5
                 if self.read(ident, 64, 1) and self.read(ident, 11, 1) != desired:
@@ -200,19 +201,50 @@ class SharedDxlServer:
                     self.write(
                         ident, 102, min(round(cap / 2.69), self.read(ident, 38, 2)), 2
                     )
-                self.write(ident, 112, max(1, math.floor(speed / (0.229 * 6))), 4)
+                # Profile Velocity is quantized in 0.229 rpm = 1.374 deg/s
+                # steps. Round up so the hardware profile does not cap the
+                # software trajectory below its requested speed.
+                profile_velocity = max(1, math.ceil(speed / (0.229 * 6)))
+                self.write(ident, 112, profile_velocity, 4)
                 self.write(ident, 108, 2, 4)
-                self.write(ident, 116, self.read(ident, 132, 4), 4)
+                present = self.read(ident, 132, 4)
+                if not 0 <= present < 4096:
+                    raise RuntimeError(f"EE ID{ident} position {present} outside encoder range")
+                self.write(ident, 116, present, 4)
+                held_degrees.append(present * 360 / 4096)
                 self.write(ident, 64, 1, 1)
             self.enabled = True
             self.last_command = time.monotonic()
-            return dict(enabled=True)
-        if op != "move" or not self.enabled:
+            return dict(enabled=True, degrees=held_degrees)
+        if op not in ("move", "home_step", "keepalive") or not self.enabled:
             raise ValueError("enable EE before move")
+        if op == "keepalive":
+            self.last_command = time.monotonic()
+            return dict(accepted=True)
         angles = message["degrees"]
         if len(angles) != 3 or not all(math.isfinite(v) for v in angles):
             raise ValueError("invalid EE angles")
         measured = self.sample()["axes"]
+        if op == "home_step":
+            # Homing steps may remain outside the software limits while
+            # returning an axis to range. Never write an outward step, even
+            # if telemetry changed by a count since the caller sampled it.
+            home = message["home_degrees"]
+            if len(home) != 3 or not all(
+                LIMITS[axis["id"]][0] <= target <= LIMITS[axis["id"]][1]
+                for axis, target in zip(measured, home)
+            ):
+                raise ValueError("invalid EE home angles")
+            safe_angles = []
+            for axis, angle, target in zip(measured, angles, home):
+                current = axis["degree"]
+                if not 0 <= current <= 4095 * 360 / 4096:
+                    raise RuntimeError(f"EE ID{axis['id']} position outside encoder range")
+                lower, upper = sorted((current, target))
+                safe_angles.append(max(lower, min(angle, upper)))
+            self.write_goals(safe_angles)
+            self.last_command = time.monotonic()
+            return dict(accepted=True, degrees=safe_angles)
         for axis, angle in zip(measured, angles):
             low, high = LIMITS[axis["id"]]
             current = axis["degree"]
@@ -224,7 +256,8 @@ class SharedDxlServer:
                 and low <= angle <= current
             )
             if not (inside or recovering):
-                raise ValueError("EE target would exceed limit away from range")
+                raise ValueError(f"EE ID{axis['id']} target {angle:.2f} deg outside "
+                                 f"{low:g}..{high:g} deg at measured {current:.2f} deg")
         self.write_goals(angles)
         self.last_command = time.monotonic()
         return dict(accepted=True)
@@ -235,10 +268,11 @@ class SharedDxlServer:
             if self.enabled and time.monotonic() - self.last_command > 0.6:
                 try:
                     with self.q3.io_lock:
-                        self.hold()
-                        self.fault = (
-                            "EE command lease expired; explicit restart required"
-                        )
+                        if self.enabled and time.monotonic() - self.last_command > 0.6:
+                            self.hold()
+                            self.fault = (
+                                "EE command lease expired; explicit restart required"
+                            )
                 except Exception as exc:
                     self.fault = "EE watchdog hold failed: " + str(exc)
 

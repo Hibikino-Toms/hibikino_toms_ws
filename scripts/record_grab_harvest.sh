@@ -4,9 +4,19 @@ set -o pipefail
 workspace_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 records_dir="$workspace_root/records"
 mkdir -p "$records_dir"
+record_video=false
+launch_args=()
+for arg in "$@"; do
+  if [[ "$arg" == "--record-video" ]]; then
+    record_video=true
+  else
+    launch_args+=("$arg")
+  fi
+done
 timestamp="$(date +%Y%m%d_%H%M%S)"
 log_file="$records_dir/grab_harvest_${timestamp}.log"
 bag_dir="$records_dir/grab_harvest_${timestamp}_bag"
+video_file="$records_dir/grab_harvest_${timestamp}_camera.mp4"
 bag_log="$records_dir/grab_harvest_${timestamp}_rosbag.log"
 tegrastats_log="$records_dir/grab_harvest_${timestamp}_tegrastats.log"
 ik_diag_file="$records_dir/grab_harvest_${timestamp}_ik_limits.log"
@@ -56,6 +66,9 @@ finish() {
     "$log_file" "$bag_dir" "$bag_log" "$tegrastats_log" "$hardware_log_file" \
     "$tracker_diag_file" "$y_diag_file" "$motion_diag_file" "$kernel_log_file" \
     "$ik_diag_file" "$sweep_diag_file"
+  if [[ "$record_video" == true ]]; then
+    printf 'Camera view video: %s\n' "$video_file"
+  fi
   exit "$exit_code"
 }
 trap 'exit 130' INT
@@ -72,6 +85,10 @@ printf 'Saving launch output to %s\n' "$log_file"
 printf 'Saving ROS bag to %s\n' "$bag_dir"
 printf 'Saving Jetson resource metrics to %s\n' "$tegrastats_log"
 printf 'Saving tracker/Y diagnostics to %s and %s\n' "$tracker_diag_file" "$y_diag_file"
+if [[ "$record_video" == true ]]; then
+  printf 'Saving displayed D405/D435 camera view to %s\n' "$video_file"
+  launch_args+=("record_video:=true" "video_output:=$video_file")
+fi
 cd "$workspace_root"
 
 # Capture device identities before any node opens the serial ports.
@@ -100,6 +117,8 @@ fi
 ros2 bag record -o "$bag_dir" \
   /patrol/state \
   /patrol/command \
+  /patrol/scene \
+  /patrol/scout_scene \
   /grab/state \
   /grab/timing \
   /grab/motion \
@@ -149,6 +168,6 @@ ros2 launch vision_pkg vision_grab_harvest.launch.py \
   synthetic_camera:=false \
   auto_start:=false \
   show_window:=true \
-  "$@" 2>&1 | tee "$log_file"
+  "${launch_args[@]}" 2>&1 | tee "$log_file"
 launch_status=$?
 exit "$launch_status"

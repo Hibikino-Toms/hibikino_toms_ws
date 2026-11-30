@@ -10,8 +10,8 @@ from collections import deque
 
 def _home_speed(config):
     speed = float(config.get('home_speed_m_s', .005))
-    if not math.isfinite(speed) or not .0005 <= speed <= .020:
-        raise ValueError('z_tracking.home_speed_m_s must be within 0.0005..0.020 m/s')
+    if not math.isfinite(speed) or not .0005 <= speed <= .050:
+        raise ValueError('z_tracking.home_speed_m_s must be within 0.0005..0.050 m/s')
     return speed
 
 
@@ -163,9 +163,9 @@ class ZTrackingCoordinator:
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f'z_tracking.{key} must be positive and finite')
         if (self.cfg['min_position_m'] >= self.cfg['max_position_m'] or
-                self.cfg['max_position_m'] > .450 or self.cfg['speed_m_s'] > .020 or
+                self.cfg['max_position_m'] > .450 or self.cfg['speed_m_s'] > .050 or
                 self.cfg['trigger_error_m'] < .010):
-            raise ValueError('invalid Z range, speed (>20mm/s), or trigger (<10mm)')
+            raise ValueError('invalid Z range, speed (>50mm/s), or trigger (<10mm)')
         self.backend = backend
         self.phase = 'WAITING_STATUS'
         self.reason = 'waiting_for_z_status'

@@ -107,8 +107,8 @@ class DynamixelFiveMotorBackend:
 
     def _startup_tolerance(self):
         value = self.params.get("startup_hold_tolerance_ticks", 1)
-        if isinstance(value, bool) or value not in (0, 1):
-            raise ValueError("startup_hold_tolerance_ticks must be 0 or 1")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3:
+            raise ValueError("startup_hold_tolerance_ticks must be an integer from 0 to 3")
         return int(value)
 
     def _validate_startup_tick(self, motor_id, tick):
@@ -124,8 +124,9 @@ class DynamixelFiveMotorBackend:
         """Poll the goal register only; never wait for physical arrival.
 
         A successful write acknowledgement alone is not a verified goal value.
-        A one-count difference is accepted ONLY with torque off and a second
-        goal read matching fresh measured position. Larger discrepancies fail.
+        A difference within the configured tolerance is accepted only with
+        torque off and a second goal read matching fresh measured position.
+        Larger discrepancies fail.
         """
         started = time.monotonic()
         timeout = float(self.params.get("startup_readback_timeout_ms", 100)) / 1000.

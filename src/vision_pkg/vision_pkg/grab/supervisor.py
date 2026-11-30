@@ -16,6 +16,12 @@ class GrabSupervisor(PatrolSupervisor):
         self.grab_boot = None
         self.grab_health = None
         self.ee_health = None
+        self.ee_home = None
+        self.ee_enable_confirmed_stamp = None
+        self.handover_wait_token = None
+        self.handover_wait_started = None
+        self.handover_wait_expired = False
+        self.ee_command_pub = self.create_publisher(String, "/ee_grab/command", 1)
         self.create_service(Trigger,"/patrol/grab_retry",self.retry_grab)
         self.create_subscription(String, "/grab/state", self.receive_grab, 1)
         self.create_subscription(String, "/grab/state", self.receive_grab_health, 1)
@@ -49,7 +55,8 @@ class GrabSupervisor(PatrolSupervisor):
         return (time.monotonic() - received < 0.6
                 and self.valid_stamp(d.get("stamp"), 0.6)
                 and d.get("phase") in (
-                    "WAIT_HANDOVER", "DONE", "BLOCKED", "RESULT_UNKNOWN", "STOPPED"
+                    "WAIT_HANDOVER", "DONE", "EXHAUSTED", "TRUSS_SKIPPED",
+                    "BLOCKED", "RESULT_UNKNOWN", "STOPPED"
                 ))
 
     def ee_ready(self):
@@ -63,6 +70,74 @@ class GrabSupervisor(PatrolSupervisor):
 
     def grab_ready(self):
         return self.worker_ready() and self.ee_ready()
+
+    def publish_ee_command(self, command):
+        self.ee_command_pub.publish(String(data=json.dumps(dict(command, stamp=self.ros_time()))))
+
+    def stop_ee_home(self):
+        if self.ee_home is not None:
+            self.publish_ee_command(dict(self.ee_home, op="stop"))
+            self.ee_home = None
+        self.ee_enable_confirmed_stamp = None
+
+    def transition(self, state, reason, mode=None):
+        if self.state == "INITIALIZING" and state != "INITIALIZING":
+            self.stop_ee_home()
+        super().transition(state, reason, mode)
+        if state == "HOLD" and str(reason).startswith("approach_complete;"):
+            self.handover_wait_token = (self.session, self.cycle, self.request_id)
+            self.handover_wait_started = time.monotonic()
+            self.handover_wait_expired = False
+        elif state != "HOLD":
+            self.handover_wait_token = None
+            self.handover_wait_started = None
+            self.handover_wait_expired = False
+
+    def finish_initialization(self, arm_ready):
+        measurement_stamp = self.tracker[0].get("measurement_stamp")
+        if not self.valid_stamp(measurement_stamp, self.pc["status_timeout_sec"]):
+            if self.ee_home is not None:
+                self.fault("arm_measurement_stale_during_ee_initialization")
+            return False
+        if not arm_ready:
+            if self.ee_home is None:
+                return False
+            if self.ee_home["op"] == "home":
+                self.fault("arm_stop_lost_during_ee_home")
+                return False
+            # Enabling writes a hold at the measured EE position. A shared bus
+            # delay may invalidate the arm stop window. Renew only that hold
+            # until we have a new stop window and can authorize EE motion.
+        if self.ee_health is None or not self.fresh(self.ee_health):
+            if self.ee_home is not None:
+                self.fault("ee_feedback_lost_during_home")
+            return False
+        ee = self.ee_health[0]
+        if ee.get("fault"):
+            self.fault("ee_home_failed: " + ee["fault"])
+            return False
+        if self.ee_home is not None and self.ee_home["ee_boot"] != ee["boot"]:
+            self.fault("ee_restarted_during_home")
+            return False
+        if not self.ee_ready():
+            return False
+        if self.ee_home is None:
+            self.ee_home = dict(op="enable", ee_boot=ee["boot"],
+                                token=f"{self.session}:{self.request_id}:ee_enable")
+            self.get_logger().info("Startup EE enable at measured position")
+        elif ee.get("token") == self.ee_home["token"] and ee.get("done") and ee.get("enabled"):
+            if self.ee_home["op"] == "home":
+                self.get_logger().info(f"Startup EE home confirmed at {ee.get('degrees')} deg")
+                return True
+            if self.ee_enable_confirmed_stamp is None:
+                self.ee_enable_confirmed_stamp = ee["stamp"]
+            stop_window = self.cfg["mechanism"]["stop_window_sec"]
+            if arm_ready and measurement_stamp >= self.ee_enable_confirmed_stamp + stop_window:
+                self.ee_home = dict(op="home", ee_boot=ee["boot"],
+                                    token=f"{self.session}:{self.request_id}:ee_home")
+                self.get_logger().info(f"Startup EE homing from {ee.get('degrees')} deg")
+        self.publish_ee_command(self.ee_home)
+        return False
 
     def service(self, name, response):
         if name == "start" and not self.worker_ready():
@@ -118,6 +193,7 @@ class GrabSupervisor(PatrolSupervisor):
                 and self.grab_seen != token
                 and self.expected_tracker("HOLD")
                 and self.tracker[0]["stopped"]
+                and not self.handover_wait_expired
                 and self.grab_ready()
             ):
                 self.grab_seen = token
@@ -132,14 +208,22 @@ class GrabSupervisor(PatrolSupervisor):
                 and self.tracker[0]["stopped"]
                 and not self.grab_ready()
             ):
-                missing = (
-                    "grab_harvest heartbeat unavailable"
-                    if not self.worker_ready()
-                    else "EE measured feedback unavailable"
-                )
-                self.transition(
-                    "HOLD", missing + "; near-harvest handoff blocked", "HOLD"
-                )
+                token = (self.session, self.cycle, self.request_id)
+                if self.handover_wait_token != token or self.handover_wait_started is None:
+                    self.handover_wait_token = token
+                    self.handover_wait_started = now
+                    self.handover_wait_expired = False
+                if (not self.handover_wait_expired
+                        and now - self.handover_wait_started >= 1.0):
+                    missing = ("grab_harvest" if not self.worker_ready() else "EE")
+                    self.handover_wait_expired = True
+                    self.report(
+                        "grab_handover_timeout",
+                        missing + " state did not arrive within 1s; arm remains held",
+                    )
+                    self.get_logger().warning(
+                        "near-harvest handover timed out after 1s; preserved approach HOLD reason"
+                    )
             return
         self.cancel_navigation()
         if not self.base_stopped():
@@ -170,6 +254,27 @@ class GrabSupervisor(PatrolSupervisor):
             self.transition(
                 "HOLD", "grab " + d["phase"] + "; c returns to patrol", "HOLD"
             )
+        elif d.get("phase") == "EXHAUSTED":
+            self.remember_selected_target("approach_checked")
+            self.report("truss_exhausted", d.get("reason", "no ripe fruit remains"))
+            self.transition(
+                "RETURNING",
+                "EE reset complete; home mechanism and resume saved patrol position",
+                "RETURN",
+            )
+        elif d.get("phase") == "TRUSS_SKIPPED":
+            self.remember_selected_target("approach_checked")
+            self.report("truss_view_search_exhausted", d.get("reason", "no feasible entry"))
+            self.transition(
+                "RETURNING",
+                "view search exhausted; home mechanism and resume saved patrol position",
+                "RETURN",
+            )
+
+    def destroy_node(self):
+        if rclpy.ok():
+            self.stop_ee_home()
+        return super().destroy_node()
 
 
 def main(args=None):

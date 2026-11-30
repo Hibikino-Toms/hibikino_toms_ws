@@ -1,6 +1,6 @@
 # D405による巡回・房候補選択・接近・保持・巡回復帰
 
-詳細な収穫・EE操作を含まない新しい経路です。従来のNavigation、カメラ推論、アーム/Y/Zバックエンドを利用します。
+この基本Launchは従来どおりD405で房候補選択・接近・保持・巡回復帰を行います。2本指の統合Launch（`vision_grab_harvest.launch.py`）では、設定によりD435による先行房探索とD405への粗位置合わせを加え、その後D405の追従へ引き継ぎます。従来のNavigation、カメラ推論、アーム/Y/Zバックエンドは共用します。
 新Launchは `my_nav_package patrol_approach.launch.py`、統括ノードは `harvest_task_pkg patrol_supervisor` です。
 既存 `navigation_all.launch.py` / `crawler_auto_harvest.launch.py` / `vision_xy_tracking.launch.py` は従来の用途で使用できます。
 
@@ -24,6 +24,8 @@ IDLE（s待ち、モーターポート未接続）
  → RETURNING（探索姿勢へ実測復帰）
  → PATROL（中断した同じNav2目標を再送）
 ```
+
+2本指統合Launchで `d435_scout_enabled:=true` かつ実カメラを使う場合は、巡回中のD405候補選択をD435に置き換え、`STOPPING_BASE → COARSE_ALIGNMENT → D405_ACQUIRE → APPROACH` と進みます。D435房代表点は `/patrol/scout_scene`、状態内の `d435_scout` に出ます。D405との追跡ID照合はせず、粗位置到達後にD405で独立して熟果を選びます。基本の `patrol_approach.launch.py` はD405単独経路のままです。
 
 巡回中に探索姿勢の保持条件が継続して外れた場合は、
 `PATROL → STOPPING_FOR_POSTURE → RESTORING_EXPLORATION → PATROL`で自動補正する。
@@ -66,6 +68,7 @@ ros2 run harvest_task_pkg patrol_keys
 
 | キー | 動作 |
 |---|---|
+| `f` | `/patrol/confirm_stationary` を呼び、固定ベースであることを統括ノードへ通知 |
 | `s` | IDLEから初期化・探索開始 |
 | `h` | HOLDでクリックした果実のフック照準を観測開始 |
 | `c` | HOOK_CONFIRMEDから探索姿勢へ戻り、中断した巡回目標へ再開 |
@@ -106,10 +109,9 @@ ros2 launch my_nav_package patrol_approach.launch.py \
   synthetic_camera:=false show_window:=true
 ```
 
-クローラを固定・停止したことを確認してから、別端末で次を実行し、`patrol_keys` の`s`を押します。
+クローラを固定・停止したことを確認してから、別端末で操作クライアントを起動し、`f`、続けて`s`を押します。`f`は手動での固定確認を登録するだけで、台車を停止させたり、状態をリセットしたりしません。
 
 ```bash
-ros2 service call /patrol/confirm_stationary std_srvs/srv/Trigger '{}'
 ros2 run harvest_task_pkg patrol_keys
 ```
 

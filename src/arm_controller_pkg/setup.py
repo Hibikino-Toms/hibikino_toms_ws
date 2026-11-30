@@ -12,7 +12,10 @@ setup(
         ('share/' + package_name, ['package.xml', 'README_xy_tracking_ja.md']),
         ('share/' + package_name + '/config', [
             'config/xy_robot_config.yaml', 'config/xy_tracking_params.yaml']),
-        ('share/' + package_name + '/launch', ['launch/xy_circle_demo.launch.py']),
+        ('share/' + package_name + '/launch', [
+            'launch/xy_circle_demo.launch.py',
+            'launch/arm_joint_monitor.launch.py',
+        ]),
     ],
     install_requires=['setuptools', 'numpy', 'PyYAML'],
     zip_safe=True,
@@ -42,6 +45,7 @@ setup(
         'arm_stage_tracker = arm_controller_pkg.arm_controller_stage_tracker:main',
         'arm_cut_tracker = arm_controller_pkg.arm_controller_cut_tracker:main',
         'arm_xy_circle_demo = arm_controller_pkg.xy_circle_demo:main',
+        'arm_joint_monitor = arm_controller_pkg.arm_joint_monitor:main',
         ],
     },
 )

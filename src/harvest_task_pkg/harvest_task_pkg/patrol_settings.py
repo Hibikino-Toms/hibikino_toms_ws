@@ -23,6 +23,34 @@ def validate(cfg):
         raise ValueError('exploration_correction_confirm_sec must be positive and <= settle_timeout_sec')
     if type(patrol['exploration_correction_max_attempts']) is not int or patrol['exploration_correction_max_attempts']<1:
         raise ValueError('exploration_correction_max_attempts must be an integer >=1')
+    scout=cfg.setdefault('scout_camera',{'enabled':False})
+    if not isinstance(scout,dict):
+        raise ValueError('scout_camera must be a mapping')
+    scout.setdefault('enabled',False)
+    if type(scout['enabled']) is not bool:
+        raise ValueError('scout_camera.enabled must be boolean')
+    if scout['enabled']:
+        if not str(scout.get('serial_number','')).strip():
+            raise ValueError('scout_camera.serial_number is required when enabled')
+        for key in ('width','height','fps'):
+            if type(scout.get(key)) is not int or scout[key]<=0:
+                raise ValueError('scout_camera.'+key+' must be a positive integer')
+        for key in ('inference_rate_hz',
+                    'frame_timeout_sec','d405_standoff_xy_m',
+                    'd405_acquire_timeout_sec','coarse_timeout_sec'):
+            value=float(scout.get(key,float('nan')))
+            if not math.isfinite(value) or value<=0:
+                raise ValueError('scout_camera.'+key+' must be positive and finite')
+        for key in ('d405_height_above_target_m','mount_yaw_deg','mount_pitch_down_deg'):
+            value=float(scout.get(key,float('nan')))
+            if not math.isfinite(value):
+                raise ValueError('scout_camera.'+key+' must be finite')
+        translation=scout.get('mount_translation_tracking_m')
+        if (not isinstance(translation,list) or len(translation)!=3 or
+                not all(math.isfinite(float(v)) for v in translation)):
+            raise ValueError('scout_camera.mount_translation_tracking_m must be finite XYZ')
+        if type(scout.get('moves_with_y_stage')) is not bool:
+            raise ValueError('scout_camera.moves_with_y_stage must be boolean')
     recovery=cfg.setdefault('recovery',{})
     if not isinstance(recovery,dict):
         raise ValueError('recovery must be a mapping')
@@ -83,6 +111,8 @@ def validate(cfg):
         raise ValueError('final Z stop < trigger <= vertical arrival tolerance is required')
     if type(cfg['selection']['require_ripe']) is not bool:
         raise ValueError('selection.require_ripe must be boolean')
+    if scout['enabled'] and scout['inference_rate_hz']*selection['detection_window_sec'] < selection['detection_min_frames']:
+        raise ValueError('scout inference rate cannot provide selection.detection_min_frames within detection_window_sec')
     q=cfg['mechanism']['exploration_joints_deg']
     if len(q)!=3 or not all(math.isfinite(v) for v in q):
         raise ValueError('exploration_joints_deg must contain three finite angles')

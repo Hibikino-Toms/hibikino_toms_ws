@@ -33,7 +33,7 @@ int main() {
   parse("ZMOVE,203,10,10.000junk");assert(!moving());
   assert(Serial.output.str().find("MALFORMED_SPEED")!=std::string::npos);
   parse("ZMOVE,204,10,nan");assert(!moving());
-  parse("ZMOVE,205,10,20.001");assert(!moving());
+  parse("ZMOVE,205,10,50.001");assert(!moving());
 
   reset();run(1000);
   assert(downSteps==0 && upSteps==0 && !homed && levels[AWO]==LOW);
@@ -76,7 +76,7 @@ int main() {
   assert(!moving() && !homed && faultIs("MOTION_TIMEOUT"));
 
   reset();calibrated();parse("ZMOVE,1,451,10");assert(!moving());
-  parse("ZMOVE,1,225,25");assert(!moving());
+  parse("ZMOVE,1,225,50.001");assert(!moving());
   Serial.output.str("");parse("3,226");run(2000);
   assert(!modern && !moving() && Serial.output.str()=="3 226\n");
   Serial.output.str("");parse("0,0");assert(!powered && levels[AWO]==HIGH);

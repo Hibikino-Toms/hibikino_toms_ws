@@ -1,8 +1,9 @@
 """Conservative visual fruit groups. A visual group is not botanical proof.
 
 Fruit tracks are matched one-to-one. Groups use scale-normalised proximity,
-with optional depth coherence for an already selected target.
-Locked groups never silently substitute a new component after split/merge.
+with optional depth coherence for an already selected target. Once selected,
+the original fruit-track IDs are the lock: neighboring groups may merge in the
+image grouping without replacing or invalidating those anchor tracks.
 """
 import math
 import uuid
@@ -28,6 +29,11 @@ class ClusterObserver:
                     'depth_coherence_m', 'center_filter_alpha', 'max_center_step_px'):
             if not math.isfinite(float(cfg[key])) or cfg[key] <= 0:
                 raise ValueError('invalid clusters.'+key)
+        for key, default in (('fruit_gate_m', .10), ('association_ambiguity_m', .012),
+                             ('association_ambiguity_px', 5.0)):
+            value=float(cfg.get(key,default))
+            if not math.isfinite(value) or value<=0:
+                raise ValueError('invalid clusters.'+key)
         if not 0 < cfg['center_filter_alpha'] <= 1:
             raise ValueError('center_filter_alpha must be within (0,1]')
 
@@ -38,7 +44,7 @@ class ClusterObserver:
         self.detection_frames.clear()
         self.detection_window_started = None
         self.locked = dict(id=group_id, anchors=set(g['members']), center=np.array(g['center']),
-                           last_seen=g['stamp'], merged_with=set())
+                           last_seen=g['stamp'])
         return True
 
     def unlock(self):
@@ -61,21 +67,45 @@ class ClusterObserver:
         previous = {i: f for i, f in self.fruits.items()
                     if stamp-f['stamp'] <= self.cfg['fruit_lost_sec']}
         pairs = []
+        metric_gate=float(self.cfg.get('fruit_gate_m',.10))
         for index, det in enumerate(detections):
             area = self._area(det)
+            metric_candidates=[]
+            pixel_candidates=[]
+            det_point=self._metric_point(det)
             for ident, old in previous.items():
                 ratio = area/self._area(old['det'])
-                distance = np.linalg.norm(np.array(det['center'])-old['det']['center'])
-                if .4 <= ratio <= 2.5 and distance <= self.cfg['fruit_gate_px']:
-                    pairs.append((float(distance), index, ident))
+                pixel_distance = float(np.linalg.norm(
+                    np.array(det['center'])-old['det']['center']))
+                if not .4 <= ratio <= 2.5:
+                    continue
+                old_point=self._metric_point(old['det'])
+                if det_point is not None and old_point is not None:
+                    metric_distance=float(np.linalg.norm(det_point-old_point))
+                    if metric_distance<=metric_gate:
+                        metric_candidates.append((metric_distance,index,ident,True))
+                        continue
+                if pixel_distance<=self.cfg['fruit_gate_px']:
+                    pixel_candidates.append((pixel_distance,index,ident,False))
+            # D435 fruit coordinates are transformed into the stationary
+            # tracking frame, including the measured Y-stage displacement.
+            # Prefer that metric association when available; retain pixel
+            # matching as a fallback for missing/noisy depth.
+            pairs.extend(metric_candidates if metric_candidates else pixel_candidates)
         used, assigned, ambiguous = set(), {}, set()
         # Close alternatives to either endpoint are ambiguous, not identity swaps.
-        for distance, index, ident in sorted(pairs):
+        ambiguity_px=float(self.cfg.get('association_ambiguity_px',5.0))
+        ambiguity_m=float(self.cfg.get('association_ambiguity_m',.012))
+        for distance, index, ident, metric in sorted(pairs,
+                key=lambda p:(not p[3],p[0],p[1],p[2])):
             if index in assigned or ident in used:
                 continue
-            rivals = [p[0] for p in pairs if p[1] == index and p[2] != ident and p[2] not in used]
-            reverse = [p[0] for p in pairs if p[2] == ident and p[1] != index and p[1] not in assigned]
-            if any(abs(value-distance) < self.cfg['association_ambiguity_px'] for value in rivals+reverse):
+            rivals = [p[0] for p in pairs if p[1] == index and p[2] != ident and
+                      p[2] not in used and p[3]==metric]
+            reverse = [p[0] for p in pairs if p[2] == ident and p[1] != index and
+                       p[1] not in assigned and p[3]==metric]
+            margin=ambiguity_m if metric else ambiguity_px
+            if any(abs(value-distance) < margin for value in rivals+reverse):
                 ambiguous.add(ident)
                 continue
             assigned[index]=ident
@@ -95,7 +125,9 @@ class ClusterObserver:
         self.fruits.update(visible)
         self.association_diagnostics = dict(raw_count=raw_count,accepted_count=len(detections),
             rejected=rejected,ambiguous_fruit_ids=sorted(ambiguous),visible_fruit_ids=sorted(visible),
-            locked_anchor_ids=[] if self.locked is None else sorted(self.locked['anchors']))
+            locked_anchor_ids=[] if self.locked is None else sorted(self.locked['anchors']),
+            metric_association_count=sum(
+                1 for _,index,ident,metric in pairs if metric and assigned.get(index)==ident))
         # Local neighbors plus a bounded complete group diameter: a compact
         # six-fruit truss can span more than one adjacent-fruit spacing, while
         # a chain of distant detections cannot grow without bound.
@@ -144,7 +176,16 @@ class ClusterObserver:
                 center_source=visible[i]['det'].get('center_source','bbox'),
                 depth_m=visible[i]['det'].get('depth_m'),
                 depth_diagnostics=visible[i]['det'].get('depth_diagnostics'),
+                point_tracking_m=visible[i]['det'].get('point_tracking_m'),
                 ripeness=visible[i]['det'].get('ripeness')) for i in sorted(members)]
+            metric_points=[np.asarray(visible[i]['det']['point_tracking_m'],float)
+                for i in members if visible[i]['det'].get('point_tracking_m') is not None]
+            if metric_points:
+                group['center_tracking_m']=np.median(np.stack(metric_points),axis=0).tolist()
+                group['metric_fruit_count']=len(metric_points)
+            else:
+                group['center_tracking_m']=None
+                group['metric_fruit_count']=0
             groups[ident] = group
         self.groups = groups
         self.group_history = dict(old_groups)
@@ -155,30 +196,90 @@ class ClusterObserver:
             self.record_detection_window(groups, ambiguous, stamp)
         else:
             lock = self.locked
-            hits = [g for g in groups.values() if set(g['members']) & lock['anchors']]
+            visible_anchors = sorted(lock['anchors'] & set(visible))
             if ambiguous & lock['anchors']:
                 self.reason = 'fruit_identity_ambiguous'
-            elif len(hits) > 1:
-                self.reason = 'locked_group_split'
-            elif not hits:
+            elif not visible_anchors:
                 self.reason = 'locked_group_lost'
-            elif hits[0]['merged'] or (set(hits[0]['members']) & lock['merged_with']):
-                lock['merged_with'].update(set(hits[0]['members'])-lock['anchors'])
-                self.reason = 'locked_group_merged'
             else:
-                group = hits[0]
-                raw = np.array(group['center'])
+                # Build the tracked target from the original locked fruit IDs
+                # only. Do not use the newly computed component center here:
+                # an adjacent fruit group can merge with it as the viewpoint
+                # changes, causing a sudden target shift or a false target-loss.
+                raw = np.mean([visible[i]['det']['center'] for i in visible_anchors], axis=0)
                 delta = raw-lock['center']
                 if np.linalg.norm(delta) > self.cfg['max_center_step_px']:
                     self.reason = 'group_center_jump'
                 else:
                     lock['center'] += self.cfg['center_filter_alpha']*delta
                     lock['last_seen'] = stamp
-                    group['center'] = lock['center'].tolist()
-                    group['id'] = lock['id']
-                    selected = group
+                    selected = self._locked_anchor_candidate(
+                        lock, visible_anchors, visible, groups, stamp, use_depth)
+                    selected['center'] = lock['center'].tolist()
+                    excluded = sorted(set(visible)-lock['anchors'])
+                    self.association_diagnostics.update(
+                        locked_anchor_visible_ids=visible_anchors,
+                        locked_neighbor_ids_excluded=excluded,
+                        locked_anchor_only_selection=True,
+                    )
                     self.reason = 'locked'
         return list(groups.values()), selected
+
+    def _locked_anchor_candidate(self, lock, anchor_ids, visible, groups, stamp, use_depth):
+        """Return a group-shaped observation containing only the locked fruits."""
+        items = [visible[i]['det'] for i in anchor_ids]
+        boxes = np.asarray([d['box'] for d in items], dtype=float)
+        box = [float(boxes[:, 0].min()), float(boxes[:, 1].min()),
+               float(boxes[:, 2].max()), float(boxes[:, 3].max())]
+        depths = [float(d['depth_m']) for d in items
+                  if use_depth and d.get('depth_m') is not None]
+        prior = self.group_history.get(lock['id'], {})
+        observations = [dict(
+            id=i,
+            center=list(map(float, visible[i]['det']['center'])),
+            center_source=visible[i]['det'].get('center_source', 'bbox'),
+            depth_m=visible[i]['det'].get('depth_m'),
+            depth_diagnostics=visible[i]['det'].get('depth_diagnostics'),
+            point_tracking_m=visible[i]['det'].get('point_tracking_m'),
+            ripeness=visible[i]['det'].get('ripeness'),
+        ) for i in anchor_ids]
+        metric_points = [np.asarray(visible[i]['det']['point_tracking_m'], float)
+                         for i in anchor_ids
+                         if visible[i]['det'].get('point_tracking_m') is not None]
+        center_tracking = (np.median(np.stack(metric_points), axis=0).tolist()
+                           if metric_points else None)
+        excluded = sorted(set(visible)-lock['anchors'])
+        source_merged = any(
+            group['merged'] and bool(set(group['members']) & lock['anchors'])
+            for group in groups.values())
+        return dict(
+            id=lock['id'],
+            members=anchor_ids,
+            anchor_ids=sorted(lock['anchors']),
+            center=np.mean([d['center'] for d in items], axis=0).tolist(),
+            box=box,
+            stamp=stamp,
+            first=prior.get('first', stamp),
+            frames=min((visible[i]['frames'] for i in anchor_ids), default=1),
+            confidence=float(np.mean([d['confidence'] for d in items])),
+            depth_m=None if not depths else min(depths),
+            depth_source='nearest_valid_fruit_mask' if depths else 'unavailable',
+            grouping='locked_anchor_subset',
+            botanical_connection_verified=False,
+            ripe_fraction=sum(d.get('ripeness', {}).get('status') == 'RIPE'
+                              for d in items)/len(items),
+            edge_clipped=(box[0] < self.cfg['edge_margin_px']
+                          or box[1] < self.cfg['edge_margin_px']
+                          or box[2] > self.width-self.cfg['edge_margin_px']
+                          or box[3] > self.height-self.cfg['edge_margin_px']),
+            merged=False,
+            source_group_merged=source_merged,
+            excluded_neighbor_fruit_ids=excluded,
+            signature=self._signature(items),
+            fruit_observations=observations,
+            center_tracking_m=center_tracking,
+            metric_fruit_count=len(metric_points),
+        )
 
     def record_detection_window(self, groups, ambiguous, stamp):
         frames = self.detection_frames
@@ -228,6 +329,17 @@ class ClusterObserver:
     def _area(d):
         b=d['box']
         return (b[2]-b[0])*(b[3]-b[1])
+
+    @staticmethod
+    def _metric_point(d):
+        point=d.get('point_tracking_m')
+        if point is None:
+            return None
+        try:
+            value=np.asarray(point,dtype=float)
+            return value if value.shape==(3,) and np.isfinite(value).all() else None
+        except (TypeError,ValueError):
+            return None
 
     def _connected(self, a, b, whole_group=False, *, use_depth=True):
         diameter = (math.sqrt(self._area(a))+math.sqrt(self._area(b)))/2

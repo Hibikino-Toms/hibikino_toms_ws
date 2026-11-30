@@ -12,7 +12,7 @@ setup(
         ('share/' + package_name, ['package.xml', 'README_realtime_ja.md',
                                  'README_z_pixel_tracking_ja.md', 'README_image_approach_ja.md', 'README_pedicel_cutting_ja.md', 'README_hook_observation_ja.md', 'README_grab_harvest_ja.md']),
         ('share/' + package_name + '/config', ['config/realtime_detector.yaml',
-                                            'config/vision_xy_tracking.yaml', 'config/pedicel_cutting.yaml', 'config/hook_observation.yaml', 'config/grab_harvest.yaml']),
+                                            'config/vision_xy_tracking.yaml', 'config/pedicel_cutting.yaml', 'config/hook_observation.yaml', 'config/grab_harvest.yaml', 'config/vision_grab_harvest.yaml']),
         ('share/' + package_name + '/rviz', ['rviz/hook_observation.rviz']),
         ('share/' + package_name + '/launch', ['launch/hook_observation.launch.py', 'launch/vision_grab_harvest.launch.py']),
         ('share/' + package_name + '/launch', ['launch/vision_service_realtime.launch.py']),

@@ -6,9 +6,10 @@ import uuid
 
 import numpy as np
 import cv2
+import pyrealsense2 as rs
 from std_msgs.msg import String
 from .cluster_observer import ClusterObserver
-from .image_servo import ImageServo, robust_depth_diagnostics
+from .image_servo import ImageServo, robust_depth, robust_depth_diagnostics
 
 
 class PatrolVision:
@@ -32,6 +33,22 @@ class PatrolVision:
             self.cfg['clusters'], node.width, node.height,
             detection_window_sec=self.cfg['selection'].get('detection_window_sec', 2.0),
         )
+        self.scout_cfg=self.cfg.get('scout_camera',{})
+        self.scout_enabled=bool(self.scout_cfg.get('enabled',False)) and bool(
+            node.get_parameter('d435_scout_enabled').value)
+        self.scout_pipeline=None
+        self.scout_observer=None
+        self.scout_intrinsics=None
+        self.scout_depth_scale=None
+        self.scout_align=None
+        self.scout_last_infer=-math.inf
+        self.scout_last_capture=0.
+        self.scout_boot=uuid.uuid4().hex
+        self.scout_selected=None
+        self.scout_preview=None
+        self.scout_scene_pub=node.create_publisher(String,'/patrol/scout_scene',1)
+        if self.scout_enabled:
+            self._open_scout_camera()
         self.command=None
         self.applied=None
         self.owner=None
@@ -47,6 +64,170 @@ class PatrolVision:
         self.command_sub=node.create_subscription(String,'/patrol/command',self.receive,1)
         self.phase=None
         self.state_sub=node.create_subscription(String,'/patrol/state',self.receive_state,1)
+
+    def _open_scout_camera(self):
+        wanted=str(self.scout_cfg['serial_number'])
+        try:
+            pid=int(str(self.scout_cfg.get('usb_product_id','0b07')),16)
+            devices=list(rs.context().query_devices())
+        except (RuntimeError,ValueError) as exc:
+            raise RuntimeError(f'D435 scout enumeration failed: {exc}') from exc
+        matches=[]
+        found=[]
+        for device in devices:
+            serial=(device.get_info(rs.camera_info.serial_number)
+                if device.supports(rs.camera_info.serial_number) else '')
+            product=(device.get_info(rs.camera_info.product_id)
+                if device.supports(rs.camera_info.product_id) else '')
+            found.append(f'{product}:{serial}')
+            try:
+                if int(str(product),16)==pid and serial==wanted:
+                    matches.append(device)
+            except ValueError:
+                continue
+        if len(matches)!=1:
+            raise RuntimeError(f'Expected one configured D435 {pid:04x}/{wanted}; '
+                f'found {len(matches)}. SDK devices={found}')
+        config=rs.config()
+        config.enable_device(wanted)
+        config.enable_stream(rs.stream.color,int(self.scout_cfg['width']),
+            int(self.scout_cfg['height']),rs.format.bgr8,int(self.scout_cfg['fps']))
+        config.enable_stream(rs.stream.depth,int(self.scout_cfg['width']),
+            int(self.scout_cfg['height']),rs.format.z16,int(self.scout_cfg['fps']))
+        self.scout_pipeline=rs.pipeline()
+        try:
+            profile=self.scout_pipeline.start(config)
+        except Exception:
+            self.scout_pipeline=None
+            raise
+        self.scout_align=rs.align(rs.stream.color)
+        self.scout_intrinsics=rs.video_stream_profile(
+            profile.get_stream(rs.stream.color)).get_intrinsics()
+        self.scout_depth_scale=profile.get_device().first_depth_sensor().get_depth_scale()
+        self.scout_observer=ClusterObserver(self.cfg['clusters'],
+            int(self.scout_cfg['width']),int(self.scout_cfg['height']),
+            detection_window_sec=self.cfg['selection'].get('detection_window_sec',2.0))
+        self.node.get_logger().info(f"D435 scout opened serial={wanted}, "
+            f"{self.scout_intrinsics.width}x{self.scout_intrinsics.height}@{self.scout_cfg['fps']}fps; "
+            'shares the realtime YOLO model with D405')
+
+    def stop_scout_camera(self):
+        pipeline,self.scout_pipeline=self.scout_pipeline,None
+        if pipeline is not None:
+            try:
+                pipeline.stop()
+            except RuntimeError as exc:
+                self.node.get_logger().warning(f'D435 stop after disconnect: {exc}')
+
+    def scout_inference_active(self):
+        if not self.scout_enabled or self.phase is None:
+            return False
+        state=self.phase[0]
+        phase=state.get('state')
+        return phase in ('PATROL','STOPPING_BASE','COARSE_ALIGNMENT','STOPPING_FOR_POSTURE') or (
+            phase=='RECOVERING' and state.get('target_source')=='d435')
+
+    def _scout_transform(self,point_camera):
+        pitch=math.radians(float(self.scout_cfg['mount_pitch_down_deg']))
+        yaw=math.radians(float(self.scout_cfg['mount_yaw_deg']))
+        cp,sp=math.cos(pitch),math.sin(pitch)
+        cy,sy=math.cos(yaw),math.sin(yaw)
+        # RealSense optical XYZ (right, down, forward) to tracking_base
+        # (right, forward, up), then the configured mounting yaw.
+        optical=np.array([[1.,0.,0.],[0.,-sp,cp],[0.,-cp,-sp]])
+        yaw_matrix=np.array([[cy,-sy,0.],[sy,cy,0.],[0.,0.,1.]])
+        origin=np.asarray(self.scout_cfg['mount_translation_tracking_m'],float).copy()
+        if self.scout_cfg.get('moves_with_y_stage',False):
+            sample=self.node.y_stage_sample
+            if sample is None or time.monotonic()-sample[2]>.5:
+                return None
+            origin[1]+=sample[1]
+        return origin+(yaw_matrix@optical)@np.asarray(point_camera,float)
+
+    def process_scout(self):
+        """Process D435 frames during scouting and coarse alignment."""
+        if self.scout_pipeline is None:
+            return
+        now=time.monotonic()
+        rate=float(self.scout_cfg['inference_rate_hz'])
+        if now-self.scout_last_infer<1./rate:
+            return
+        self.scout_last_infer=now
+        try:
+            frames=self.scout_pipeline.poll_for_frames()
+            if not frames:
+                return
+            aligned=self.scout_align.process(frames)
+            color,depth=aligned.get_color_frame(),aligned.get_depth_frame()
+            if not color or not depth:
+                return
+            domain=color.get_frame_timestamp_domain()
+            if domain not in (rs.timestamp_domain.system_time,rs.timestamp_domain.global_time):
+                self.node.get_logger().warning('D435 timestamp is not global/system; scout sample withheld',
+                    throttle_duration_sec=5.)
+                return
+            stamp=(color.get_timestamp()/1000.+
+                self.node.get_clock().now().nanoseconds/1e9-time.time())
+            image=np.asanyarray(color.get_data()).copy()
+            depth_image=np.asanyarray(depth.get_data())
+            result=self.node.model.predict(source=image,imgsz=self.node.image_size,
+                conf=self.node.confidence,iou=self.node.iou,device=self.node.device,
+                quantize=16 if self.node.half_precision else None,
+                verbose=False)[0]
+            detections=[d for d in self.node._display_detections(result)
+                if d.get('class_name','').lower()==self.node.class_name.lower()]
+            self.node._annotate_ripeness(image,detections)
+            metric_count=0
+            for detection in detections:
+                depth_m=robust_depth(depth_image,detection.get('mask'),detection['center'],
+                    self.scout_depth_scale,self.node.target_cfg)
+                detection['depth_m']=depth_m
+                detection['point_tracking_m']=None
+                if depth_m is None:
+                    continue
+                point=rs.rs2_deproject_pixel_to_point(self.scout_intrinsics,
+                    [float(detection['center'][0]),float(detection['center'][1])],float(depth_m))
+                world=self._scout_transform(point)
+                if world is not None and np.isfinite(world).all():
+                    detection['point_tracking_m']=world.tolist()
+                    metric_count+=1
+            groups,_=self.scout_observer.update(detections,stamp,use_depth=False)
+            self.scout_selected=None
+            selected_id=(None if self.current is None or
+                self.current.get('target_source')!='d435' else self.current.get('target_id'))
+            if selected_id is not None:
+                self.scout_selected=next((g for g in groups if g['id']==selected_id),None)
+            y_fresh=(not self.scout_cfg.get('moves_with_y_stage',False) or
+                self.node.y_stage_sample is not None and time.monotonic()-self.node.y_stage_sample[2]<=.5)
+            for group in groups:
+                group['normalized_center']=[group['center'][0]/self.scout_observer.width,
+                                            group['center'][1]/self.scout_observer.height]
+            self.scout_last_capture=stamp
+            payload=dict(boot_id=self.scout_boot,source='d435',stamp=self.node.get_clock().now().nanoseconds/1e9,
+                capture_stamp=stamp,width=self.scout_observer.width,height=self.scout_observer.height,
+                session=None if self.current is None else self.current.get('session'),
+                cycle=None if self.current is None else self.current.get('cycle'),
+                request=None if self.current is None else self.current.get('request'),
+                target_pixel=[(self.scout_observer.width-1)/2.,(self.scout_observer.height-1)/2.],
+                groups=groups,selected=self.scout_selected,
+                selected_id=None if self.scout_selected is None else self.scout_selected['id'],
+                valid=bool(y_fresh and -.02<=self.node.get_clock().now().nanoseconds/1e9-stamp<=
+                    max(.5,float(self.scout_cfg['frame_timeout_sec']))),
+                association_reason=self.scout_observer.reason,
+                association_diagnostics=self.scout_observer.association_diagnostics,
+                metric_detections=metric_count)
+            self.scout_scene_pub.publish(String(data=json.dumps(payload,allow_nan=False)))
+            self.node.diag['d435_scout']=dict(stamp=stamp,groups=len(groups),metric_detections=metric_count,
+                selected_id=payload['selected_id'],valid=payload['valid'])
+            if self.node.show_window:
+                for group in groups:
+                    x0,y0,x1,y1=map(int,group['box'])
+                    cv2.rectangle(image,(x0,y0),(x1,y1),(0,220,255),2)
+                cv2.putText(image,'D435 scout',(10,24),cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,255),2)
+                self.scout_preview=image
+        except Exception as exc:
+            self.node.get_logger().warning(f'D435 scout frame rejected: {type(exc).__name__}: {exc}',
+                throttle_duration_sec=3.)
 
     def receive_state(self,msg):
         try:
@@ -91,9 +272,10 @@ class PatrolVision:
             d=json.loads(msg.data)
             now=self.node.get_clock().now().nanoseconds/1e9
             if (d['vision_boot']!=self.boot_id or not isinstance(d['session'],str)
-                    or not d['session'] or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB')
+                    or not d['session'] or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB','COARSE')
                     or type(d['cycle']) is not int or type(d['request']) is not int
                     or d['cycle']<0 or d['request']<0
+                    or d.get('target_source','none') not in ('none','d435','d405')
                     or not math.isfinite(d['stamp']) or not -.05<=now-d['stamp']<=.5):
                 return
             if self.owner is not None and d['session']!=self.owner:
@@ -102,7 +284,7 @@ class PatrolVision:
                                  or d['stamp']<=self.command[0]['stamp']):
                 return
             if self.command and d['request']==self.command[0]['request'] and any(
-                    d.get(k)!=self.command[0].get(k) for k in ('mode','cycle','target_id','tracker_boot')):
+                    d.get(k)!=self.command[0].get(k) for k in ('mode','cycle','target_id','target_source','tracker_boot')):
                 return
             self.owner=d['session']
             self.command=(d,time.monotonic())
@@ -119,13 +301,30 @@ class PatrolVision:
         d=self.command[0]
         token=(d['session'],d['cycle'],d['request'])
         if token!=self.applied:
-            if d.get('target_id') is None:
+            source=d.get('target_source','none')
+            if source=='d435':
                 self.observer.unlock()
-            elif self.observer.locked is None:
-                if not self.observer.lock(int(d['target_id'])):
+                if self.scout_observer is None or d.get('target_id') is None:
                     return False
-            elif self.observer.locked['id']!=d['target_id']:
-                return False
+                if self.scout_observer.locked is None:
+                    if not self.scout_observer.lock(int(d['target_id'])):
+                        return False
+                elif self.scout_observer.locked['id']!=d['target_id']:
+                    return False
+            elif source=='d405':
+                if self.scout_observer is not None:
+                    self.scout_observer.unlock()
+                if d.get('target_id') is None:
+                    self.observer.unlock()
+                elif self.observer.locked is None:
+                    if not self.observer.lock(int(d['target_id'])):
+                        return False
+                elif self.observer.locked['id']!=d['target_id']:
+                    return False
+            else:
+                self.observer.unlock()
+                if self.scout_observer is not None:
+                    self.scout_observer.unlock()
             if d['mode']=='APPROACH' and self.approach_cycle!=(d['session'],d['cycle']):
                 self.node.servo=ImageServo(self.node.target_cfg,self.node.width,self.node.height)
                 self.node.last_capture=None
@@ -232,6 +431,7 @@ class PatrolVision:
             if (time.monotonic()-self.command[1]<=self.cfg['mechanism']['command_lease_sec'] and
                     self.command[0]['request']==self.current['request']):
                 d={k:self.current[k] for k in ('session','cycle','request','target_id','tracker_boot','vision_boot')}
+                d['target_source']=self.current.get('target_source','none')
                 d.update(stamp=stamp,goal=self.goal,z=self.z)
                 depth=None if self.selected is None else self.selected.get('depth_m')
                 distance=self.node.servo.distance

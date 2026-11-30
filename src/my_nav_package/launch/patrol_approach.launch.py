@@ -46,6 +46,8 @@ def build(context):
     synthetic=boolean('synthetic_camera')
     grab=boolean('grab_enabled')
     hook=boolean('hook_observation_enabled')
+    d435_scout=bool(grab and not synthetic and boolean('d435_scout_enabled')
+        and cfg.get('scout_camera',{}).get('enabled',False))
     if grab and hook:raise ValueError('select grab or hook observation for this launch')
     hook_peduncle_confidence=robot['detector']['confidence']
     if hook:
@@ -83,11 +85,14 @@ def build(context):
         Node(package='vision_pkg',executable='vision_service_realtime',output='screen',parameters=[dict(
             config_file=str(tracking),mission_config=str(config),mission_enabled=True,
             synthetic_camera=synthetic,show_window=boolean('show_window'),y_stage_enabled=True,
+            record_video=boolean('record_video'),video_output=value('video_output'),
             z_tracking_enabled=True,harvest_cycle_enabled=False,
+            d435_scout_enabled=d435_scout,
             hook_peduncle_confidence=float(hook_peduncle_confidence),
             publish_hook_observations=grab or hook or boolean('publish_hook_observations'))]),
         Node(package='vision_pkg' if grab else 'harvest_task_pkg',executable='grab_patrol_supervisor' if grab else 'patrol_supervisor',output='screen',parameters=[dict(
             config_file=str(config),mode=mode,backend=backend,keyboard=False,auto_start=boolean('auto_start'),
+            d435_scout_enabled=d435_scout,
             hook_observation_enabled=hook)])]
     if grab:
         actions += [Node(package='ee_grab_pkg',executable='ee_grab',output='screen',parameters=[dict(
@@ -97,7 +102,7 @@ def build(context):
                 fixed_frame=robot['y_stage_tracking']['world_frame_id'])]),
             Node(package='vision_pkg',executable='grab_preview',output='screen',parameters=[dict(
                 config_file=value('grab_config'),fixed_frame=robot['y_stage_tracking']['world_frame_id'],
-                show_window=boolean('show_window'))])]
+                show_window=False)])]
     if hook:
         if 'hook_observation' not in cfg:
             raise ValueError('hook_observation_enabled needs hook_observation settings in mission YAML')
@@ -138,7 +143,8 @@ def generate_launch_description():
         grab_ee_config='',config_file=str(task/'config/patrol_approach.yaml'),
         tracking_config=str(vision/'config/vision_xy_tracking.yaml'),mode='stationary',backend='sim',
         synthetic_camera='true',show_window='false',auto_start='false',start_crawler='true',
-        publish_hook_observations='false',
+        record_video='false',video_output='',
+        publish_hook_observations='false',d435_scout_enabled='true',
         hook_observation_enabled='true',hook_config=str(vision/'config/hook_observation.yaml'),
         start_rviz='true',rviz_config=str(nav/'rviz/patrol_approach.rviz'),rviz_fixed_frame='map',
         lidar_config=str(Path(get_package_share_directory('livox_ros_driver2'))/'config/MID360_config.json'),

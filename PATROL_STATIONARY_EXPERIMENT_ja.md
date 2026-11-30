@@ -63,9 +63,10 @@ ros2 launch my_nav_package patrol_approach.launch.py \
 共通準備後、クローラが動かないことを確認して実行する。
 
 ```bash
-ros2 service call /patrol/confirm_stationary std_srvs/srv/Trigger '{}'
 ros2 run harvest_task_pkg patrol_keys
 ```
+
+`patrol_keys`が起動したら、固定ベースを確認した後に`f`を押すと上記サービスを呼び出せます。その後`s`で初期化・探索を開始します。`f`は台車を停止する機能ではなく、操作者の停止確認を登録します。
 
 `success=True`は固定確認要求の受理であり、車輪センサーによる停止確認ではない。
 キーは**操作クライアントの端末**へ入力する。表示中のカメラウィンドウでも操作できる。

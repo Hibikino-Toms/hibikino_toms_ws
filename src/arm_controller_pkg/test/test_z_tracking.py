@@ -128,7 +128,7 @@ def test_nonfinite_inputs_and_invalid_settings():
     control, _ = make_control()
     control.observe(float('nan'), 100., 0.)
     assert control.observation is None
-    for cfg in ({'trigger_error_m': .009}, {'speed_m_s': .03}, {'max_position_m': .5}):
+    for cfg in ({'trigger_error_m': .009}, {'speed_m_s': .051}, {'max_position_m': .5}):
         with pytest.raises(ValueError):
             make_control(**cfg)
 

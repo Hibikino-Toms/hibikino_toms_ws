@@ -13,33 +13,33 @@ entry_result_valid_sec: 15.0
 # After bilateral grasp, pull 50mm opposite the entry direction in one
 # endpoint move, then return directly to the saved entry-start pose.
 retreat_initial_pull_m: 0.050
-retreat_distance_m: 0.200  # Upper bound for the initial pull; retreat_initial_pull_m sets its 50mm target.
-grasp_no_contact_retries: 1
-grasp_retry_lift_m: 0.005  # Raise Z by 5 mm before the bounded re-grasp.
-camera_height_m: 0.110
+retreat_distance_m: 0.050  # First pull: 50mm opposite the measured entry direction.
+retreat_q1_distance_m: 0.100  # Then arm-only toward Q1; shorten to reachable maximum.
+grasp_no_contact_retries: 4  # Initial grasp plus four retries = five consecutive attempts.
+grasp_retry_step_m: 0.010  # 10mm toward truss centre; vertically upward when within 50mm.
+retry_near_truss_m: 0.050
+initial_ee_degrees: [180.0, 150.0, 210.0]
+no_ripe_auto_reset: true
+camera_height_m: -0.026  # Q1 to D405 depth optical origin, metres.
 camera_pitch_down_deg: 20.0
 # Enabled for the current experiment. Camera-to-grip dimensions are provisional.
 calibration_valid: true
 # Tool axes at horizontal pose: X right, Y forward, Z up.
 # CAD finger horn centres are +/-14.488mm. CAD +Z points downward.
-horn_half_spacing_m: 0.01448798
-horn_forward_m: 0.00139189
+horn_half_spacing_m: 0.0145
+horn_forward_m: 0.0
 finger_thickness_m: 0.004
 cushion_thickness_m: 0.005  # operator measured approximately 5mm per finger
-finger_length_m: 0.0715
-# CAD assembly boxes relative to midpoint of the finger horns; +Z upward.
-# Include both finger servos, roll servo, connector and camera housing.
-body_boxes_m:
-  - [[-0.029, -0.0353, -0.0413], [0.029, 0.0113, 0.0028]]
-  - [[-0.017, -0.0903, -0.0138], [0.017, -0.0359, 0.0448]]
-  - [[-0.033, -0.0908, -0.0318], [0.020, -0.0437, 0.0998]]
-  - [[-0.020, -0.0838, 0.0635], [0.024, -0.0462, 0.1136]]
-# Grip plane measured forward from the finger horn, adjustable from CAD profile.
-grasp_depth_m: 0.040
-grasp_z_offset_m: 0.005  # Above the estimated fruit centre in tracking_base (+Z up).
-j3_to_horn_m: [0.0, 0.06875, 0.03175]  # CAD connector mounting plane to horn, verify optical alignment
-finger_mesh: ../../../3dmodels/finger_B_slim.stl
-opening_margin_m: 0.010  # Total inner finger gap above estimated fruit diameter.
+finger_length_m: 0.070
+finger_tip_gap_straight_m: 0.028  # Inner tip gap at ID03=ID04=180deg.
+finger_tip_box_m: [0.001, 0.003, 0.001]  # x, forward depth, z; candidate collision only.
+grasp_close_degrees: [190.0, 170.0]  # ID03右指の閉じ側上限、ID04左指の閉じ側下限。統合Launchでは角度制限から自動設定。
+# Updated direct-drive fingers: Q1->tip centre is -113mm in Z; XY retained.
+grasp_depth_m: 0.070
+grasp_z_offset_m: 0.0  # Fruit centre / red-equator target.
+j3_to_horn_m: [0.0, 0.080, -0.113]
+camera_depth_origin_x_m: -0.009  # Image-left from finger centre, viewed Q1 toward EE.
+opening_margin_m: 0.005  # Total inner finger gap above estimated fruit diameter.
 minimum_diameter_m: 0.025
 maximum_diameter_m: 0.070
 maximum_sphere_fit_error_m: 0.003
@@ -59,12 +59,17 @@ maximum_entry_replans: 2  # Per fruit. Return to entry start even when the retry
 roll_candidates_deg: [180.0, 150.0, 210.0, 135.0, 225.0]
 yaw_offsets_deg: [0.0, -10.0, 10.0, -20.0, 20.0]
 reobserve_angles_deg: [20.0, -20.0]
-maximum_fruit_count: 6
 maximum_reobservations: 2
 settling_sec: 2.0
-release_motor_deg: 265.0  # ID05 servo angle; about 85deg in q3 joint coordinates.
+release_overall_yaw_deg: 90.0  # Match the exploration hand yaw (q1+q2+q3).
 release_calibration_valid: true
 result_unknown_retry: false
+
+maximum_entries_per_truss: 10  # Count each fruit entry; regrasp retries do not increment it.
+no_ripe_confirm_frames: 3  # Distinct consecutive analysed frames from the same view.
+entry_target_association_gate_m: 0.080
+entry_target_association_ambiguity_m: 0.006
+target_visibility_depth_gate_m: 0.080
 
 completed_fruit_gate_m: 0.020
 truss_member_gate_m: 0.080

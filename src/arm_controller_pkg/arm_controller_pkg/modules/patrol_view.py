@@ -3,18 +3,73 @@ import math
 import numpy as np
 
 
+def scout_coarse_goal(solver, joints, stage_y, target_tracking_m, target_config,
+                      standoff_m, height_above_target_m):
+    """Convert a D435 target point to a D405 camera and planar tool goal.
+
+    The tracking frame includes the measured Y stage displacement. The D405
+    optical origin follows the existing TF convention: FK endpoint minus Link4
+    along tool yaw, plus the calibrated depth-origin shift in camera-right.
+    Z is the lift/tool reference and uses the configured camera transform.
+    """
+    q = np.asarray(joints, dtype=float)
+    target = np.asarray(target_tracking_m, dtype=float)
+    matrix = np.asarray(target_config['camera_to_end_effector'], dtype=float)
+    reference = math.radians(float(target_config['camera_reference_yaw_deg']))
+    desired_yaw = math.radians(float(target_config['goal_yaw_deg']))
+    depth_x = float(target_config.get('camera_depth_origin_x_m', 0.0))
+    if (q.shape != (3,) or target.shape != (3,) or matrix.shape != (4, 4) or
+            not np.isfinite(np.r_[q, target, stage_y, matrix.ravel(), standoff_m,
+                                   height_above_target_m, reference, desired_yaw, depth_x]).all()
+            or standoff_m <= 0):
+        raise ValueError('invalid D435-to-D405 coarse alignment inputs')
+    camera_now = camera_pose(solver, q, stage_y, 0., target_config)[:2, 3]
+    distance = float(np.linalg.norm(target[:2]-camera_now))
+    if not math.isfinite(distance) or distance < 0.02:
+        raise ValueError('D435 target is too close for coarse alignment')
+    # Use the same tool yaw as visual tracking. Place the camera on its
+    # calibrated forward ray so the target is centered horizontally at handoff.
+    angle = desired_yaw-reference
+    rotation = np.array([[math.cos(angle), -math.sin(angle)],
+                         [math.sin(angle), math.cos(angle)]])
+    forward = rotation @ matrix[:2, 2]
+    forward_length = np.linalg.norm(forward)
+    if forward_length < 1e-9:
+        raise ValueError('D405 optical axis has no horizontal projection')
+    camera_goal_xy = target[:2] - standoff_m*forward/forward_length
+    camera_goal = np.r_[camera_goal_xy, target[2]+height_above_target_m]
+    # Existing patrol_view.camera_pose uses the D405 depth-origin shift from
+    # q3, and FK endpoint lies Link4 beyond q3.
+    tool_xy = (camera_goal_xy - depth_x*(rotation @ matrix[:2, 0]) +
+               solver.lengths[3]*np.array([math.cos(desired_yaw), math.sin(desired_yaw)]))
+    z_offset = float(matrix[2, 3])
+    return dict(tool_x_m=float(tool_xy[0]), tool_y_world_m=float(tool_xy[1]),
+                yaw_rad=float(desired_yaw), z_m=float(camera_goal[2]-z_offset),
+                camera_goal_tracking_m=camera_goal.tolist(),
+                camera_now_tracking_m=[float(camera_now[0]), float(camera_now[1])],
+                target_distance_xy_m=distance)
+
+
 def camera_pose(solver, q, y, z, target, camera_height=.120):
+    """Use the signed mount Z offset when camera_height is None."""
     pose = solver.forward_kinematics(q)
     yaw = pose[2]
     a = yaw-math.radians(target['camera_reference_yaw_deg'])
     rz = np.array([[math.cos(a), -math.sin(a), 0],
                    [math.sin(a), math.cos(a), 0], [0, 0, 1]])
     matrix = np.eye(4)
-    matrix[:3, :3] = rz @ np.array(target['camera_to_end_effector'])[:3, :3]
-    # Operator measurement: camera optical centre is 120 mm above J3,
-    # with no planar displacement. FK's endpoint includes Link4 beyond J3.
+    mount = np.asarray(target['camera_to_end_effector'], dtype=float)
+    matrix[:3, :3] = rz @ mount[:3, :3]
+    if camera_height is None:
+        camera_height = mount[2, 3]
+    # FK's endpoint includes Link4 beyond J3. The new mount has a measured
+    # optical-origin shift along camera image-left, in addition to its signed
+    # vertical offset from the planar arm reference.
     matrix[:3, 3] = [pose[0]-solver.lengths[3]*math.cos(yaw),
                     pose[1]-solver.lengths[3]*math.sin(yaw)+y, z+camera_height]
+    matrix[:3, 3] += matrix[:3, 0] * float(
+        target.get('camera_depth_origin_x_m', 0.0)
+    )
     return matrix
 
 
@@ -23,7 +78,8 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
     front = np.asarray(front_camera, float)
     if centre.shape != (3,) or front.shape != (4, 4) or not np.isfinite(centre).all() or not np.isfinite(front).all():
         raise ValueError('invalid hook orbit reference')
-    current = camera_pose(solver, q, y, z, target, cfg['camera_height_above_j3_m'])
+    camera_height = cfg.get('camera_height_above_j3_m')
+    current = camera_pose(solver, q, y, z, target, camera_height)
     radius = np.linalg.norm(front[:2, 3]-centre[:2])
     if not cfg['minimum_view_distance_m'] <= radius <= cfg['maximum_view_distance_m']:
         raise ValueError('hook orbit radius outside configured observation range')
@@ -56,6 +112,6 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
             raise ValueError('hook view discontinuous IK branch')
         seed = np.asarray(solution.joints)
         points.append(seed.tolist())
-    if np.linalg.norm(camera_pose(solver, seed, y, z, target,cfg['camera_height_above_j3_m'])[:3, 3]-current[:3, 3]) > cfg['maximum_view_displacement_m']:
+    if np.linalg.norm(camera_pose(solver, seed, y, z, target, camera_height)[:3, 3]-current[:3, 3]) > cfg['maximum_view_displacement_m']:
         raise ValueError('hook view displacement exceeds configured bound')
     return points

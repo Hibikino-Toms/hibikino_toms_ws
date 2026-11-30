@@ -91,11 +91,11 @@ Yステージの目標は `固定座標の目標Y − 送信関節角のFKのY`�
 | `y_stage_tracking.reversal_rest_sec` | Y反転前の待機5秒。ドライバー仕様未確認のまま短縮しない |
 | `y_stage_tracking.continuous_run_sec` | 連続走行7秒で一度停止・整定。Picoの通常走行10秒制限を維持 |
 | `y_stage_tracking.home_timeout_sec` | 0はY原点復帰の経過時間制限なし。通信・パルス停止・最大探索距離は監視 |
-| `target.desired_distance_m` | カメラから対象表面までの目標深度。現在150mm。房中心までの円軌道半径とは異なる |
+| `target.desired_distance_m` | カメラから対象表面までの目標深度。現在200mm。房中心までの円軌道半径とは異なる |
 | `target.image_approach.*` | 深度がない遠距離の速度・最大時間・移動予算・深度への切替条件 |
 | `target.pixel_deadband_px / target_pixel_offset_*` | 左右の画素許容幅・画像上の狙い位置 |
 | `z_tracking.trigger_ratio / stop_ratio` | 上下誤差が画像高の1/10以上でZ補正を開始、1/20以内で停止 |
-| `z_tracking.speed_m_s / step_m` | Z速度20mm/s、補正1回5mm。追従中はY/アームを止めない |
+| `z_tracking.speed_m_s / step_m` | 現在のZ速度20mm/s、補正1回5mm。コード/Pico上限は50mm/s。追従中はY/アームを止めない |
 | `z_tracking.max_cycle_travel_m` | 1回のZ補正サイクルの累積移動上限100mm。短い対象消失で予算をリセットしない |
 | `tracking.max_joint_velocity_rad_s / max_joint_acceleration_rad_s2` | アーム各関節の速度・加速度上限 |
 | `detector.duplicate_masks.*` | 同一クラス・中心差3px以内・bbox IoU≥0.90・mask IoU≥0.95の場合だけ低信頼側を除去 |
@@ -298,7 +298,7 @@ c → 新しい対象の追従・収穫を開始
 | `harvest_cycle.post_arrival_lift_m: 0.010` | 到達時のZ位置から10mm上昇。単位m、Picoの1mm単位へ丸める |
 | `startup.home_joints_deg` | 収穫後のXY復帰先。初期値 `[10,110,-30]` 度 |
 | `z_tracking.speed_m_s` / `move_timeout_sec` | 上昇速度と動作時間上限 |
-| `z_tracking.home_speed_m_s: 0.010` | 起動時・収穫後のZ原点復帰速度。10mm/s。速度指定対応ファームウェアへの更新が必要 |
+| `z_tracking.home_speed_m_s: 0.010` | 旧追従YAMLの起動時・収穫後Z原点復帰速度。10mm/s。統合収穫YAMLでは50mm/s。50mm/sには更新版ファームウェアが必要 |
 | `auto_harvest.arm_lift_timeout_sec` / `z_home_timeout_sec` | EE側で上昇・Z原点復帰の完了を待つ上限。45秒／140秒 |
 | `auto_harvest.harvest_pose.enc4` / `initial_pose.enc4` | 直動の伸長／収納先。既存値−25／0（生カウント） |
 | `auto_harvest.hook_servo.closed_feedback` / `open_feedback` | GP28の閉鎖／開放目標。既存値4000／500 |
@@ -334,7 +334,7 @@ ros2 topic pub --once /end_effector/auto/key std_msgs/msg/String '{data: c}'
 
 ## 設定項目一覧
 
-Z原点復帰速度は `z_tracking.home_speed_m_s`、通常のZ追従・到達後の上昇速度は `z_tracking.speed_m_s` です。前者を今回追加したためZ用Picoの更新が必要です。更新後の速度調整はYAML変更とlaunch再起動で反映します。省略時と旧サービスからの原点復帰は従来どおり5mm/sです。カメラ目標距離は `target.desired_distance_m`（現在0.15m＝150mm）です。
+Z原点復帰速度は `z_tracking.home_speed_m_s`、通常のZ追従・到達後の上昇速度は `z_tracking.speed_m_s` です。ROS側と更新後のPico側の上限は0.050m/sです。従来のPicoは20mm/sを超える指令を拒否するため、統合YAMLの50mm/s設定を使う前にZ用Picoへ更新版を書き込んでください。速度はYAML変更とlaunch再起動で反映します。省略時と旧サービスからの原点復帰は従来どおり5mm/sです。カメラ目標距離は `target.desired_distance_m`（現在0.20m＝200mm）です。
 
 | 調整内容 | YAML内の場所 |
 |---|---|
@@ -376,7 +376,7 @@ ros2 launch vision_pkg vision_xy_tracking.launch.py \
 
 既定で `target.image_approach.enabled: true` です。遠距離では深度を必須とせず、同じトマトの**横画素誤差を減らしながら、設定速度で前進**します。横ずれが大きいほど前進を抑えます。深度の代わりに仮の3D目標を作る処理はありません。
 
-既定の前進速度は40mm/s、画像だけで動く上限は実測XY移動200mmまたは15秒です。350mm以内の有効深度を初めて得た時点で画像だけの前進を止め、380mmまでの深度で3フレームの安定確認後に `desired_distance_m`（現在150mm）への距離制御へ切り替えます。その後の深度欠損では保持し、画像だけの前進には戻しません。Z補正中もXYは保持します。
+既定の前進速度は40mm/s、画像だけで動く上限は実測XY移動200mmまたは15秒です。350mm以内の有効深度を初めて得た時点で画像だけの前進を止め、380mmまでの深度で3フレームの安定確認後に `desired_distance_m`（現在200mm）への距離制御へ切り替えます。その後の深度欠損では保持し、画像だけの前進には戻しません。Z補正中もXYは保持します。
 
 設定は `config/realtime_detector.yaml` の `target.image_approach`、詳しい設定・診断・制約は **[画像接近の手順書](README_image_approach_ja.md)** を参照してください。実機ROSBAGで約150mmへの接近と既存到達判定による保持を確認しました。IKの補正分解能は到達許容差と独立させています。記録はワークスペース直下の `tracking_trials_20261117/` に保存しています。衝突回避・EEによる収穫成功を検証したものではありません。
 

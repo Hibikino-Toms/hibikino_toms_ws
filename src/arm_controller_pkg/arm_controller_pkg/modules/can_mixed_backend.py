@@ -170,10 +170,13 @@ class _RmdSerialBridge:
 class _DynamixelQ3:
     """Single ID-5 adapter retaining the previous q3 mapping and limits."""
 
-    def __init__(self, params, *, angle_trim_deg=0.0):
+    def __init__(self, params, *, angle_trim_deg=0.0, direction=1):
         self.angle_trim_deg = float(angle_trim_deg)
         if not math.isfinite(self.angle_trim_deg):
             raise ValueError("q3 angle_trim_deg must be finite")
+        self.direction = int(direction)
+        if self.direction not in (-1, 1):
+            raise ValueError("q3 direction must be -1 or 1")
         try:
             from dynamixel_sdk import PortHandler, PacketHandler, COMM_SUCCESS
             from serial.tools import list_ports
@@ -306,9 +309,11 @@ class _DynamixelQ3:
                     raise ValueError(f"{key} must contain the legacy five motor entries")
                 self._write(int(p[address_key]), int(values[4]), 4)
         goal_address = int(p["ADDR_GOAL_POSITION"])
-        tolerance = int(p.get("startup_hold_tolerance_ticks", 1))
+        tolerance = p.get("startup_hold_tolerance_ticks", 1)
         timeout = float(p.get("startup_readback_timeout_ms", 250)) / 1000.0
-        if not math.isfinite(timeout) or not 0 < timeout <= 1.0 or tolerance not in (0, 1):
+        if (not math.isfinite(timeout) or not 0 < timeout <= 1.0 or
+                isinstance(tolerance, bool) or not isinstance(tolerance, int) or
+                not 0 <= tolerance <= 3):
             raise ValueError("invalid q3 startup hold readback settings")
         self._write(goal_address, present, 4)
         deadline = time.monotonic() + timeout
@@ -326,7 +331,7 @@ class _DynamixelQ3:
                 angle = (live_position-self.min_tick)/(self.max_tick-self.min_tick)*self.max_angle
                 # Bound the readback, live hold error AND drift from the initial
                 # sample. Do not chase a hand-moved arm or require tick equality
-                # inside a configured +/-1-count tolerance.
+                # inside the configured tolerance (up to +/-3 counts).
                 valid = (live_torque == torque and
                          self.min_tick <= live_position <= self.max_tick and
                          self.min_tick <= confirmed_goal <= self.max_tick and
@@ -372,12 +377,12 @@ class _DynamixelQ3:
         if not self.min_tick <= tick <= self.max_tick:
             raise RuntimeError(f"DXL q3 present position {tick} outside encoder range")
         angle = (tick-self.min_tick)/(self.max_tick-self.min_tick)*self.max_angle
-        joint = angle - 180.0 + self.angle_trim_deg
+        joint = self.direction * (angle - 180.0) + self.angle_trim_deg
         return math.radians(joint)
 
     def send_joint(self, joint_rad):
         q3 = math.degrees(float(joint_rad))
-        motor_angle = q3 + 180.0 - self.angle_trim_deg
+        motor_angle = 180.0 + self.direction * (q3 - self.angle_trim_deg)
         if not math.isfinite(motor_angle) or not self.min_deg <= motor_angle <= self.max_deg:
             raise ValueError(f"q3 target {motor_angle:.2f}deg outside {self.min_deg}..{self.max_deg}")
         tick = round(self.min_tick + motor_angle/self.max_angle*(self.max_tick-self.min_tick))
@@ -409,6 +414,9 @@ class CanMixedMotorBackend:
         self.max_speed_dps = int(self.params.get("max_command_speed_dps", 15))
         self.bridge_timeout = float(self.params.get("communication_timeout_sec", 0.8))
         self.q3_trim_deg = float(self.params.get("q3", {}).get("angle_trim_deg", 0.0))
+        self.q3_direction = self.params.get("q3", {}).get("direction", 1)
+        if self.q3_direction not in (-1, 1):
+            raise ValueError("q3 direction must be -1 or 1")
         if not math.isfinite(self.q3_trim_deg):
             raise ValueError("q3 angle_trim_deg must be finite")
         if not 1 <= self.max_speed_dps <= 60 or not math.isfinite(self.bridge_timeout) or self.bridge_timeout <= 0:
@@ -494,14 +502,21 @@ class CanMixedMotorBackend:
         # is issued later by the tracker's single control-timer owner.
         self.bridge.configure_and_arm(self.motor_bounds)
         try:
-            self.q3 = _DynamixelQ3(self.dxl_params, angle_trim_deg=self.q3_trim_deg)
+            self.q3 = _DynamixelQ3(
+                self.dxl_params,
+                angle_trim_deg=self.q3_trim_deg,
+                direction=self.q3_direction,
+            )
             q3_id = self.q3.activate()
         except Exception:
             self.bridge.stop()
             raise
         self.bridge.start_heartbeat()
         self.active = True
-        self.activation_report = f"RMD X8 ID0 + X6 ID1; Dynamixel q3 ID {q3_id}"
+        self.activation_report = (
+            f"RMD X8 ID0 + X6 ID1; Dynamixel q3 ID {q3_id}, "
+            f"joint_direction={self.q3_direction:+d}"
+        )
         return self.activation_report
 
     def read_joints(self):

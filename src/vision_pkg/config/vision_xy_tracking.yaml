@@ -96,8 +96,8 @@ z_tracking:
   stop_ratio: 0.05     # Continue until <= 1/20; no depth conversion.
   step_m: 0.005        # Bounded move, reobserve before the next one.
   max_cycle_travel_m: 0.100
-  speed_m_s: 0.020
-  home_speed_m_s: 0.010  # 原点復帰速度10mm/s。速度指定対応版Z Picoの書き込みが必要。
+  speed_m_s: 0.020  # 通常移動速度。コードとPicoの上限は0.050m/s。
+  home_speed_m_s: 0.010  # 原点復帰速度10mm/s（上限0.050m/s）。速度指定版Picoが必要。
   min_position_m: 0.005          # 動作下限：原点から5mm
   max_position_m: 0.450          # 動作上限：原点から450mm
   observation_timeout_sec: 0.30
@@ -129,14 +129,14 @@ ik_solver_params:
   max_joint_step_rad: 0.08
   damping: 0.025
   angle_length_m: 0.15
-# Joint-space limits retained from the existing five-Dynamixel mapping:
-# q1=[DXL1 80..270]-90, q2=[DXL3 60..265]-90, q3=[DXL5 15..315]-180.
+# Joint-space software limits. The inverted q3 mount maps ±130° to motor
+# positions 50..310° around the 180° reference.
 # These are configured software limits; confirm the mechanical envelope after
 # changing the first two actuators.
 joint_limits_deg:
-  - [5.0, 175.0] #q1
-  - [-135.0, 135.0] #q2
-  - [-90.0, 90.0] #q3
+  - [0.0, 180.0] #q1
+  - [-130.0, 130.0] #q2
+  - [-130.0, 130.0] #q3
 # q1/q2 CAN adapter through Arduino Uno R3. Assembly calibration measured
 # with base/q2/q3 axes collinear along +Y: q1=90 deg, q2=q3=0 deg.
 can_mixed_backend:
@@ -159,8 +159,9 @@ can_mixed_backend:
     reference_motor_cdeg: 17000  # Operator measured raw=170 deg at +Y straight.
     angle_trim_deg: 0.0
   q3:
-    # q3[deg] = Dynamixel_motor_deg - 180 + angle_trim_deg.
-    # Operator measured existing q3 display=0 deg at the same +Y straight pose.
+    # q3[deg] = direction*(Dynamixel_motor_deg - 180) + angle_trim_deg.
+    # ID5 is mounted upside down; keep motor 180deg as q3=0 and reverse direction.
+    direction: -1
     angle_trim_deg: 0.0
 dxl_params:
   U2D2_SERIAL_NUMBER: "FTAK87XF"
@@ -187,18 +188,18 @@ dxl_params:
   DXL_1_MAX_DEG: 270.0
   DXL_2_MIN_DEG: 90.0
   DXL_2_MAX_DEG: 280.0
-  DXL_3_MIN_DEG: 60.0
-  DXL_3_MAX_DEG: 265.0
-  DXL_4_MIN_DEG: 95.0
-  DXL_4_MAX_DEG: 300.0
-  DXL_5_MIN_DEG: 15.0
-  DXL_5_MAX_DEG: 315.0
+  DXL_3_MIN_DEG: 90.0
+  DXL_3_MAX_DEG: 190.0
+  DXL_4_MIN_DEG: 170.0
+  DXL_4_MAX_DEG: 270.0
+  DXL_5_MIN_DEG: 50.0
+  DXL_5_MAX_DEG: 310.0
   communication_timeout_ms: 40
   # Startup-only Goal Position readback polling (not an arrival wait).
   startup_readback_timeout_ms: 250
-  # Two paired readings; allow <=1 count in goal error AND initial-position drift.
-  # Only 0 (strict) or 1 encoder count; never follows a moving startup position.
-  startup_hold_tolerance_ticks: 1
+  # Two paired readings; allow <=3 counts in goal error AND initial-position drift.
+  # Allowed range is 0..3; 3 counts are about 0.264 degrees. Never follows a moving startup position.
+  startup_hold_tolerance_ticks: 3
 
 # The vision launch enables this cycle; circle/legacy tracker defaults stay disabled.
 harvest_cycle:
@@ -252,6 +253,7 @@ detector:
   image_size: 640
   # auto chooses CUDA device 0 when available, otherwise CPU.
   device: "auto"
+  half_precision: true  # Use FP16 for patrol D405/D435 inference on CUDA.
 
 visualization:
   show_segmentation: true  # Mask overlay ON/OFF; M key toggles while viewing.
@@ -293,18 +295,19 @@ target:
   camera_to_end_effector:
     - [1.0, 0.0,  0.0,  0.000]
     - [0.0, 0.0,  1.0, 0.000]
-    - [0.0, -1.0, 0.0,  0.000] #0.110
+    - [0.0, -1.0, 0.0,  0.000]
     - [0.0, 0.0,  0.0,  1.000]
   # Tool target yaw is independent of camera angular calibration.
-  goal_yaw_deg: 90.0  # Fixed to sum(startup.demo_joints_deg): 10+110-30.
-  # null = geometric image center ((width-1)/2, (height-1)/2), NOT principal point.
+  goal_yaw_deg: 90.0  # Shared by D435 coarse alignment and D405 tracking.
+  # null uses horizontal image centre and the vertical ratio below.
   target_pixel: null
+  target_pixel_y_ratio: 0.25  # From the top of the D405 image; about 120 px at 480 px height.
   # Horizontal shift from target_pixel (or image center when null). + moves right, - moves left.
   target_pixel_offset_x_px: 0.0
   # Vertical offset: + moves the target down, - moves it up. 0 = image center.
   target_pixel_offset_y_px: 0.0
   # 0 = lock median of first stable depth samples after arm ready.
-  desired_distance_m: 0.15
+  desired_distance_m: 0.20  # Final D405 fruit-surface distance after coarse handover.
   # Far target: use pixels for lateral alignment and command a bounded forward
   # speed, then switch to depth control after stable NEAR measurements.
   image_approach:

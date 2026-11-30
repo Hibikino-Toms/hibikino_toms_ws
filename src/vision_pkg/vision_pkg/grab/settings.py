@@ -13,11 +13,21 @@ def load(path):
     cfg.setdefault("maximum_fruit_shift_m", 0.050)
     cfg.setdefault("replan_target_gate_m", 0.020)
     cfg.setdefault("maximum_entry_replans", 2)
-    cfg.setdefault("grasp_no_contact_retries", 1)
-    cfg.setdefault("grasp_retry_lift_m", 0.005)
-    cfg.setdefault("retreat_distance_m", 0.200)
+    cfg.setdefault("grasp_no_contact_retries", 4)
+    cfg.setdefault("release_overall_yaw_deg", 90.0)
+    cfg.setdefault("maximum_entries_per_truss", 10)
+    cfg.setdefault("no_ripe_confirm_frames", 3)
+    cfg.setdefault("entry_target_association_gate_m", 0.080)
+    cfg.setdefault("entry_target_association_ambiguity_m", 0.006)
+    cfg.setdefault("target_visibility_depth_gate_m", 0.080)
+    cfg.setdefault("grasp_retry_step_m", 0.010)
+    cfg.setdefault("retry_near_truss_m", 0.050)
+    cfg.setdefault("retreat_distance_m", 0.050)
+    cfg.setdefault("retreat_q1_distance_m", 0.100)
     cfg.setdefault("retreat_initial_pull_m", 0.050)
     cfg.setdefault("retreat_timeout_sec", 360.0)
+    # Right finger closes by increasing ID03; left finger closes by decreasing ID04.
+    cfg.setdefault("grasp_close_degrees", [190.0, 170.0])
     if type(cfg.get("require_ripe",True)) is not bool:raise ValueError("require_ripe must be boolean")
     for key in (
         "calibration_valid",
@@ -29,7 +39,6 @@ def load(path):
     for key in (
         "maximum_observation_age_sec",
         "capture_stable_sec",
-        "camera_height_m",
         "finger_thickness_m",
         "finger_length_m",
         "grasp_depth_m",
@@ -48,15 +57,24 @@ def load(path):
         "replan_target_gate_m",
         "settling_sec",
         "retreat_distance_m",
+        "retreat_q1_distance_m",
         "retreat_initial_pull_m",
         "retreat_timeout_sec",
-        "grasp_retry_lift_m",
+        "grasp_retry_step_m",
+        "retry_near_truss_m",
+        "entry_target_association_gate_m",
+        "entry_target_association_ambiguity_m",
+        "target_visibility_depth_gate_m",
     ):
         if not math.isfinite(float(cfg[key])) or cfg[key] <= 0:
             raise ValueError("invalid " + key)
     if (type(cfg["grasp_no_contact_retries"]) is not int
-            or not 0 <= cfg["grasp_no_contact_retries"] <= 3):
-        raise ValueError("grasp_no_contact_retries must be an integer in [0, 3]")
+            or not 0 <= cfg["grasp_no_contact_retries"] <= 8):
+        raise ValueError("grasp_no_contact_retries must be an integer in [0, 8]")
+    if type(cfg["maximum_entries_per_truss"]) is not int or cfg["maximum_entries_per_truss"] < 1:
+        raise ValueError("maximum_entries_per_truss must be a positive integer")
+    if type(cfg["no_ripe_confirm_frames"]) is not int or cfg["no_ripe_confirm_frames"] < 2:
+        raise ValueError("no_ripe_confirm_frames must be an integer >=2")
     if cfg["maximum_fruit_shift_m"] < cfg["maximum_correction_m"]:
         raise ValueError("maximum_fruit_shift_m must cover maximum_correction_m")
     if (type(cfg["maximum_entry_replans"]) is not int
@@ -71,31 +89,66 @@ def load(path):
         raise ValueError("invalid cushion thickness")
     if not 0 < cfg["minimum_valid_depth_fraction"] <= 1:
         raise ValueError("invalid depth support fraction")
-    if not 85 <= cfg["release_motor_deg"] <= 275:
-        raise ValueError("ID05 release outside motor range")
+    cfg["release_overall_yaw_deg"] = float(cfg["release_overall_yaw_deg"])
+    if not math.isfinite(cfg["release_overall_yaw_deg"]):
+        raise ValueError("release_overall_yaw_deg must be finite")
     if not -45 <= cfg["camera_pitch_down_deg"] <= 45:
         raise ValueError("unsupported camera pitch")
     for degrees in cfg["roll_candidates_deg"]:
         if not math.isfinite(degrees) or not 90 <= degrees <= 270:
             raise ValueError("invalid roll candidate")
+    cfg["camera_height_m"] = float(cfg["camera_height_m"])
+    if not math.isfinite(cfg["camera_height_m"]) or abs(cfg["camera_height_m"]) > 0.5:
+        raise ValueError("camera_height_m must be a finite signed offset within 0.5m")
+    cfg.setdefault("finger_tip_gap_straight_m", 0.028)
+    cfg.setdefault("finger_tip_box_m", [0.001, 0.003, 0.001])
+    if not 0 < float(cfg["finger_tip_gap_straight_m"]) < .1:
+        raise ValueError("invalid straight finger tip gap")
+    close_degrees = np.asarray(cfg["grasp_close_degrees"], dtype=float)
+    if close_degrees.shape != (2,) or not np.isfinite(close_degrees).all():
+        raise ValueError("grasp_close_degrees must contain finite ID03/ID04 angles")
+    if np.any(close_degrees < 0.0) or np.any(close_degrees > 360.0):
+        raise ValueError("grasp_close_degrees must be servo angles in [0, 360]")
+    cfg["grasp_close_degrees"] = close_degrees.tolist()
+    tip_box = np.asarray(cfg["finger_tip_box_m"], dtype=float)
+    if tip_box.shape != (3,) or not np.isfinite(tip_box).all() or np.any(tip_box <= 0):
+        raise ValueError("finger_tip_box_m must contain three positive dimensions")
+    cfg["finger_tip_box_m"] = tip_box.tolist()
+    half_spacing = float(cfg["horn_half_spacing_m"])
+    if not math.isfinite(half_spacing) or half_spacing <= 0:
+        raise ValueError("horn_half_spacing_m must be finite and positive")
+    # The two fingertip box centres sit at +/- horn_half_spacing when straight.
+    # Their inner surfaces therefore equal centre spacing minus box width.
+    if abs(2.0 * half_spacing - (
+            float(cfg["finger_tip_gap_straight_m"]) + tip_box[0])) > 0.001:
+        raise ValueError(
+            "horn spacing, straight tip gap, and fingertip width are inconsistent"
+        )
+    if float(cfg["grasp_depth_m"]) > float(cfg["finger_length_m"]):
+        raise ValueError("grasp_depth_m cannot exceed finger_length_m")
+    cfg.setdefault("initial_ee_degrees", [180.0, 150.0, 210.0])
+    if (len(cfg["initial_ee_degrees"]) != 3
+            or not np.isfinite(np.asarray(cfg["initial_ee_degrees"], dtype=float)).all()):
+        raise ValueError("initial_ee_degrees must contain three finite angles")
+    cfg.setdefault("no_ripe_auto_reset", True)
+    if type(cfg["no_ripe_auto_reset"]) is not bool:
+        raise ValueError("no_ripe_auto_reset must be boolean")
+    cfg.setdefault("view_search_exhausted_auto_return", True)
+    if type(cfg["view_search_exhausted_auto_return"]) is not bool:
+        raise ValueError("view_search_exhausted_auto_return must be boolean")
+    cfg.setdefault("reobserve_angles_deg", [20.0, -20.0])
+    cfg.setdefault("maximum_reobservations", len(cfg["reobserve_angles_deg"]))
+    view_angles = np.asarray(cfg["reobserve_angles_deg"], dtype=float)
+    if view_angles.ndim != 1 or not np.isfinite(view_angles).all():
+        raise ValueError("reobserve_angles_deg must be a finite angle list")
+    if np.any(np.abs(view_angles) > 45.0):
+        raise ValueError("reobserve_angles_deg must stay within the 45-degree orbit bound")
+    if (type(cfg["maximum_reobservations"]) is not int
+            or cfg["maximum_reobservations"] < 0):
+        raise ValueError("maximum_reobservations must be a non-negative integer")
     vector = np.array(cfg["j3_to_horn_m"], float)
     if vector.shape != (3,) or not np.isfinite(vector).all():
         raise ValueError("invalid J3 transform")
-    for limits in cfg["body_boxes_m"]:
-        box = np.asarray(limits, float)
-        if (
-            box.shape != (2, 3)
-            or not np.isfinite(box).all()
-            or np.any(box[0] >= box[1])
-        ):
-            raise ValueError("invalid CAD body box")
-    mesh = (path.parent / cfg["finger_mesh"]).resolve()
-    if not mesh.is_file():
-        for parent in path.parents:
-            candidate = parent / "3dmodels/finger_B_slim.stl"
-            if candidate.is_file():
-                mesh = candidate
-                break
-    if not mesh.is_file():
-        raise FileNotFoundError("finger_B_slim.stl is required")
-    return cfg, mesh
+    # The new fingers are represented by calibrated direct-drive dimensions.
+    # A stale STL is deliberately not required for the current geometry model.
+    return cfg, None

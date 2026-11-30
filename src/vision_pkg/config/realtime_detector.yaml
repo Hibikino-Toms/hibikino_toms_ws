@@ -29,6 +29,7 @@ detector:
   image_size: 640
   # auto chooses CUDA device 0 when available, otherwise CPU.
   device: "auto"
+  half_precision: true  # FP16 on CUDA; automatically disabled on CPU.
 
 visualization:
   show_segmentation: true  # Mask overlay ON/OFF; M key toggles while viewing.
@@ -81,7 +82,7 @@ target:
   # Vertical offset: + moves the target down, - moves it up. 0 = image center.
   target_pixel_offset_y_px: 0.0
   # 0 = lock median of first stable depth samples after arm ready.
-  desired_distance_m: 0.15
+  desired_distance_m: 0.20
   # Far target: use pixels for lateral alignment and command a bounded forward
   # speed, then switch to depth control after stable NEAR measurements.
   image_approach:

@@ -51,6 +51,13 @@ class LateralArmPlanner:
     def solve(self, x, yaw, measured, stage_position=None, world_y=None, stage_bounds=None):
         if not np.isfinite([x, yaw, *measured]).all():
             return None
+        measured = np.asarray(measured, dtype=float)
+        # Switching elbow branches requires a planned move through a straight
+        # arm. Following the opposite joint target directly can move X away
+        # from a nearby Cartesian goal while the arm unfolds.
+        elbow_zero = math.atan2(self.solver.lengths[1], self.solver.lengths[0])
+        elbow = measured[1] - elbow_zero
+        branch = 1.0 if elbow >= 0.0 else -1.0
         # Minimum Y departure first. Depth errors never request arm Y motion.
         # A stage stroke limit is NOT a reason to extend the arm forward.
         offsets = [0.]
@@ -58,7 +65,8 @@ class LateralArmPlanner:
             offsets.extend([-float(delta), float(delta)])
         for offset in offsets:
             y = self.preferred_y+offset
-            joints = self.candidates(x, y, yaw, np.asarray(measured))
+            joints = [q for q in self.candidates(x, y, yaw, measured)
+                      if branch * (q[1] - elbow_zero) >= -1e-9]
             if not joints:
                 continue
             stage_goal = None if world_y is None else world_y-y

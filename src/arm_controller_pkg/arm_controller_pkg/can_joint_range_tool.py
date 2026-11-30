@@ -102,7 +102,8 @@ def _format_state(config, state, q3_adapter):
     tick = q3_adapter._read(int(p["ADDR_PRESENT_POSITION"]), 4)
     q3 = math.degrees(q3_adapter.joint_from_tick(tick))
     lines.append(f"q3 (Dynamixel ID {q3_adapter.motor_id}): {q3:+.2f}deg, "
-                 f"raw_tick={tick}, trim={q3_adapter.angle_trim_deg:+.2f}deg")
+                 f"raw_tick={tick}, direction={q3_adapter.direction:+d}, "
+                 f"trim={q3_adapter.angle_trim_deg:+.2f}deg")
     lines.append(f"Dynamixel torque={q3_adapter._read(int(p['ADDR_TORQUE_ENABLE']), 1)} (reported state)")
     return "\n".join(lines)
 
@@ -118,7 +119,12 @@ def _read_only(config):
             int(can.get("baudrate", 115200)),
             float(can.get("communication_timeout_sec", 0.8)),
         )
-        q3 = _DynamixelQ3(dxl_params, angle_trim_deg=can.get("q3", {}).get("angle_trim_deg", 0.0))
+        q3_config = can.get("q3", {})
+        q3 = _DynamixelQ3(
+            dxl_params,
+            angle_trim_deg=q3_config.get("angle_trim_deg", 0.0),
+            direction=q3_config.get("direction", 1),
+        )
         while True:
             state = bridge.read()
             print("\n" + _format_state(config, state, q3), flush=True)
