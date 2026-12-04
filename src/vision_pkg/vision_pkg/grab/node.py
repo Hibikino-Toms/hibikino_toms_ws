@@ -4,7 +4,7 @@ import json
 import math
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -21,9 +21,10 @@ from sensor_msgs.msg import Image, CameraInfo
 import tf2_ros
 from ament_index_python.packages import get_package_share_directory
 from arm_controller_pkg.modules.ik_solver_arm3 import InverseKinematicsSolver
+from arm_controller_pkg.modules.joint_path import JointPath
 from vision_pkg.hook.node import HookObserver
 from .geometry import FingerGeometry
-from . import worker
+from . import front_truss, worker
 from vision_pkg.hook.mapping import Evidence
 from .planner import tool_pose, tool_rotation
 
@@ -55,10 +56,14 @@ class GrabHarvest(Node):
             fixed_frame="tracking_base",
             camera_frame="d405_color_optical",
             allow_camera_local=False,
+            ee_arrival_deg=1.0,
             timing_warning_ms=100.0,
             timing_log_period_sec=1.0,
         ).items():
             self.declare_parameter(k, v)
+        self.ee_arrival_deg = self.get_parameter("ee_arrival_deg").value
+        if not math.isfinite(self.ee_arrival_deg) or self.ee_arrival_deg <= 0.0:
+            raise ValueError("ee_arrival_deg must be finite and positive")
         self.path = Path(self.get_parameter("config_file").value)
         from .settings import load
 
@@ -69,7 +74,9 @@ class GrabHarvest(Node):
         self.solver = InverseKinematicsSolver(
             dict(
                 self.robot["ik_solver_params"],
-                joint_limits_deg=self.robot["joint_limits_deg"],
+                joint_limits_deg=self.robot.get(
+                    "joint_command_limits_deg", self.robot["joint_limits_deg"]
+                ),
             )
         )
         self.geometry = FingerGeometry(self.cfg, mesh)
@@ -107,6 +114,7 @@ class GrabHarvest(Node):
         self.entry_replans = 0
         self.plan = None
         self.entry_start = None
+        self.truss_arrival_pose = None
         self.retreat_pull_result = None
         self.retreat_motion = None
         self.grasp_retries = 0
@@ -120,8 +128,20 @@ class GrabHarvest(Node):
         self.arm_command = None
         self.started = time.monotonic()
         self.fruit_count = 0
-        self.attempts = 0
+        self.view_angles_tried = set()
         self.front_camera = None
+        self.front_collection = None
+        self.front_frames = deque(maxlen=8)
+        self.front_history = []
+        self.front_total = 0
+        self.front_last_stamp = -math.inf
+        self.front_decided = False
+        self.front_reference = None
+        self.front_step = 0
+        self.front_outbound = None
+        self.front_return_needed = False
+        shallow = self.cfg["front_truss"]["shallow_view_deg"]
+        self.front_angles = (-45.0, -shallow, 45.0, shallow)
         self.truss_centres = []
         self.excluded = []
         self.deferred_fruits = []
@@ -129,6 +149,8 @@ class GrabHarvest(Node):
         self.frame = None
         self.last_processed = 0.0
         self._timing_steps = {}
+        self._entry_association_event = None
+        self._entry_match_event = None
         self._tick_seq = 0
         self._last_tick_mono = None
         self._last_timing_log = 0.0
@@ -142,16 +164,18 @@ class GrabHarvest(Node):
         self.approach_scene = None
         self.fusion_pose = None
         self.entry_job = None
+        self.entry_job_origin = None
+        self.entry_status = None
         self.entry_wait_started = None
         self.entry_pending = False
-        self.entry_z_stop_stamp = None
-        self.entry_z_recheck_pending = False
+        self.entry_stop_stamp = None
         self.entry_z_verified = False
+        self.entry_legs = []
+        self.reset_entry_visibility()
         self.entry_count_truss = 0
         self.no_ripe_frames = 0
         self.last_no_ripe_stamp = None
         self.reset_terminal_phase = "EXHAUSTED"
-        self.last_entry_check = 0.0
         self.job = None
         self.fusion_job = None
         self.approach_fusion = None
@@ -188,9 +212,14 @@ class GrabHarvest(Node):
     def new_pool(self):
         if self.pool is not None:
             self.pool.shutdown(wait=False, cancel_futures=True)
+            self.match_receiver.close()
+            self.match_sender.close()
+        context = get_context("spawn")
+        self.match_receiver, self.match_sender = context.Pipe(duplex=False)
         self.pool = ProcessPoolExecutor(
-            max_workers=1, mp_context=get_context("spawn"),
-            initializer=worker.initialize, initargs=(self.cfg, self.mesh, self.robot),
+            max_workers=1, mp_context=context,
+            initializer=worker.initialize,
+            initargs=(self.cfg, self.mesh, self.robot, self.match_sender),
         )
 
     def submit(self, op, frame, *args):
@@ -200,7 +229,15 @@ class GrabHarvest(Node):
 
     def worker_result(self, job):
         result, error, diagnostics = job.result()
-        if diagnostics["checks"]:
+        if "entry_association" in diagnostics:
+            observed = diagnostics["entry_association"]
+            self._entry_association_event = dict(
+                observed, fruit_id=self.fruit_uid,
+                entry_progress=self.index,
+                result_age_ms=(self.get_clock().now().nanoseconds / 1e9
+                               - observed["capture_stamp"]) * 1000.0,
+            )
+        if diagnostics["checks"] or "fruit_selection" in diagnostics or "view_selection" in diagnostics:
             self.get_logger().info(
                 "SWEEP_DIAG=" + json.dumps(
                     _json_native(diagnostics), separators=(",", ":"), allow_nan=False
@@ -261,6 +298,10 @@ class GrabHarvest(Node):
             slow=slow,
             error=callback_error,
         )
+        if self._entry_match_event is not None:
+            event["entry_match"] = self._entry_match_event
+        if self._entry_association_event is not None:
+            event["entry_association"] = self._entry_association_event
         self.timing_pub.publish(
             String(data=json.dumps(_json_native(event), allow_nan=False))
         )
@@ -297,6 +338,8 @@ class GrabHarvest(Node):
         )
         self._last_tick_mono = mono
         self._timing_steps = {}
+        self._entry_association_event = None
+        self._entry_match_event = None
         callback_error = None
         try:
             self._tick_body()
@@ -313,7 +356,8 @@ class GrabHarvest(Node):
     def handover(self, msg):
         try:
             d = json.loads(msg.data)
-            if abs(self.get_clock().now().nanoseconds / 1e9 - d["stamp"]) > 0.5:
+            stamp = self.get_clock().now().nanoseconds / 1e9
+            if abs(stamp - d["stamp"]) > 0.5:
                 return
             self.control = d
             self.received = time.monotonic()
@@ -321,6 +365,12 @@ class GrabHarvest(Node):
             if d["state"] == "APPROACH" and self.approach_scene != approach:
                 self.new_scene()
                 self.approach_scene = approach
+                if self.front_collection != approach:
+                    self.front_collection = approach
+                    self.front_frames.clear()
+                    self.front_history.clear()
+                    self.front_total = 0
+                    self.front_last_stamp = -math.inf
             if d["state"] != "GRABBING":
                 self.seen_safe_state = True
                 if self.phase not in (
@@ -339,12 +389,25 @@ class GrabHarvest(Node):
                 self.change("BLOCKED", "new process requires a fresh approach handover")
                 return
             token = (d["session"], d["cycle"], d["request"])
+            tracker = d.get("tracker") or {}
             if (
                 token != self.session_token
-                and (d.get("tracker") or {}).get("mode") == "GRAB"
-                and d["tracker"].get("request") == d["request"]
+                and tracker.get("mode") == "GRAB"
+                and tracker.get("request") == d["request"]
             ):
                 previous = self.session_token
+                new_truss = previous is None or previous[:2] != token[:2]
+                if new_truss:
+                    # Capture the stopped approach pose before any view or entry moves.
+                    measured_at = tracker.get("measurement_stamp")
+                    if (not tracker.get("stopped") or measured_at is None
+                            or not -0.05 <= stamp - measured_at <= 0.5):
+                        return
+                    joints = np.asarray(tracker["joints"], dtype=float)
+                    y_m, z_m = float(tracker["y_m"]), float(tracker["z_m"])
+                    if joints.shape != (3,) or not np.isfinite([*joints, y_m, z_m]).all():
+                        return
+                    self.truss_arrival_pose = dict(joints=joints.tolist(), y_m=y_m, z_m=z_m)
                 self.session_token = token
                 if self.approach_scene != token[:2] or (previous and previous[:2] == token[:2]):
                     self.new_scene()
@@ -352,7 +415,7 @@ class GrabHarvest(Node):
                     self.last_fusion = 0.0
                 self.job = None
                 self.sweep_job = None
-                self.entry_job = None
+                self.clear_entry_preview()
                 self.entry_pending = False
                 self.last_adapt_stamp = None
                 self.plan = None
@@ -363,16 +426,22 @@ class GrabHarvest(Node):
                 self.fruit_reference = None
                 self.replan_target_world = None
                 self.entry_replans = 0
-                self.last_entry_check = 0.0
                 self.job_token = token
                 self.excluded = []
                 self.deferred_fruits = []
                 self.prefer_front = False
                 self.truss_centres = []
                 self.fruit_count = 0
-                if previous is None or previous[:2] != token[:2]:
+                if new_truss:
                     self.entry_count_truss = 0
-                self.attempts = 0
+                    self.front_step = 0
+                    self.front_decided = not self.cfg["front_truss"]["enabled"]
+                else:
+                    self.front_decided = True
+                self.front_reference = None
+                self.front_outbound = None
+                self.front_return_needed = False
+                self.view_angles_tried.clear()
                 self.grasp_confidence = "unconfirmed"
                 self.front_camera = None
                 self.ee_command = None
@@ -423,7 +492,8 @@ class GrabHarvest(Node):
     def stop(self, reason):
         self.new_scene()
         self.approach_scene = None
-        for future in (self.job, self.entry_job, self.sweep_job):
+        self.clear_entry_preview()
+        for future in (self.job, self.sweep_job):
             if future is not None:
                 future.cancel()
         self.ee_command = dict(op="stop", token=str(uuid.uuid4()))
@@ -460,6 +530,17 @@ class GrabHarvest(Node):
             **retreat_fields,
         )
 
+    def arm_follow_path(self, start, route, purpose):
+        if not route:
+            raise ValueError("continuous arm path has no waypoints")
+        path = [list(start), *[point["joints"] for point in route]]
+        if any(abs(point["z_m"] - route[-1]["z_m"]) > 1e-6 for point in route):
+            raise ValueError("continuous arm path must keep Z fixed")
+        curve = JointPath(start, path[1:], self.solver.limits)
+        self.arm_move(route[-1], purpose=purpose)
+        self.arm_command["joint_path"] = path
+        return curve
+
     def start_entry_z_stage(self):
         """Move only Z; keep the measured arm joints and Y stage unchanged."""
         if not self.route:
@@ -476,13 +557,23 @@ class GrabHarvest(Node):
             and self.motion is not None
             and time.monotonic() - self.motion_received < 0.5
             and self.motion["token"] == self.arm_command["token"]
+            and not self.motion.get("error")
             and self.motion["done"]
         )
+
+    def path_progress(self):
+        if (self.motion is not None and self.arm_command is not None
+                and self.motion["token"] == self.arm_command["token"]
+                and time.monotonic() - self.motion_received < 0.5):
+            return self.motion.get("waypoint_index")
+        return None
 
     def ee_done(self):
         return (
             self.ee_command is not None
             and self.ee is not None
+            and self.ee.get("measurement_valid", True)
+            and not self.ee.get("recovering_telemetry", False)
             and time.monotonic() - self.ee_received < 0.5
             and self.ee["token"] == self.ee_command["token"]
             and self.ee["done"]
@@ -523,7 +614,8 @@ class GrabHarvest(Node):
         self.selected = result["fruit_index"]
         self.get_logger().info(
             f"Fruit selection {self.plan['fruit_selection']} detection={self.selected} "
-            f"height={self.plan['centre_world'][2] * 1000:.1f} mm"
+            f"height={self.plan['centre_world'][2] * 1000:.1f} mm "
+            f"evaluated={self.plan['evaluated_fruit_count']}"
         )
         self.grasp_retries = 0
         self.grasp_retry_waypoint = None
@@ -685,33 +777,171 @@ class GrabHarvest(Node):
         )
 
     def reobserve(self, reason):
-        view_limit = min(
-            int(self.cfg["maximum_reobservations"]),
-            len(self.cfg["reobserve_angles_deg"]),
-        )
-        if self.attempts >= view_limit or self.control is None:
+        angles = [angle for angle in self.cfg["reobserve_angles_deg"]
+                  if angle not in self.view_angles_tried]
+        if (not angles or len(self.view_angles_tried) >= self.cfg["maximum_reobservations"]
+                or self.control is None):
             self.begin_view_search_return(
                 "no feasible entry after %d alternate views; %s"
-                % (self.attempts, reason)
+                % (len(self.view_angles_tried), reason)
             )
             return
         tracker = self.control["tracker"]
-        angle = self.cfg["reobserve_angles_deg"][self.attempts]
-        self.attempts += 1
         if self.selected_world is None:
             self.begin_view_search_return(
                 "no registered fruit centre for alternate-view search; " + reason
             )
             return
         self.get_logger().info("near-harvest reobservation requested: " + reason)
+        self.observation_tracker = tracker
         self.sweep_job = self.submit(
             "orbit", self.planning_frame(), tracker["joints"], tracker["y_m"],
-            tracker["z_m"], self.selected_world, self.front_camera, angle,
+            tracker["z_m"], self.selected_world, self.front_camera, angles,
             (self.ee or {}).get("degrees") or [180.0, 180.0, 180.0],
             self.fruit_reference,
         )
         self.sweep_token = self.session_token
-        self.change("VIEW_PLANNING", "certify view " + str(angle) + "deg")
+        self.change("VIEW_PLANNING", "compare reachable views " + str(angles) + "deg")
+
+    def front_log(self, event, **details):
+        self.get_logger().info("FRONT_TRUSS=" + json.dumps(
+            _json_native(dict(event=event, cycle=self.control["cycle"],
+                              target_id=self.control.get("target_id"), **details)),
+            allow_nan=False, separators=(",", ":"),
+        ))
+
+    def collect_front_frame(self, frame, registered):
+        if not self.cfg["front_truss"]["enabled"]:
+            return
+        patrol = frame.metadata.get("patrol") or {}
+        cycle = (patrol.get("session"), patrol.get("cycle"))
+        if (cycle != self.front_collection
+                or self.front_decided and self.session_token and cycle == self.session_token[:2]):
+            return
+        self.front_total = max(self.front_total, patrol.get("approach_frames", 0))
+        if patrol.get("mode") != "APPROACH" or frame.stamp <= self.front_last_stamp:
+            return
+        self.front_last_stamp = frame.stamp
+        if registered is None:
+            self.front_frames.append(frame)
+        else:
+            self.keep_front_sample(registered)
+
+    def keep_front_sample(self, frame):
+        if not frame.metadata.get("registered_pose"):
+            return
+        sample = front_truss.approach_sample(
+            frame, self.control.get("target_id"), self.cfg["front_truss"],
+        )
+        if sample is not None:
+            self.front_history.append(sample)
+
+    def drain_front_frames(self, stamp):
+        # TF at the exposure may need the next arm feedback sample. Keep a
+        # short queue, and still count expired frames in the denominator.
+        for _ in range(min(2, len(self.front_frames))):
+            frame = self.front_frames[0]
+            if stamp - frame.stamp > self.cfg["maximum_observation_age_sec"]:
+                self.front_frames.popleft()
+                continue
+            registered = self.register(frame)
+            if registered is None:
+                break
+            self.front_frames.popleft()
+            self.keep_front_sample(registered)
+
+    def front_side(self):
+        return "left" if self.front_step < 2 else "right"
+
+    def submit_observation(self):
+        control = self.control.copy()
+        frame = self.planning_frame()
+        if not self.front_decided:
+            self.observation_op = "front_assess"
+            history = self.front_history if self.front_collection == self.session_token[:2] else []
+            total = self.front_total if self.front_collection == self.session_token[:2] else 0
+            return self.submit("front_assess", frame, control.get("target_id"), list(history), total)
+        if self.front_return_needed:
+            self.observation_op = "front_return"
+            if self.ee is None or self.ee.get("degrees") is None or time.monotonic() - self.ee_received > 0.5:
+                raise ValueError("fresh EE pose required to check reverse view path")
+            return self.submit("front_return", frame, control["tracker"], self.front_outbound,
+                               self.front_outbound["centre"], self.ee["degrees"])
+        if self.front_reference is not None and self.front_step < len(self.front_angles):
+            self.observation_op = "front_scene"
+            angle = None if self.front_outbound is None else self.front_outbound["angle"]
+            return self.submit("front_scene", frame, control, self.front_reference,
+                               self.front_side(), angle, self.excluded, self.deferred_fruits,
+                               self.replan_target_world)
+        if self.front_reference is not None:
+            self.front_log("ordinary_selection", reason="both_sides_exhausted",
+                           entries_used=self.entry_count_truss)
+        self.front_reference = None
+        self.observation_op = "analyse"
+        return self.submit("analyse", frame, control, self.truss_centres, self.excluded,
+                           self.replan_target_world, self.deferred_fruits, self.prefer_front)
+
+    def advance_front_candidate(self, reason, *, detail=None, skip_side=False):
+        side, angle = self.front_side(), self.front_angles[self.front_step]
+        self.front_step = (2 if side == "left" else len(self.front_angles)) if skip_side else self.front_step + 1
+        next_angle = self.front_angles[self.front_step] if self.front_step < len(self.front_angles) else None
+        self.front_log("candidate_rejected", side=side, angle_deg=angle, reason=reason, detail=detail,
+                       next_angle_deg=next_angle, return_to_front=self.front_outbound is not None)
+        self.front_return_needed = self.front_outbound is not None
+        self.change("SETTLE", "return via checked reverse path" if self.front_return_needed
+                    else "reobserve front before next view or ordinary selection")
+
+    def consume_observation(self, result):
+        if self.observation_op == "analyse":
+            self.observe_result(result, self.observation_capture_stamp)
+        elif self.observation_op == "front_assess":
+            self.front_decided = True
+            self.front_history.clear()
+            self.front_frames.clear()
+            self.front_reference = result.get("front")
+            self.front_log("front_assessment", reason=result["reason"], **result["diagnostics"])
+        elif self.observation_op == "front_return":
+            self.arm_follow_path(self.observation_tracker["joints"], result["route"], "view")
+            self.front_log("return_to_front", result="reverse_path_accepted")
+            self.change("VIEW_MOVING", "return via certified reverse view path")
+        else:
+            self.consume_front_scene(result)
+
+    def consume_front_scene(self, result):
+        if result.get("truss_center_world") is not None:
+            self.truss_center_world = result["truss_center_world"]
+        self.truss_centres = result["truss_centres"]
+        angle = self.front_angles[self.front_step]
+        side = self.front_side()
+        if "plan" in result:
+            self.front_log("entry_candidate", side=side, angle_deg=angle, result="accepted",
+                           detection_index=result["fruit_index"],
+                           entry_yaw_deg=math.degrees(result["plan"]["entry_yaw_rad"]))
+            self.observe_result(result, self.observation_capture_stamp)
+        elif self.front_outbound is not None:
+            if self.replan_target_world is not None:
+                self.defer_current_fruit(result["reason"])
+                self.change("SETTLE", "same-side reobservation after entry retry")
+            else:
+                self.advance_front_candidate(result["reason"], detail=result.get("detail"))
+        elif result.get("truss_center_world") is None:
+            self.front_log("ordinary_selection", reason="same_truss_unconfirmed")
+            self.front_reference = None
+        elif result["reason"] in ("no_ripe_on_side", "no_entry_path"):
+            self.advance_front_candidate(result["reason"], skip_side=True)
+        else:
+            if self.ee is None or self.ee.get("degrees") is None or time.monotonic() - self.ee_received > 0.5:
+                raise ValueError("fresh EE pose required for front view")
+            tracker = self.observation_tracker
+            self.front_log("view_candidate", side=side, angle_deg=angle, reason=result["reason"],
+                           visibility=result["front_visibility"])
+            self.sweep_job = self.submit(
+                "orbit", self.planning_frame(), tracker["joints"], tracker["y_m"],
+                tracker["z_m"], self.truss_center_world, self.front_reference["camera"],
+                [angle], self.ee["degrees"], None, True,
+            )
+            self.sweep_token = self.session_token
+            self.change("FRONT_VIEW_PLANNING", f"check {side} view at {angle:+g}deg")
 
     def planning_frame(self):
         ee_degrees = [180.0, 180.0, 180.0]
@@ -728,141 +958,300 @@ class GrabHarvest(Node):
         local = (np.asarray(centre) - self.frame.t_map_camera[:3, 3]) @ self.frame.t_map_camera[:3, :3]
         if local[2] <= 0.02:
             return False
-        fx, fy, cx, cy = self.frame.intr
-        u, v = local[:2] / local[2] * [fx, fy] + [cx, cy]
-        matches = []
-        u, v = int(round(u)), int(round(v))
+        uv = self.frame.intr.project(local)
+        if not np.isfinite(uv).all():
+            return False
+        u, v = (int(round(value)) for value in uv)
         depth_gate = float(self.cfg["target_visibility_depth_gate_m"])
-        expected_depth = float(local[2])
         for detection in self.frame.detections:
             if str(detection.get("class_name", "")).lower() != "tomato":
                 continue
             mask = detection.get("mask")
-            if mask is None:
+            if mask is None or not (0 <= v < mask.shape[0] and 0 <= u < mask.shape[1]):
                 continue
-            mask_hit = False
-            if 0 <= v < mask.shape[0] and 0 <= u < mask.shape[1]:
-                mask_hit = bool(mask[v, u])
-            if not mask_hit:
-                ys, xs = np.nonzero(mask)
-                if len(xs):
-                    mask_hit = bool(np.min((xs-u) ** 2 + (ys-v) ** 2) <= 8 ** 2)
-            if not mask_hit:
+            x0, y0 = max(0, u - 8), max(0, v - 8)
+            ys, xs = np.nonzero(mask[y0:v+9, x0:u+9])
+            if not np.any((xs + x0 - u)**2 + (ys + y0 - v)**2 <= 64):
                 continue
-            if (self.frame.depth is not None and 0 <= v < self.frame.depth.shape[0]
-                    and 0 <= u < self.frame.depth.shape[1]):
+            if self.frame.depth is not None:
                 measured = float(self.frame.depth[v, u])
-                if not math.isfinite(measured) or measured <= 0:
+                if not math.isfinite(measured) or measured <= 0 or abs(measured - local[2]) > depth_gate:
                     continue
-                if abs(measured - expected_depth) > depth_gate:
-                    continue
-            matches.append(detection)
-        return bool(matches)
+            return True
+        return False
+
+    def receive_entry_matches(self, now, recheck):
+        # The single worker sends only the small identity result before doing
+        # obstacle/IK work. A cancelled future can still send its last event.
+        while self.match_receiver.poll():
+            kind, scene, token, capture, centre = self.match_receiver.recv()
+            if (self.entry_job is None or scene != self.scene
+                    or token != self.arm_command["token"] or capture != self.last_adapt_stamp):
+                continue
+            age = self.get_clock().now().nanoseconds / 1e9 - capture
+            fresh = -0.05 <= age <= self.cfg["maximum_observation_age_sec"]
+            delta = np.asarray(centre) - self.plan["centre_world"]
+            stable = (np.linalg.norm(delta[:2]) < self.cfg["entry_replan_shift_m"]
+                      and abs(delta[2]) <= self.cfg["entry_replan_z_tolerance_m"])
+            if kind == "invalidated":
+                self.entry_route_blocked = True
+                continue
+            if kind == "clear":
+                if (fresh and stable and not recheck
+                        and self.index <= self.entry_job_origin["checked_through"]):
+                    self.entry_last_checked_at = now - max(0.0, age)
+                continue
+            self._entry_match_event = dict(capture_stamp=capture, age_ms=age * 1000,
+                                          fresh=fresh, stable=bool(stable), token=token)
+            if not fresh or recheck:
+                continue
+            if not stable:
+                self.entry_route_blocked = True
+            elif self.frame.stamp == capture or self.recent_target_visible(centre, now):
+                self.entry_last_seen_at = now - max(0.0, age)
 
     def advance_entry(self, now):
-        if not self.entry_pending:
-            if not self.arm_done():
-                return
-            z_stage = (
-                self.arm_command is not None
-                and self.arm_command.get("purpose") == "entry_z"
-                and self.motion is not None
-                and self.motion.get("phase") == "Z_STOPPED"
-            )
-            if z_stage:
-                self.entry_z_stop_stamp = float(self.motion["stamp"])
-                self.entry_z_recheck_pending = True
-                self.entry_z_verified = False
-                self.last_adapt_stamp = None
-                self.get_logger().info(
-                    "Z reached measured stop; holding XY and waiting for a newer camera frame before XY path recheck"
-                )
-            else:
-                self.index += 1
-                if self.index >= len(self.route):
-                    self.continue_entry()
-                    return
-            self.entry_wait_started = now
-            self.entry_pending = True
-        if self.entry_z_recheck_pending:
-            if (self.frame is None
-                    or self.frame.stamp <= (self.entry_z_stop_stamp or 0.0)
-                    or now - self.last_processed > self.cfg["maximum_observation_age_sec"]):
-                if now - self.entry_wait_started > self.cfg.get("entry_reobserve_timeout_sec", 8.0):
-                    self.begin_entry_replan_return(
-                        self.selected_world,
-                        "no fresh post-Z observation available for XY path recheck",
-                    )
-                return
-        if (not self.entry_z_recheck_pending
-                and self.entry_job is None and now - self.last_entry_check < 0.25
-                and now - self.last_processed < self.cfg["maximum_observation_age_sec"]):
-            self.arm_move(self.route[self.index], purpose="entry_xy")
-            self.entry_pending = False
+        tracker = self.control["tracker"]
+        z_stage = self.arm_command["purpose"] == "entry_z"
+        pausing = self.arm_command.get("pause", False)
+        progress = self.path_progress()
+        if progress is not None:
+            self.index = self.entry_path_offset + progress
+        done = self.arm_done() and (not pausing or self.motion["phase"] == "XY_PAUSED")
+        if (z_stage or pausing) and not done:
             return
+        recheck = z_stage or pausing
+        if self.entry_using_saved_route and not recheck:
+            if done and self.ee_done():
+                self.finish_entry()
+            return
+        if not self.entry_pending and (recheck or done):
+            self.entry_pending = True
+            self.entry_wait_started = now
+            self.entry_stop_stamp = float(self.motion["stamp"])
+            if z_stage:
+                self.get_logger().info("Z stopped; wait for a newer RGB-D frame to check XY entry")
+            elif pausing and (progress or self.motion["waypoint_fraction"] > 1e-5):
+                self.entry_legs.append((self.arm_command["joint_path"],
+                                        [progress, self.motion["waypoint_fraction"]],
+                                        self.arm_command["z_m"]))
+
+        if self.entry_job is not None:
+            self.receive_entry_matches(now, recheck)
         if self.entry_job is not None and self.entry_job.done():
             result = self.worker_result(self.entry_job)
+            origin = self.entry_job_origin
             self.entry_job = None
-            result_age = now - self.entry_capture_received
-            if result is not None and result.get("replan_required"):
-                if result_age <= self.cfg.get("entry_result_valid_sec", 15.0):
-                    self.begin_entry_replan_return(
-                        result["centre_world"],
-                        result.get("replan_reason") or (
-                            "fruit moved %.1f mm from last update / %.1f mm from plan"
-                            % (result["shift_mm"], result["shift_from_plan_mm"])
-                        ),
-                    )
-                    return
-            elif (result is not None and result_age <= self.cfg.get("entry_result_valid_sec", 15.0)
-                    and self.recent_target_visible(result["centre"], now)):
-                degrees = result["degrees"]
-                gap = result["gap_m"]
-                changed = not np.allclose(
-                    np.asarray(degrees, dtype=float),
-                    np.asarray(self.plan["degrees"], dtype=float), atol=0.1,
-                )
-                if self.entry_z_recheck_pending:
-                    self.route = result["route"]
-                    self.index = 0
-                    self.entry_z_recheck_pending = False
-                    self.entry_z_verified = True
+            self.entry_job_origin = None
+            same_job = result is not None and origin["token"] == self.arm_command["token"]
+            current = same_job and self.entry_observation_current(result, now)
+            if same_job and not recheck and (
+                    result["opening_error"] or result["route"] is not None or
+                    result["path_status"] in ("no_replanned_path", "fruit_height_changed")):
+                if current:
+                    self.selected_world = result["centre"]
+                    self.fruit_reference = result["fruit_reference"]
+                    self.selected = self.fruit_reference["detection_index"]
+                self.entry_route_blocked = True
+                self.entry_status = result.get("path_error") or result["opening_error"] or result["path_status"]
+                self.pause_entry()
+                return
+            if (same_job and recheck and not current and result.get("route")
+                    and result["path_status"] == "updated"):
+                # The next exposure must certify this proposal before any motion.
+                self.entry_candidate = (origin, result)
+            if current:
                 self.selected_world = result["centre"]
                 self.fruit_reference = result["fruit_reference"]
                 self.selected = self.fruit_reference["detection_index"]
-                self.plan.update(
-                    degrees=degrees, diameter_m=result["diameter_m"], gap_m=gap,
-                    opening_margin_m=result["opening_margin_m"],
+                self.entry_status = result.get("path_error") or result["opening_error"] or result["path_status"]
+                if recheck:
+                    if self.accept_staged_entry(result, origin, tracker, now):
+                        return
+                elif result["path_status"] == "unchanged":
+                    self.entry_route_blocked = False
+                    capture = result["fruit_reference"]["capture_stamp"]
+                    age = self.get_clock().now().nanoseconds / 1e9 - capture
+                    self.entry_last_seen_at = now - max(0.0, age)
+                    if self.index <= origin.get("checked_through", self.index):
+                        self.entry_last_checked_at = self.entry_last_seen_at
+                    self.parallel_entry_opening(result)
+                    if (done and capture > self.entry_stop_stamp and self.ee_done()
+                            and result["gap_m"] <= self.plan["gap_m"] + 0.0005):
+                        self.finish_entry()
+                        return
+                else:
+                    self.entry_route_blocked = True
+
+        # While the approved path runs, keep checking the target and updating
+        # the fingers. Brake only if tracking or the approved path is lost.
+        if (not recheck and self.entry_last_checked_at is not None
+                and now - self.entry_last_checked_at >= self.cfg["maximum_observation_age_sec"]
+                and self.entry_last_seen_at is not None
+                and now - self.entry_last_seen_at < self.cfg["maximum_observation_age_sec"]):
+            self.entry_status = "next XY segment validation overdue"
+            self.entry_route_blocked = True
+            self.pause_entry()
+            return
+
+        if not recheck and self.entry_last_seen_at is not None and (
+                now - self.entry_last_seen_at >= self.cfg["maximum_observation_age_sec"]):
+            measured_index = (self.motion.get("measured_waypoint_index") or 0) if progress is not None else 0
+            if (self.entry_path_offset + measured_index >= self.cfg["entry_continue_after_segment"]
+                    and not self.entry_route_blocked and self.ee_done()):
+                self.clear_entry_preview()
+                self.entry_using_saved_route = True
+                self.get_logger().warning(
+                    f"fruit lost after {self.index} XY segments; finish on the approved path"
                 )
-                self.last_entry_check = now
-                if result["widen"]:
-                    self.get_logger().info(
-                        f"Fruit shifted {result['shift_mm']:.1f} mm. "
-                        f"Updated the opening to {gap * 1000.0:.1f} mm."
-                    )
-                if changed:
-                    self.ee_move("move", degrees)
-                    self.change("ENTRY_OPENING", "wait for updated finger opening")
-                    return
-                self.continue_entry()
+                if done:
+                    self.finish_entry()
                 return
-        elif self.entry_job is None and self.frame is not None and (
-            now - self.last_processed <= self.cfg["maximum_observation_age_sec"]
-            and (not self.entry_z_recheck_pending
-                 or self.frame.stamp > (self.entry_z_stop_stamp or 0.0))
-            and self.frame.stamp != self.last_adapt_stamp
-        ):
+            self.entry_status = "no fresh unambiguous fruit observation"
+            self.pause_entry()
+            return
+
+        if (self.entry_job is None and self.frame is not None
+                and tracker.get("joints") is not None
+                and tracker.get("y_m") is not None and tracker.get("z_m") is not None
+                and now - self.last_processed <= self.cfg["maximum_observation_age_sec"]
+                and self.frame.stamp != self.last_adapt_stamp
+                and (not recheck or self.frame.stamp > self.entry_stop_stamp)):
+            segment = dict(
+                measured_joints=list(tracker["joints"]), next_waypoint=None,
+                opening_in_progress=not self.ee_done(), resume=pausing,
+            )
+            origin = dict(token=self.arm_command["token"], joints=list(tracker["joints"]),
+                          y_m=tracker["y_m"], z_m=tracker["z_m"])
+            if recheck and self.entry_candidate is not None:
+                old_origin, candidate = self.entry_candidate
+                self.entry_candidate = None
+                age = self.get_clock().now().nanoseconds / 1e9 - candidate["fruit_reference"]["capture_stamp"]
+                if (old_origin["token"] == origin["token"]
+                        and 0 <= age <= self.cfg.get("entry_result_valid_sec", 15.0)
+                        and self.entry_start_matches(old_origin, tracker)):
+                    segment["candidate"] = candidate
+                    # Preserve the checked joint interpolation, but use the
+                    # latest measured Y/Z for every new collision query.
+                    origin["joints"] = old_origin["joints"]
+                    segment["candidate_stage_y_m"] = old_origin["y_m"]
+            if not recheck and self.index < len(self.route):
+                index = self.index - self.entry_path_offset
+                origin["joints"] = self.route[self.index]["joints"]
+                origin["checked_through"] = min(self.index + 1, len(self.route) - 1)
+                segment["current_samples"] = self.entry_samples[index]
+                segment["remaining_samples"] = [
+                    sample for part in self.entry_samples[index:] for sample in part
+                ]
+                if self.index + 1 < len(self.route):
+                    segment["next_waypoint"] = self.route[self.index + 1]
+                    segment["next_samples"] = self.entry_samples[index + 1]
             self.last_adapt_stamp = self.frame.stamp
-            self.entry_capture_received = now - max(0.0, self.get_clock().now().nanoseconds / 1e9 - self.frame.stamp)
+            self.entry_job_origin = origin
             self.entry_job = self.submit(
-                "entry", self.planning_frame(), self.plan,
-                self.selected_world, self.control["tracker"], self.ee["degrees"],
-                self.fruit_reference, self.entry_z_recheck_pending,
+                "entry", self.planning_frame(),
+                {key: value for key, value in self.plan.items() if key != "waypoints"},
+                self.selected_world,
+                origin, self.ee["degrees"], self.fruit_reference, recheck, segment,
             )
-        if now - self.entry_wait_started > self.cfg.get("entry_reobserve_timeout_sec", 8.0):
-            self.begin_entry_replan_return(
-                self.selected_world, "no recent unambiguous fruit observation during entry"
-            )
+
+        if (self.entry_pending and now - self.entry_wait_started
+                > self.cfg.get("entry_reobserve_timeout_sec", 8.0)):
+            status = self.entry_status or "no fresh unambiguous fruit observation"
+            self.begin_entry_replan_return(self.selected_world, status)
+
+    def pause_entry(self):
+        self.get_logger().info(f"Braking XY entry: {self.entry_status}")
+        self.arm_command = dict(self.arm_command, pause=True)
+        self.entry_pending = False
+        self.clear_entry_preview()
+
+    def accept_staged_entry(self, result, origin, tracker, now):
+        if result["opening_error"] or result["route"] is None or result["path_status"] != "updated":
+            return False
+        if not self.entry_start_matches(origin, tracker):
+            self.entry_status = "replan start differs from measured pose"
+            return False
+        # Check the plan again after any change in the roll or finger opening.
+        if not self.ee_done():
+            return False
+        if not np.allclose(result["degrees"], self.ee["degrees"], atol=self.ee_arrival_deg, rtol=0):
+            self.plan.update(degrees=result["degrees"], gap_m=result["gap_m"],
+                             diameter_m=result["diameter_m"])
+            self.ee_move("move", result["degrees"])
+            self.change("ENTRY_OPENING", "adjust opening and roll at stopped XY")
+            return True
+        self.route[self.index:] = result["route"]
+        self.plan.update(waypoints=self.route, centre_world=result.get("route_centre", result["centre"]),
+                         degrees=result["degrees"], gap_m=result["gap_m"],
+                         diameter_m=result["diameter_m"])
+        self.entry_z_verified = True
+        self.entry_pending = False
+        age = self.get_clock().now().nanoseconds / 1e9 - result["fruit_reference"]["capture_stamp"]
+        self.entry_last_seen_at = now - max(0.0, age)
+        self.entry_last_checked_at = self.entry_last_seen_at
+        self.entry_route_blocked = False
+        self.entry_path_offset = self.index
+        curve = self.arm_follow_path(origin["joints"], self.route[self.index:], "entry_xy")
+        self.entry_samples = [curve.segment_samples(i) for i in range(len(curve.intervals))]
+        self.reason = f"continuous XY entry: {len(self.route) - self.index} waypoints at measured Z"
+        self.get_logger().info(self.reason)
+        return True
+
+    def entry_start_matches(self, origin, tracker):
+        planned_start = np.asarray(origin["joints"])
+        stamp = tracker.get("measurement_stamp")
+        q = np.asarray(tracker["joints"], dtype=float)
+        return not (q.shape != (3,) or not np.isfinite(q).all()
+                or tracker.get("y_m") is None or tracker.get("z_m") is None
+                or not np.isfinite([tracker["y_m"], tracker["z_m"]]).all()
+                or stamp is None
+                or not -0.05 <= self.get_clock().now().nanoseconds / 1e9 - stamp <= 0.5
+                or np.max(np.abs(q - planned_start)) > math.radians(1.0)
+                or np.linalg.norm(self.solver.forward_kinematics(q)[:2]
+                                  - self.solver.forward_kinematics(planned_start)[:2]) > 0.003
+                or abs(tracker["y_m"] - origin["y_m"]) > 0.002
+                or abs(tracker["z_m"] - origin["z_m"]) > 0.002)
+
+    def entry_observation_current(self, result, now):
+        stamp = self.get_clock().now().nanoseconds / 1e9
+        age = stamp - result["fruit_reference"]["capture_stamp"]
+        maximum_age = min(self.cfg.get("entry_result_valid_sec", 15.0),
+                          self.cfg["maximum_observation_age_sec"])
+        return (-0.05 <= age <= maximum_age and self.frame is not None
+                and (self.frame.stamp == result["fruit_reference"]["capture_stamp"]
+                     or self.recent_target_visible(result["centre"], now)))
+
+    def reset_entry_visibility(self):
+        self.entry_last_seen_at = None
+        self.entry_last_checked_at = None
+        self.entry_candidate = None
+        self.entry_route_blocked = False
+        self.entry_using_saved_route = False
+
+    def parallel_entry_opening(self, result):
+        if (result["opening_error"] is not None
+                or abs(result["degrees"][0] - self.plan["degrees"][0]) > 0.1):
+            return
+        # Do not replace an in-flight finger target and restart the servo
+        # settling timer. New observations continue to refine the diameter.
+        self.plan["diameter_m"] = max(self.plan["diameter_m"], result["diameter_m"])
+        if result["gap_m"] <= self.plan["gap_m"] + 0.0005 or not self.ee_done():
+            return
+        self.ee_move("move", result["degrees"])
+        self.plan.update(degrees=result["degrees"], gap_m=result["gap_m"])
+        self.get_logger().info(
+            f"Parallel finger opening to {result['gap_m'] * 1000:.1f} mm "
+            f"(measured fruit diameter {result['measured_diameter_mm']:.1f} mm)"
+        )
+
+    def clear_entry_preview(self):
+        self.entry_candidate = None
+        if self.entry_job is not None:
+            self.entry_job.cancel()
+        self.entry_job = None
+        self.entry_job_origin = None
+        self.entry_status = None
 
     def defer_current_fruit(self, reason):
         centre = self.replan_target_world
@@ -872,66 +1261,61 @@ class GrabHarvest(Node):
         self.prefer_front = True
         self.replan_target_world = None
         self.entry_replans = 0
-        self.attempts = 0
+        self.view_angles_tried.clear()
         self.front_camera = None
         self.get_logger().info(f"Fruit deferred at {centre}; try nearest remaining fruit. {reason}")
 
     def begin_entry_replan_return(self, centre_world, reason):
-        """Retrace the reached entry waypoints before observing again."""
+        """Retrace only the joint curves already traveled before observing again."""
         centre = np.asarray(centre_world, dtype=float)
         if centre.shape != (3,) or not np.isfinite(centre).all():
             raise ValueError("shifted fruit has no valid centre for replan")
         self.selected_world = centre.tolist()
         self.replan_target_world = centre.tolist()
 
-        # In ENTERING, index is the next waypoint; index-1 is the last reached
-        # point. Reverse the certified prefix and finish at the saved start.
-        return_route = list(reversed(self.route[:self.index]))
-        if self.entry_start is not None:
-            home = dict(
-                joints=list(self.entry_start["joints"]),
-                z_m=float(self.entry_start["z_m"]),
-            )
-            if not return_route:
-                return_route.append(home)
-            else:
-                last = return_route[-1]
-                if (np.max(np.abs(np.asarray(last["joints"]) - home["joints"])) > 1e-4
-                        or abs(float(last["z_m"]) - home["z_m"]) > 1e-4):
-                    return_route.append(home)
-        if not return_route:
+        if self.entry_start is None:
             raise ValueError("entry route history unavailable for recovery")
-
-        self.route = return_route
         self.index = 0
         self.entry_pending = False
-        if self.entry_job is not None:
-            self.entry_job.cancel()
-            self.entry_job = None
+        self.clear_entry_preview()
         self.last_adapt_stamp = None
-        self.arm_move(self.route[0], purpose="entry_retrace")
+        self.retrace_home_sent = False
+        self.next_retrace_leg()
         self.change(
             "ENTRY_REPLAN_RETURN",
             reason + "; retracing to entry start before replan",
         )
 
-    def continue_entry(self):
-        if not self.entry_z_verified:
-            raise ValueError("XY entry requires a route rechecked after measured Z stop")
+    def next_retrace_leg(self):
+        if self.entry_legs:
+            path, prefix, z_m = self.entry_legs.pop()
+            self.arm_move(dict(joints=path[0], z_m=z_m), purpose="entry_retrace")
+            self.arm_command.update(joint_path=path, reverse_prefix=prefix)
+        else:
+            self.retrace_home_sent = True
+            tracker = self.control["tracker"]
+            if (np.max(np.abs(np.asarray(tracker["joints"]) - self.entry_start["joints"])) > 0.002
+                    or abs(tracker["z_m"] - self.entry_start["z_m"]) > 0.002):
+                self.arm_move(dict(joints=self.entry_start["joints"], z_m=self.entry_start["z_m"]),
+                              purpose="entry_retrace")
+
+    def finish_entry(self):
+        if not self.entry_z_verified or not self.arm_done() or not self.ee_done():
+            raise ValueError("grasp requires a completed entry and measured stop")
+        if self.truss_arrival_pose is None:
+            raise ValueError("stopped truss-arrival pose unavailable")
         self.entry_pending = False
-        if self.index < len(self.route):
-            self.arm_move(self.route[self.index], purpose="entry_xy")
-            return
+        self.clear_entry_preview()
         tracker = self.control["tracker"]
         self.pull_start_pose = self.solver.forward_kinematics(tracker["joints"])
         self.pull_start_y = tracker["y_m"]
         self.retreat_motion = None
         self.sweep_job = self.submit(
             "retreat", None, tracker["joints"], tracker["y_m"],
-            tracker["z_m"], self.entry_start,
+            tracker["z_m"], self.truss_arrival_pose,
         )
         self.sweep_token = self.session_token
-        self.change("RETREAT_PRECHECK", "check 50 mm reverse pull and saved entry-pose return before closing")
+        self.change("RETREAT_PRECHECK", "check 50 mm reverse pull and return to truss arrival before closing")
 
     def _tick_body(self):
         now = time.monotonic()
@@ -978,6 +1362,7 @@ class GrabHarvest(Node):
             if self.pending_frame is not None:
                 fresh = self.pending_frame
                 self.pending_frame = None
+                registered = None
                 if (
                     -0.05
                     <= stamp - fresh.stamp
@@ -1003,9 +1388,14 @@ class GrabHarvest(Node):
                                 self.approach_fusion = self.fusion_job[0]
                     elif self.phase == "WAIT_HANDOVER":
                         self.frame = fresh
+                self.collect_front_frame(fresh, registered)
+            if self.front_frames:
+                self.drain_front_frames(stamp)
             active = (
                 self.control is not None
                 and self.control["state"] == "GRABBING"
+                and (self.control["session"], self.control["cycle"], self.control["request"])
+                == self.session_token
                 and now - self.received < 0.6
             )
             if active and self.phase not in (
@@ -1030,9 +1420,19 @@ class GrabHarvest(Node):
                 ) == self.session_token:
                     self.change("BLOCKED", self.motion["error"])
                     self.arm_command = None
-                if self.phase == "REOBSERVE_RETRY":
-                    self.reobserve(self.reason)
-                if self.phase in ("OBSERVE", "SETTLE"):
+                ee_recovering = bool(
+                    self.ee and self.ee.get("recovering_telemetry")
+                    and not self.ee.get("fault") and now - self.ee_received < 0.5
+                    and self.phase not in ("STOPPED", "FAULT", "BLOCKED")
+                )
+                if ee_recovering:
+                    if self.phase == "ENTERING":
+                        self.entry_status = "waiting for EE telemetry"
+                        if self.arm_command["purpose"] == "entry_xy" and not self.arm_command.get("pause"):
+                            self.pause_entry()
+                        else:
+                            self.clear_entry_preview()
+                elif self.phase in ("OBSERVE", "SETTLE"):
                     stopped = self.control["tracker"].get("stopped", False)
                     if not stopped:
                         self.still_since_stamp = None
@@ -1071,11 +1471,7 @@ class GrabHarvest(Node):
                         self.job_token = self.session_token
                         self.observation_tracker = self.control["tracker"]
                         self.observation_capture_stamp = self.frame.stamp
-                        self.job = self.submit(
-                            "analyse", self.planning_frame(), self.control.copy(),
-                            self.truss_centres, self.excluded, self.replan_target_world,
-                            self.deferred_fruits, self.prefer_front,
-                        )
+                        self.job = self.submit_observation()
                     elif self.job is not None and self.job.done():
                         result = self._timed("analyse_result", self.worker_result, self.job)
                         self._timing_steps["analyse_wall_ms"] = (
@@ -1093,7 +1489,7 @@ class GrabHarvest(Node):
                                 or any(abs(tracker[k] - old[k]) > 0.002 for k in ("y_m", "z_m"))):
                                 self.new_scene()
                             elif now - self.last_processed < self.cfg["maximum_observation_age_sec"]:
-                                self.observe_result(result, self.observation_capture_stamp)
+                                self.consume_observation(result)
                 elif (
                     self.phase == "OPEN_PLANNING"
                     and self.sweep_job is not None
@@ -1128,10 +1524,9 @@ class GrabHarvest(Node):
                             "EE reset complete; supervisor may home axes and resume search",
                         )
                 elif self.phase == "ENTRY_OPENING" and self.ee_done():
-                    self.change("ENTERING", "updated opening reached")
+                    self.change("ENTERING", "entry opening and roll reached; confirm fresh fruit observation")
                     self.entry_wait_started = now
-                    self.last_entry_check = 0.0
-                    self.continue_entry()
+                    self.entry_stop_stamp = stamp
                 elif self.phase == "OPENING" and self.ee_done():
                     if self.entry_count_truss >= self.cfg["maximum_entries_per_truss"]:
                         self.begin_exhausted_reset(
@@ -1140,9 +1535,13 @@ class GrabHarvest(Node):
                     else:
                         self.entry_count_truss += 1
                         self.index = 0
-                        self.entry_z_stop_stamp = None
+                        self.clear_entry_preview()
+                        self.reset_entry_visibility()
+                        self.entry_pending = False
+                        self.last_adapt_stamp = None
+                        self.entry_stop_stamp = None
                         self.entry_z_verified = False
-                        self.entry_z_recheck_pending = False
+                        self.entry_legs.clear()
                         self.start_entry_z_stage()
                         self.change(
                             "ENTERING",
@@ -1154,9 +1553,8 @@ class GrabHarvest(Node):
                         raise ValueError("EE measured pose stale during entry")
                     self.advance_entry(now)
                 elif self.phase == "ENTRY_REPLAN_RETURN" and self.arm_done():
-                    self.index += 1
-                    if self.index < len(self.route):
-                        self.arm_move(self.route[self.index], purpose="entry_retrace")
+                    if not self.retrace_home_sent:
+                        self.next_retrace_leg()
                     else:
                         self.arm_command = None
                         self.route = []
@@ -1164,7 +1562,7 @@ class GrabHarvest(Node):
                         self.entry_start = None
                         self.plan = None
                         self.entry_pending = False
-                        self.entry_job = None
+                        self.clear_entry_preview()
                         self.last_adapt_stamp = None
                         self.new_scene()
                         if self.entry_replans >= self.cfg["maximum_entry_replans"]:
@@ -1172,25 +1570,20 @@ class GrabHarvest(Node):
                             self.change("SETTLE", "returned to entry start; reobserve the nearest remaining fruit")
                         else:
                             self.entry_replans += 1
-                            self.attempts = 0
+                            self.view_angles_tried.clear()
                             self.front_camera = None
                             self.change("SETTLE", "at entry start; reobserve and replan the same fruit")
                 elif self.phase in (
-                    "VIEW_MOVING",
                     "RETREATING",
                     "PULLING_Q1",
                     "RESTORING_RELEASE_POSE",
-                    "RETURNING_ENTRY_START",
+                    "RETURNING_TRUSS_ARRIVAL",
                     "RELEASING_YAW",
                 ):
                     if self.arm_done():
                         self.index += 1
                         if self.index < len(self.route):
                             self.arm_move(self.route[self.index])
-                        elif self.phase == "VIEW_MOVING":
-                            self.arm_command = None
-                            self.last_fusion = 0.0
-                            self.change("SETTLE", "capture stopped new view")
                         elif self.phase == "RETREATING":
                             self.record_retreat_pull()
                             self.route = [self.q1_waypoint]
@@ -1213,13 +1606,22 @@ class GrabHarvest(Node):
                             self.route = [self.return_waypoint]
                             self.index = 0
                             self.arm_move(self.route[0])
-                            self.change("RETURNING_ENTRY_START", "release posture restored; return to saved entry start")
+                            self.change("RETURNING_TRUSS_ARRIVAL", "release posture restored; return to saved truss arrival")
                         else:
-                            self.record_entry_return()
+                            self.record_truss_return()
                             self.arm_command = None
                             self.change("SETTLE", "reobserve moved truss")
+                elif self.phase == "VIEW_MOVING" and self.arm_done():
+                    self.arm_command = None
+                    self.last_fusion = 0.0
+                    if self.front_return_needed:
+                        self.front_return_needed = False
+                        self.front_outbound = None
+                        self.front_log("return_to_front", result="measured_stop")
+                    self.change("SETTLE", "capture stopped new view")
                 elif (self.phase == "RETREAT_PRECHECK" and self.sweep_job.done()
-                      and self.recent_target_visible(self.selected_world, now)):
+                      and self.arm_done() and self.ee_done()
+                      and (self.entry_using_saved_route or self.recent_target_visible(self.selected_world, now))):
                     retreat_plan = self.worker_result(self.sweep_job)
                     self.pull_waypoint = retreat_plan["pull_waypoint"]
                     self.q1_waypoint = retreat_plan["q1_waypoint"]
@@ -1280,11 +1682,12 @@ class GrabHarvest(Node):
                         % (self.grasp_retries, self.cfg["grasp_no_contact_retries"]),
                     )
                 elif (
-                    self.phase == "VIEW_PLANNING"
+                    self.phase in ("VIEW_PLANNING", "FRONT_VIEW_PLANNING")
                     and self.sweep_job is not None
                     and self.sweep_job.done()
                 ):
-                    result = self._timed("sweep_result", self.worker_result, self.sweep_job)
+                    front_view = self.phase == "FRONT_VIEW_PLANNING"
+                    job = self.sweep_job
                     self._timing_steps["sweep_wall_ms"] = (
                         0.0 if self._async_job_started is None else
                         (time.monotonic() - self._async_job_started) * 1000.0
@@ -1293,14 +1696,37 @@ class GrabHarvest(Node):
                     self._async_job_started = None
                     self._async_job_kind = None
                     if self.sweep_token == self.session_token:
+                        try:
+                            result = self._timed("sweep_result", self.worker_result, job)
+                        except ValueError as exc:
+                            if not front_view:
+                                raise
+                            self.advance_front_candidate("view_path_unavailable", detail=str(exc))
+                            return
                         if not self.sim and not self.cfg["calibration_valid"]:
                             raise ValueError(
                                 "view motion requires verified hand-eye calibration"
                             )
-                        self.route, self.front_camera = result
+                        tracker = self.control["tracker"]
+                        origin = self.observation_tracker
+                        if (not tracker.get("stopped")
+                                or np.max(np.abs(np.asarray(tracker["joints"]) - origin["joints"])) > 0.01
+                                or any(abs(tracker[k] - origin[k]) > 0.002 for k in ("y_m", "z_m"))):
+                            raise ValueError("view start differs from measured pose")
+                        self.route, self.front_camera = result["route"], result["front"]
+                        angle = result["angle_deg"]
+                        self.view_angles_tried.add(angle)
                         self.index = 0
-                        self.arm_move(self.route[0])
-                        self.change("VIEW_MOVING", "certified observation sweep")
+                        self.arm_follow_path(origin["joints"], self.route, "view")
+                        if front_view:
+                            self.front_outbound = dict(
+                                angle=angle, joints=self.arm_command["joint_path"],
+                                y_m=origin["y_m"], z_m=origin["z_m"],
+                                centre=self.truss_center_world,
+                            )
+                            self.front_log("view_candidate", side=self.front_side(), angle_deg=angle,
+                                           result="accepted", joint_margin_deg=result["joint_margin_deg"])
+                        self.change("VIEW_MOVING", f"certified observation sweep {angle:+g}deg")
                 elif self.phase == "RELEASING" and self.ee_done():
                     if self.grasp_confidence == "bilateral_load":
                         self.excluded.append(self.selected_world)
@@ -1310,11 +1736,16 @@ class GrabHarvest(Node):
                     self.fruit_count += 1
                     self.replan_target_world = None
                     self.entry_replans = 0
+                    self.view_angles_tried.clear()
+                    self.front_camera = None
+                    if self.front_reference is not None:
+                        self.front_step = 0 if self.front_side() == "left" else 2
+                        self.front_outbound = None
                     self.new_scene()
                     self.route = [self.return_waypoint]
                     self.index = 0
                     self.arm_move(self.route[0])
-                    self.change("RETURNING_ENTRY_START", "release command complete; restore saved truss-arrival pose")
+                    self.change("RETURNING_TRUSS_ARRIVAL", "release complete; restore saved truss-arrival pose")
                 limit = float(self.cfg.get(
                     "commissioning_timeout_sec" if self.phase == "CALIBRATION"
                     else "phase_timeout_sec", 180.0
@@ -1362,17 +1793,10 @@ class GrabHarvest(Node):
             if isinstance(exc, BrokenProcessPool):
                 self.new_pool()
             self.fusion_job = None
-            retry = (
-                self.phase == "VIEW_PLANNING"
-                and self.attempts < min(
-                    int(self.cfg["maximum_reobservations"]),
-                    len(self.cfg["reobserve_angles_deg"]),
-                )
-            )
-            if not retry and self.phase == "VIEW_PLANNING":
+            if self.phase == "VIEW_PLANNING":
                 self.begin_view_search_return(
-                    "alternate view planning failed after %d views: %s"
-                    % (self.attempts, str(exc))
+                    "alternate view planning failed after %d moves: %s"
+                    % (len(self.view_angles_tried), str(exc))
                 )
                 self.arm_command = None
                 # Keep the EE reset command from begin_view_search_return.
@@ -1381,11 +1805,19 @@ class GrabHarvest(Node):
                 ):
                     self.ee_move("stop")
             else:
-                if not retry:
-                    self.new_scene()
-                self.change("REOBSERVE_RETRY" if retry else "BLOCKED", str(exc))
+                if self.front_return_needed:
+                    self.front_log("return_to_front", result="rejected", reason=str(exc))
+                self.new_scene()
+                self.change("BLOCKED", str(exc))
                 self.arm_command = None
                 self.ee_move("stop")
+        self.publish_state(now)
+
+    def publish_state(self, now):
+        # A phase belongs to the handover that the worker actually accepted.
+        # The latest patrol message may refer to a request still waiting for
+        # measured tracker acknowledgement.
+        session, cycle, request = self.session_token or (None, None, None)
         payload = dict(
             stamp=self.get_clock().now().nanoseconds / 1e9,
             boot_id=self.boot_id,
@@ -1396,18 +1828,24 @@ class GrabHarvest(Node):
             reason=self.reason,
             fruit_id=getattr(self, "fruit_uid", None),
             detection_index=self.selected,
-            session=None if not self.control else self.control["session"],
-            cycle=None if not self.control else self.control["cycle"],
-            request=None if not self.control else self.control["request"],
+            session=session,
+            cycle=cycle,
+            request=request,
             fruit_count=self.fruit_count,
             truss_entries=self.entry_count_truss,
             deferred_fruit_count=len(self.deferred_fruits),
             grasp_confidence=self.grasp_confidence,
             truss_center_world=self.truss_center_world,
+            front_truss=(None if self.front_reference is None else dict(
+                side=self.front_side(), returning=self.front_return_needed,
+                view_angle_deg=None if self.front_outbound is None else self.front_outbound["angle"],
+            )),
             plan=self.plan,
             planning_job=self._async_job_kind,
             retreat=self.retreat_motion,
             entry_progress=self.index,
+            entry_status=self.entry_status,
+            entry_using_saved_route=self.entry_using_saved_route,
             finger_opening_m=(
                 self.geometry.measured_gap(
                     self.ee["degrees"],
@@ -1480,19 +1918,20 @@ class GrabHarvest(Node):
             self.robot["target"], self.cfg,
         )[:3, 3]
 
-    def record_entry_return(self):
+    def record_truss_return(self):
         tracker = self.control["tracker"]
-        home_q = np.asarray(self.entry_start["joints"], dtype=float)
+        home = self.truss_arrival_pose
+        home_q = np.asarray(home["joints"], dtype=float)
         home_joint_error_deg = np.degrees(np.asarray(tracker["joints"]) - home_q).tolist()
-        home_y_error_m = float(tracker["y_m"] - self.entry_start["y_m"])
-        home_z_error_m = float(tracker["z_m"] - self.entry_start["z_m"])
+        home_y_error_m = float(tracker["y_m"] - home["y_m"])
+        home_z_error_m = float(tracker["z_m"] - home["z_m"])
         self.retreat_motion.update(
             return_home_joint_error_deg=home_joint_error_deg,
             return_home_y_error_m=home_y_error_m,
             return_home_z_error_m=home_z_error_m,
         )
         self.get_logger().info(
-            "returned to entry-start pose; q error deg=%s Y error=%.1fmm Z error=%.1fmm"
+            "returned to truss-arrival pose; q error deg=%s Y error=%.1fmm Z error=%.1fmm"
             % (np.round(home_joint_error_deg, 2).tolist(),
                1000 * home_y_error_m, 1000 * home_z_error_m)
         )
@@ -1553,6 +1992,8 @@ def main(args=None):
     finally:
         node.stop("shutdown")
         node.pool.shutdown(wait=False, cancel_futures=True)
+        node.match_receiver.close()
+        node.match_sender.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

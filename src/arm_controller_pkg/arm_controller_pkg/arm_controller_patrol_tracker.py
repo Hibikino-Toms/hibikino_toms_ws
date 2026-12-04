@@ -72,9 +72,19 @@ class PatrolTracker(StageTracker):
         # ownership/status while they run, without fabricating a fresh measured
         # position. Normal motion separately requires a fresh measurement stamp.
         self.mission_status_timer=self.create_timer(.1,self.publish_mission_state,callback_group=self.goal_group)
-        q=np.radians(self.mc['exploration_joints_deg'])
-        if q.shape!=(3,) or not np.isfinite(q).all() or np.any(q<self.solver.limits[:,0]) or np.any(q>self.solver.limits[:,1]):
-            raise ValueError('exploration_joints_deg outside joint limits')
+        requested_q=np.radians(self.mc['exploration_joints_deg'])
+        hard_limits=np.radians(np.asarray(self.config.get(
+            'joint_limits_deg', np.degrees(self.solver.limits)), dtype=float))
+        if (requested_q.shape!=(3,) or not np.isfinite(requested_q).all() or
+                hard_limits.shape!=(3,2) or not np.isfinite(hard_limits).all() or
+                np.any(requested_q<hard_limits[:,0]) or np.any(requested_q>hard_limits[:,1])):
+            raise ValueError('exploration_joints_deg outside physical software limits')
+        q=np.clip(requested_q,self.solver.limits[:,0],self.solver.limits[:,1])
+        if not np.allclose(q,requested_q,atol=1e-12,rtol=0):
+            self.get_logger().warning(
+                'exploration_joints_deg moved inside the joint command limits: '
+                f'requested_deg={np.degrees(requested_q).round(2).tolist()} '
+                f'commanded_deg={np.degrees(q).round(2).tolist()}')
         if not 0<=self.mc['exploration_y_m']<=self.stage_cfg['goal_max_m']:
             raise ValueError('exploration_y_m outside Y operating bounds')
         if not self.z_control.cfg['min_position_m']<=self.mc['exploration_z_m']<=self.z_control.cfg['max_position_m']:
@@ -284,6 +294,10 @@ class PatrolTracker(StageTracker):
             if self.z_control.state is not None and self.z_control.state.get('busy'):
                 self.z_control.backend.stop()
             super()._control_tick()
+            if self.joint_recovery_handled_this_tick:
+                self.arrived=False
+                self.diag.update(reason='joint_limit_recovery',motion_issue=self.motion_issue)
+                return
             q=self.diag.get('measured_joints')
             y,z=self.stage_position(),self.current_z()
             if q is not None and y is not None and z is not None:
@@ -293,6 +307,10 @@ class PatrolTracker(StageTracker):
             return
         self._refresh_coarse_goal()
         super()._control_tick()
+        if self.joint_recovery_handled_this_tick:
+            self.arrived=False
+            self.diag.update(reason='joint_limit_recovery',motion_issue=None)
+            return
         q=self.diag.get('measured_joints')
         y,z=self.stage_position(),self.current_z()
         state=self.z_control.state or {}
@@ -451,6 +469,10 @@ class PatrolTracker(StageTracker):
             if z_state is None or (not z_state['homed'] and not own_z_home):
                 raise RuntimeError('Z state missing or not homed during owned motion')
             q=self.backend.read_joints()
+            if self._joint_limit_recovery_tick(q):
+                self.stopped=False
+                self.arrived=False
+                return
             y,z=self.stage_position(),self.current_z()
             if self.mode=='RETURN' and self.return_stop_fence is not None:
                 if now-self.move_started>self.mc['return_timeout_sec']:

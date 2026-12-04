@@ -157,16 +157,24 @@ def test_serial_status_protocol_and_nonblocking_timeout(monkeypatch):
     monkeypatch.setattr(serial.tools.list_ports, 'comports', lambda:[SimpleNamespace(
         serial_number='test', device='/dev/fake', product='Z_TRACKING_V1')])
     monkeypatch.setattr(serial,'Serial',lambda *args,**kw:port)
-    backend=SerialZBackend(dict(serial_number='test', communication_timeout_sec=.6))
+    log_limit_event = Mock()
+    backend=SerialZBackend(dict(serial_number='test', communication_timeout_sec=.6), on_limit_event=log_limit_event)
     # Delayed activation (EE initialization) does not consume the startup timeout.
     assert backend.tick(1000.) is None
-    port.read.return_value=b'ZTRACK_V1,STATE,45000,1,0,1,0,3,NONE\n'
+    port.read.return_value=(
+        b'ZEV,850,3,HOME_CONFIRM_RELEASE,0,47600,1000,RELEASE_STABLE\n'
+        b'ZTRACK_V1,STATE,45000,1,0,1,0,3,NONE\n'
+    )
     state=backend.tick(1000.1)
     assert state['position_m']==.225 and state['homed'] and not state['busy']
+    log_limit_event.assert_called_once_with(
+        'Z limit event: ZEV,850,3,HOME_CONFIRM_RELEASE,0,47600,1000,RELEASE_STABLE'
+    )
     assert backend.move(.245,.01)==1
     assert port.write.call_args.args[0]==b'ZMOVE,1,245,10.000\n'
-    port.read.return_value=b''
+    port.read.return_value=b'ZEV,1500,3,IDLE,1,47600,1000,EDGE\n'
     with pytest.raises(TimeoutError):backend.tick(1000.8)
+    assert log_limit_event.call_count == 2
     backend.stop()
     assert port.write.call_args.args[0]==b'ZSTOP\n'
 

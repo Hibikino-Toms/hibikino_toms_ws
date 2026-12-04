@@ -21,7 +21,7 @@ detector:
 
   model_type: yolo
   # Workspace-relative paths, also resolved from the installed config location.
-  weights: "../../../test/yolo26l_tomato_bigsizev2-100.pt"
+  weights: "../../../test/yolo26-442.pt"  # FP16で保存された重み
   tomato_class_name: "tomato"
   display_classes: ["tomato", "peduncLe", "main-stem"]
   confidence: 0.25

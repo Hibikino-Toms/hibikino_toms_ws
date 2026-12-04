@@ -87,7 +87,7 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
     end_angle = origin_angle+math.radians(angle_deg)
     start_angle = math.atan2(current[1, 3]-centre[1], current[0, 3]-centre[0])
     delta = solver.wrap(end_angle-start_angle)
-    if abs(delta) > math.radians(45):
+    if abs(delta) > math.radians(45) + 1e-9:
         raise ValueError('hook orbit exceeds 45 degree bounded sweep')
     steps = max(1, math.ceil(abs(delta)/math.radians(2)))
     points = []
@@ -103,6 +103,12 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
                                       target['camera_to_end_effector'][0][2])
         desired_yaw = forward_angle-reference_forward+math.radians(target['camera_reference_yaw_deg'])
         yaw = initial_yaw+u*solver.wrap(desired_yaw-initial_yaw)
+        if cfg.get('use_calibrated_depth_origin', False):
+            relative = yaw - math.radians(target['camera_reference_yaw_deg'])
+            r = np.array([[math.cos(relative), -math.sin(relative)],
+                          [math.sin(relative), math.cos(relative)]])
+            optical_x = np.asarray(target['camera_to_end_effector'], dtype=float)[:2, 0]
+            xy -= float(target.get('camera_depth_origin_x_m', 0.0)) * (r @ optical_x)
         goal = [xy[0]+solver.lengths[3]*math.cos(yaw),
                 xy[1]-y+solver.lengths[3]*math.sin(yaw), yaw]
         solution = solver.solve_tracking(goal, seed)

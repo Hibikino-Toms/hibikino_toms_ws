@@ -3,9 +3,16 @@
 import math
 import json
 import numpy as np
-from .geometry import collision_check
+from arm_controller_pkg.modules.joint_path import JointPath
+from .geometry import collision_check, rotation_y
 
 ENTRY_IK_MAX_JOINT_STEP_RAD = 0.25
+
+
+def minimum_joint_margin_deg(joints, limits):
+    angles = np.asarray(joints, dtype=float)
+    lower, upper = np.asarray(limits, dtype=float).T
+    return math.degrees(float(np.min(np.minimum(angles - lower, upper - angles))))
 
 
 def tool_rotation(yaw, reference):
@@ -16,7 +23,9 @@ def tool_rotation(yaw, reference):
 
 
 def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
-               target_detection_index=None, fixed_z=False, fixed_yaw=None):
+               target_detection_index=None, fixed_z=False, fixed_yaw=None,
+               allow_correction=False, roll_change_from=None, diameter_for_roll=None,
+               continuous=False, aligned_entry=False):
     centre = fruit["centre"] @ frame.t_map_camera[:3, :3].T + frame.t_map_camera[:3, 3]
     grasp_z_offset = cfg.get("grasp_z_offset_m", 0.0)
     aim = centre + np.array([0.0, 0.0, grasp_z_offset])
@@ -84,13 +93,37 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
         yaw_offset = math.degrees(solver.wrap(fixed_yaw - origin[2]))
         yaw_candidates = [(yaw_offset, fixed_yaw)]
 
+    rolls = cfg["roll_candidates_deg"]
+    if roll_change_from is not None:
+        rolls = sorted(rolls, key=lambda angle: abs(angle - roll_change_from[0]))
     for yaw_offset, yaw in yaw_candidates:
         rotation = tool_rotation(yaw, target["camera_reference_yaw_deg"])
         forward = rotation[:, 1]
-        for roll in cfg["roll_candidates_deg"]:
-            degrees = [roll, *opening[1:]]
-            from .geometry import rotation_y
-
+        for roll in rolls:
+            # Rotation travel is the first score component for a replacement.
+            # A more distant roll cannot beat a certified nearer one.
+            if (roll_change_from is not None and best_score is not None
+                    and -abs(roll - roll_change_from[0]) < best_score[0]):
+                break
+            diameter = fruit["diameter"]
+            roll_opening, roll_gap = opening, gap
+            if diameter_for_roll is not None:
+                try:
+                    diameter = diameter_for_roll(roll)
+                    roll_opening, roll_gap = geometry.opening(diameter)
+                except ValueError as exc:
+                    rejected.append(str(exc))
+                    continue
+            degrees = [roll, *roll_opening[1:]]
+            if roll_change_from is not None:
+                try:
+                    certify_opening_segment(
+                        frame, q, q, y, z, solver, geometry, roll_change_from,
+                        degrees, target, cfg,
+                    )
+                except ValueError as exc:
+                    rejected.append(str(exc))
+                    continue
             grip = rotation_y(math.radians(roll - 180)) @ np.array(
                 [0.0, geometry.depth, 0.0]
             )
@@ -102,21 +135,47 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
             # FK includes Link4 after J3; preserve the calibrated endpoint model.
             end = j3[:2] + solver.lengths[3] * np.array([math.cos(yaw), math.sin(yaw)])
             travel = float((j3[:2] - initial_j3) @ forward[:2])
-            if not 0 < travel <= cfg["maximum_entry_m"]:
+            distance = float(np.linalg.norm(end - origin[:2]))
+            forward_ok = travel > 0 or (
+                allow_correction and travel >= -cfg["waypoint_step_m"]
+            )
+            if not forward_ok or travel > cfg["maximum_entry_m"] or distance <= 1e-9:
                 rejected.append("entry_distance_outside_bounds")
                 continue
-            steps = max(1, math.ceil(travel / cfg["waypoint_step_m"]))
+            step_m = cfg["waypoint_step_m"]
+            if aligned_entry:
+                # Align at a pose behind the grasp goal, then advance with fixed yaw.
+                straight_length = min(travel, cfg["front_truss"]["straight_length_m"])
+                if straight_length <= 0:
+                    rejected.append("aligned_entry_no_forward_distance")
+                    continue
+                start = end - straight_length * forward[:2]
+                yaw_change = solver.wrap(yaw - origin[2])
+                staging_steps = max(
+                    math.ceil(np.linalg.norm(start - origin[:2]) / step_m),
+                    math.ceil(abs(yaw_change) / math.radians(4.0)),
+                )
+                if np.linalg.norm(start - origin[:2]) < 0.0002 and abs(yaw_change) < 0.001:
+                    staging_steps = 0
+                straight_steps = max(1, math.ceil(straight_length / step_m))
+                goals = [(origin[:2], origin[2])]
+                for i in range(1, staging_steps + 1):
+                    u = i / staging_steps
+                    goals.append((origin[:2] + u * (start - origin[:2]), origin[2] + u * yaw_change))
+                for i in range(1, straight_steps + 1):
+                    goals.append((start + (i / straight_steps) * (end - start), yaw))
+            else:
+                steps = max(1, math.ceil(distance / step_m))
+                goals = [(origin[:2] + (i / steps) * (end - origin[:2]), yaw)
+                         for i in range(steps + 1)]
+            steps = len(goals) - 1
             seed = np.array(q)
             waypoints = []
             reason = None
             clearance = None
-            for i in range(steps + 1):
+            for i, (xy, angle) in enumerate(goals):
                 u = i / steps
-                xy = origin[:2] * (1 - u) + end * u
-                # Select the candidate yaw at the entry start, then keep the
-                # tool orientation fixed for every forward waypoint.
-                a = yaw
-                ik_goal = [xy[0], xy[1] - y, a]
+                ik_goal = [xy[0], xy[1] - y, angle]
                 solution = solver.solve_tracking(ik_goal, seed)
                 if not solution.success:
                     reason = "IK_" + solution.reason
@@ -148,24 +207,54 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
             if reason:
                 rejected.append(reason)
                 continue
+            if continuous or aligned_entry:
+                try:
+                    samples = continuous_samples(q, waypoints[1:], solver.limits)
+                    certify_waypoints(
+                        frame, samples,
+                        y, solver, geometry, degrees, target, cfg, path="continuous_entry",
+                        target_detection_index=target_detection_index,
+                    )
+                    if aligned_entry:
+                        lateral = np.array([-forward[1], forward[0]])
+                        for sample in samples:
+                            if sample["segment_index"] < staging_steps:
+                                continue
+                            pose = solver.forward_kinematics(sample["joints"])
+                            delta = pose[:2] + [0.0, y] - start
+                            if (abs(float(delta @ lateral)) > 0.002
+                                    or abs(solver.wrap(pose[2] - yaw)) > math.radians(1.0)):
+                                raise ValueError("aligned_entry_curve_deviation")
+                except ValueError as exc:
+                    rejected.append(str(exc))
+                    continue
+            joint_margin = minimum_joint_margin_deg(
+                [point["joints"] for point in waypoints], solver.limits,
+            )
             candidate = dict(
                 waypoints=waypoints,
                 degrees=degrees,
-                gap_m=gap,
+                gap_m=roll_gap,
                 opening_margin_m=cfg["opening_margin_m"],
                 centre_world=centre.tolist(),
-                diameter_m=fruit["diameter"],
+                diameter_m=diameter,
                 minimum_clearance_m=clearance,
+                minimum_joint_margin_deg=joint_margin,
+                entry_travel_m=sum(float(np.linalg.norm(b[0] - a[0]))
+                                   for a, b in zip(goals, goals[1:])) + abs(height - z),
                 grasp_depth_m=geometry.depth,
                 grasp_z_offset_m=grasp_z_offset,
                 entry_yaw_rad=float(yaw),
+                aligned_entry=aligned_entry,
                 rejected=rejected,
             )
             # Among feasible paths, prefer the largest fingertip clearance;
             # ties favour the red-equator centre and the least angular change.
             # The target remains centred on the fitted fruit (zero Z offset).
             score = (
+                0.0 if roll_change_from is None else -abs(float(roll) - roll_change_from[0]),
                 -1.0 if clearance is None else float(clearance),
+                joint_margin,
                 -abs(float(grasp_z_offset)),
                 -abs(float(yaw_offset)),
                 -abs(float(roll) - 180.0),
@@ -208,6 +297,42 @@ def certify_waypoints(frame, waypoints, y, solver, geometry, degrees, target, cf
     return True
 
 
+def continuous_samples(start, waypoints, limits):
+    """Sample the same joint curves the tracker will execute at fixed Z."""
+    path = JointPath(start, [point["joints"] for point in waypoints], limits)
+    return [
+        dict(joints=joints, z_m=point["z_m"], segment_index=i)
+        for i, point in enumerate(waypoints)
+        for joints in path.segment_samples(i)[1:]
+    ]
+
+
+def certify_opening_segment(frame, q_start, q_end, y, z, solver, geometry,
+                            current_degrees, goal_degrees, target, cfg, *, joint_samples=None):
+    """Check the roll and finger sweep along the tracker's joint interpolation."""
+    current, goal = np.asarray(current_degrees), np.asarray(goal_degrees)
+    if joint_samples is None:
+        start, end = np.asarray(q_start), np.asarray(q_end)
+        along_samples = [0.0] if np.array_equal(start, end) else np.linspace(0.0, 1.0, 5)
+        joint_samples = [start + u * (end - start) for u in along_samples]
+    roll_steps = math.ceil(abs(goal[0] - current[0]))
+    rolls = np.linspace(current[0], goal[0], roll_steps + 1)
+    steps = 1 if np.array_equal(current[1:], goal[1:]) else 3
+    fingers = np.linspace(current[1:], goal[1:], steps)
+    for q in joint_samples:
+        tool = tool_pose(solver, q, y, z, target, cfg)
+        # Each tip depends only on its own finger angle and the shared roll.
+        # Testing every sampled position of each tip covers the very same
+        # obstacle points as the Cartesian product, even for asynchronous fingers.
+        for roll in rolls:
+            for right, left in fingers:
+                clear, reason, _ = collision_check(
+                    frame, geometry, tool, [roll, right, left], cfg, path="entry_ee_sweep",
+                )
+                if not clear:
+                    raise ValueError("EE sweep " + reason)
+
+
 def certify_deployment(
     frame, q, y, z, solver, geometry, current_degrees, goal_degrees, target, cfg
 ):
@@ -217,7 +342,7 @@ def certify_deployment(
     return True
 
 
-def plan_retreat(joints, y, z, solver, robot, cfg, entry_start):
+def plan_retreat(joints, y, z, solver, robot, cfg, return_pose):
     """Plan a straight reverse-entry pull, then an arm-only move toward Q1.
 
     The Y stage may assist the first 50mm pull to preserve the measured hand
@@ -294,14 +419,14 @@ def plan_retreat(joints, y, z, solver, robot, cfg, entry_start):
         # outside the remaining joint range.
         q1_solution = pull_solution
 
-    entry_joints = np.asarray(entry_start["joints"], dtype=float)
-    entry_y = float(entry_start["y_m"])
-    entry_z = float(entry_start["z_m"])
-    if (entry_joints.shape != (3,) or not np.isfinite(entry_joints).all()
-            or not np.isfinite([entry_y, entry_z]).all()
-            or np.any(entry_joints < solver.limits[:, 0])
-            or np.any(entry_joints > solver.limits[:, 1])):
-        raise ValueError("saved entry-start pose is invalid")
+    return_joints = np.asarray(return_pose["joints"], dtype=float)
+    return_y = float(return_pose["y_m"])
+    return_z = float(return_pose["z_m"])
+    if (return_joints.shape != (3,) or not np.isfinite(return_joints).all()
+            or not np.isfinite([return_y, return_z]).all()
+            or np.any(return_joints < solver.limits[:, 0])
+            or np.any(return_joints > solver.limits[:, 1])):
+        raise ValueError("saved truss-arrival pose is invalid")
 
     pull_waypoint = dict(
         joints=pull_solution.joints.tolist(), z_m=float(z),
@@ -313,8 +438,8 @@ def plan_retreat(joints, y, z, solver, robot, cfg, entry_start):
         joints=q1_solution.joints.tolist(), z_m=float(z), purpose="retreat_q1"
     )
     restore_waypoint = dict(
-        joints=entry_joints.tolist(), z_m=entry_z,
-        y_m=entry_y, purpose="restore",
+        joints=return_joints.tolist(), z_m=return_z,
+        y_m=return_y, purpose="restore",
     )
     return dict(
         pull_waypoint=pull_waypoint,
@@ -324,8 +449,8 @@ def plan_retreat(joints, y, z, solver, robot, cfg, entry_start):
         planned_m=float(pull_distance),
         q1_requested_m=float(requested_q1),
         q1_planned_m=float(q1_distance),
-        stage_used=(abs(pull_stage - y) > 1e-9 or abs(entry_y - pull_stage) > 1e-9),
+        stage_used=(abs(pull_stage - y) > 1e-9 or abs(return_y - pull_stage) > 1e-9),
         pull_stage_travel_m=float(pull_stage - y),
-        restore_stage_travel_m=float(entry_y - pull_stage),
-        return_pose_joints=entry_joints.tolist(),
+        restore_stage_travel_m=float(return_y - pull_stage),
+        return_pose_joints=return_joints.tolist(),
     )

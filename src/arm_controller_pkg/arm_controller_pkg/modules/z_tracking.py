@@ -58,9 +58,10 @@ class SimulatedZBackend:
 
 class SerialZBackend:
     """Requires z_axis_tracking firmware; never falls back to legacy motion."""
-    def __init__(self, config):
+    def __init__(self, config, *, on_limit_event=None):
         self.home_speed = _home_speed(config)
         self.configurable_home_speed = 'home_speed_m_s' in config
+        self.on_limit_event = on_limit_event
         import serial
         from serial.tools import list_ports
         matches = [p for p in list_ports.comports()
@@ -101,6 +102,10 @@ class SerialZBackend:
             line = line.decode('ascii', errors='replace').strip()
             if line.startswith('ZERR,'):
                 raise RuntimeError(f'Z Pico rejected command: {line}')
+            if line.startswith('ZEV,'):
+                if self.on_limit_event is not None:
+                    self.on_limit_event(f'Z limit event: {line}')
+                continue
             if not line.startswith('ZTRACK_V1,STATE,'):
                 continue
             parts = line.split(',')

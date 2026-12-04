@@ -8,11 +8,12 @@
 #define INPUT_PULLUP 2
 #define OUTPUT 3
 inline int levels[32] = {};
+inline unsigned gpioReads[32] = {};
 inline unsigned long clockMs=0;
 inline unsigned long millis(){return clockMs;}
 inline void pinMode(int pin,int mode){if(mode==INPUT_PULLUP)levels[pin]=HIGH;}
 inline void digitalWrite(int pin,int level){levels[pin]=level;}
-inline int digitalRead(int pin){return levels[pin];}
+inline int digitalRead(int pin){++gpioReads[pin];return levels[pin];}
 struct FakeSerial {
   bool connected=true;
   int txAvailable=512;

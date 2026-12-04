@@ -38,11 +38,19 @@ def build(context):
     if cfg.get('config_schema')!='patrol_approach/v1' or robot.get('config_schema')!='vision_xy_tracking/v1':
         raise ValueError('unsupported mission or unified tracking schema')
     from harvest_task_pkg.patrol_settings import validate
+    from harvest_task_pkg.straight_patrol import motion_settings
     validate(cfg)
     backend=value('backend')
     mode=value('mode')
     if backend not in ('sim','can_mixed','dynamixel') or mode not in ('stationary','navigation'):
         raise ValueError('invalid backend or mode')
+    straight=boolean('straight_patrol')
+    straight_parameters={}
+    if straight:
+        if mode!='navigation' or boolean('start_navigation') or boolean('auto_start'):
+            raise ValueError('Straight patrol requires navigation mode, start_navigation:=false and auto_start:=false')
+        distance,speed=motion_settings(value('straight_distance_m'),value('straight_speed_m_s'))
+        straight_parameters=dict(straight_patrol=True,straight_distance_m=distance,straight_speed_m_s=speed)
     synthetic=boolean('synthetic_camera')
     grab=boolean('grab_enabled')
     hook=boolean('hook_observation_enabled')
@@ -93,12 +101,21 @@ def build(context):
         Node(package='vision_pkg' if grab else 'harvest_task_pkg',executable='grab_patrol_supervisor' if grab else 'patrol_supervisor',output='screen',parameters=[dict(
             config_file=str(config),mode=mode,backend=backend,keyboard=False,auto_start=boolean('auto_start'),
             d435_scout_enabled=d435_scout,
-            hook_observation_enabled=hook)])]
+            hook_observation_enabled=hook,**straight_parameters)])]
     if grab:
+        ee_config_path = Path(value('grab_ee_config') or (
+            Path(get_package_share_directory('ee_grab_pkg')) / 'config/grab.yaml'
+        )).expanduser().resolve()
+        with ee_config_path.open(encoding='utf-8') as stream:
+            ee_config = yaml.load(stream, Loader=module.UniqueKeyLoader)
+        arrival_deg = ee_config.get('arrival_deg') if isinstance(ee_config, dict) else None
+        if type(arrival_deg) not in (int, float) or not math.isfinite(arrival_deg) or arrival_deg <= 0:
+            raise ValueError('EE arrival_deg must be finite and positive')
         actions += [Node(package='ee_grab_pkg',executable='ee_grab',output='screen',parameters=[dict(
-            config_file=value('grab_ee_config'),backend='sim' if backend=='sim' else 'shared')]),
+            config_file=str(ee_config_path),backend='sim' if backend=='sim' else 'shared')]),
             Node(package='vision_pkg',executable='grab_harvest',output='screen',parameters=[dict(
                 config_file=value('grab_config'),tracking_config=str(tracking),backend=backend,
+                ee_arrival_deg=float(arrival_deg),
                 fixed_frame=robot['y_stage_tracking']['world_frame_id'])]),
             Node(package='vision_pkg',executable='grab_preview',output='screen',parameters=[dict(
                 config_file=value('grab_config'),fixed_frame=robot['y_stage_tracking']['world_frame_id'],
@@ -127,15 +144,18 @@ def build(context):
                 launch_arguments={'map':value('map'),'params_file':value('nav_params')}.items()))
         if boolean('start_rviz'):
             actions.append(Node(package='rviz2',executable='rviz2',name='patrol_rviz',output='screen',
-                arguments=['-d',value('rviz_config'),'-f',value('rviz_fixed_frame')],
+                arguments=['-d',value('rviz_config'),'-f','odom' if straight else value('rviz_fixed_frame')],
                 parameters=[dict(use_sim_time=False)]))
-            actions.append(LogInfo(msg='RViz map uses Transient Local QoS (late join supported). '
-                'Set the real map pose with 2D Pose Estimate before s. '
-                'PointCloud2 needs AMCL map->odom; 2D Goal Pose registers /rviz_goal_pose only.'))
+            if not straight:
+                actions.append(LogInfo(msg='RViz map uses Transient Local QoS (late join supported). '
+                    'Set the real map pose with 2D Pose Estimate before s. '
+                    'PointCloud2 needs AMCL map->odom; 2D Goal Pose registers /rviz_goal_pose only.'))
     return actions
 
 
 def generate_launch_description():
+    from harvest_task_pkg.straight_patrol import DEFAULT_DISTANCE_M, DEFAULT_SPEED_M_S
+
     task=Path(get_package_share_directory('harvest_task_pkg'))
     vision=Path(get_package_share_directory('vision_pkg'))
     nav=Path(get_package_share_directory('my_nav_package'))
@@ -149,6 +169,8 @@ def generate_launch_description():
         start_rviz='true',rviz_config=str(nav/'rviz/patrol_approach.rviz'),rviz_fixed_frame='map',
         lidar_config=str(Path(get_package_share_directory('livox_ros_driver2'))/'config/MID360_config.json'),
         start_lidar='true',start_navigation='true',map=str(nav/'maps/maps.yaml'),
+        straight_patrol='false',straight_distance_m=str(DEFAULT_DISTANCE_M),
+        straight_speed_m_s=str(DEFAULT_SPEED_M_S),
         nav_params=str(nav/'config/nav2_params.yaml'))
     return LaunchDescription([*[DeclareLaunchArgument(k,default_value=v) for k,v in defaults.items()],
                               OpaqueFunction(function=build)])

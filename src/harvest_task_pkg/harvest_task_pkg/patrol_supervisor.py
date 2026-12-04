@@ -23,6 +23,7 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose
+from sensor_msgs.msg import Imu
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 import yaml
@@ -30,9 +31,15 @@ import yaml
 from .patrol_core import ArrivalGate, TargetMemory, choose_group
 from .patrol_settings import validate
 from .patrol_recovery import recovery_kind
+from .straight_patrol import (
+    DEFAULT_DISTANCE_M, DEFAULT_MIN_FORWARD_COMMAND_M_S, DEFAULT_MIN_REVERSE_COMMAND_M_S,
+    DEFAULT_SPEED_M_S, StraightPatrol,
+)
 
 
 class PatrolSupervisor(Node):
+    straight = None
+
     def __init__(self):
         super().__init__('patrol_supervisor')
         self.declare_parameter('config_file','')
@@ -40,6 +47,9 @@ class PatrolSupervisor(Node):
         self.declare_parameter('backend','sim')
         self.declare_parameter('keyboard',True)
         self.declare_parameter('auto_start',False)
+        self.declare_parameter('straight_patrol',False)
+        self.declare_parameter('straight_distance_m',DEFAULT_DISTANCE_M)
+        self.declare_parameter('straight_speed_m_s',DEFAULT_SPEED_M_S)
         self.declare_parameter('hook_observation_enabled',False)
         self.declare_parameter('d435_scout_enabled',False)
         with open(self.get_parameter('config_file').value,encoding='utf-8') as stream:
@@ -49,6 +59,20 @@ class PatrolSupervisor(Node):
             raise ValueError('mode must be stationary or navigation')
         self.sim=self.get_parameter('backend').value=='sim'
         self.nc=self.cfg['navigation']
+        if self.get_parameter('straight_patrol').value:
+            if self.mode!='navigation' or self.get_parameter('auto_start').value:
+                raise ValueError('straight patrol requires navigation mode and an explicit start')
+            straight_settings=self.nc.get('straight_patrol', {})
+            self.straight=StraightPatrol(
+                self.get_parameter('straight_distance_m').value,
+                self.get_parameter('straight_speed_m_s').value,
+                odom_timeout=self.nc['odom_timeout_sec'],
+                stop_confirm=self.nc['stop_confirm_sec'],
+                stop_timeout=self.nc['stop_timeout_sec'],
+                min_forward_command_m_s=straight_settings.get(
+                    'min_forward_command_m_s', DEFAULT_MIN_FORWARD_COMMAND_M_S),
+                min_reverse_command_m_s=straight_settings.get(
+                    'min_reverse_command_m_s', DEFAULT_MIN_REVERSE_COMMAND_M_S))
         self.pc=self.cfg['patrol']
         self.scout_cfg=self.cfg.get('scout_camera',{})
         self.scout_enabled=(bool(self.get_parameter('d435_scout_enabled').value)
@@ -83,9 +107,10 @@ class PatrolSupervisor(Node):
         self.odom_history=deque(maxlen=300)
         self.odom_still_since=None
         self.stationary_confirmed=self.sim and self.mode=='stationary'
-        self.route=copy.deepcopy(self.nc['waypoints'])
+        self.route=[] if self.straight else copy.deepcopy(self.nc['waypoints'])
         self.route_index=0
-        self.nav_client=ActionClient(self,NavigateToPose,self.nc['action_name']) if self.mode=='navigation' else None
+        self.nav_client=(ActionClient(self,NavigateToPose,self.nc['action_name'])
+                         if self.mode=='navigation' and not self.straight else None)
         self.nav_handle=None
         self.nav_send=None
         self.nav_cancel=None
@@ -121,8 +146,12 @@ class PatrolSupervisor(Node):
         self.scene_sub=self.create_subscription(String,'/patrol/scene',self.scene_callback,1)
         self.scout_scene_sub=self.create_subscription(String,'/patrol/scout_scene',self.scout_scene_callback,1)
         self.odom_sub=self.create_subscription(Odometry,self.nc['odom_topic'],self.odom_callback,qos_profile_sensor_data)
-        self.vel_sub=self.create_subscription(Twist,self.nc['input_velocity_topic'],self.velocity_callback,1)
-        self.waypoint_sub=self.create_subscription(PoseStamped,'/rviz_goal_pose',self.waypoint_callback,10)
+        if self.straight:
+            self.imu_sub=self.create_subscription(Imu,'/livox/imu',
+                lambda msg:self.straight.observe_imu(msg,time.monotonic()),qos_profile_sensor_data)
+        else:
+            self.vel_sub=self.create_subscription(Twist,self.nc['input_velocity_topic'],self.velocity_callback,1)
+            self.waypoint_sub=self.create_subscription(PoseStamped,'/rviz_goal_pose',self.waypoint_callback,10)
         self.key_sub=self.create_subscription(String,'/patrol/key',lambda m:self.key(m.data),1)
         self.hook_sub=self.create_subscription(String,'/patrol/hook_state',self.hook_callback,1)
         self.service_handles=[self.create_service(Trigger,'/patrol/'+name,
@@ -137,7 +166,7 @@ class PatrolSupervisor(Node):
         self.get_logger().info('s=start; h=observe clicked fruit; c=return after aim confirmation '
             '(or approach hold when hook disabled); b=return after no aim; Space=stop; r=clear to idle. '
             'Use /patrol/key or Trigger services when launch stdin is unavailable. '
-            'Interrupted patrol resumes the SAME saved Nav2 goal/index.')
+            'Interrupted patrol resumes the saved travel leg.')
 
     def ros_time(self):
         return self.get_clock().now().nanoseconds/1e9
@@ -248,6 +277,8 @@ class PatrolSupervisor(Node):
         sample=dict(stamp=stamp,pose=[p.x,p.y,yaw],frame=msg.header.frame_id,stopped=stopped)
         self.odom=(sample,now)
         self.odom_history.append(sample)
+        if self.straight:
+            self.straight.observe_odom(sample['pose'],stopped,now)
 
     def odom_pose_at(self, stamp):
         """Interpolate the base pose at a camera capture timestamp."""
@@ -543,6 +574,8 @@ class PatrolSupervisor(Node):
                 self.target=None
                 self.pending_start=False
                 self.recovery=None
+                if self.straight:
+                    self.straight.clear_fault()
                 self.transition('IDLE','cleared; explicit start required','STOP')
         else:
             ok=True
@@ -693,17 +726,32 @@ class PatrolSupervisor(Node):
         if self.terminal is not None and select.select([sys.stdin],[],[],0)[0]:
             self.key(sys.stdin.read(1))
         try:
+            if self.straight and self.state not in ('IDLE','STOPPED','FAULT','WAIT_BASE_STOP'):
+                if self.straight.fault_reason:
+                    self.fault(self.straight.fault_reason)
+                elif not self.straight.odom_fresh(now) or not self.valid_stamp(
+                        self.odom[0]['stamp'],self.nc['odom_timeout_sec']):
+                    # Straight travel must stay stopped until the operator re-arms.
+                    self.fault('straight_odom_stale')
             self.step(now)
         except Exception as exc:
             self.fault('supervisor_exception: '+str(exc))
         if self.tracker_boot and self.vision_boot:
             self.publish_command()
         permitted=(self.state=='PATROL' and self.mode=='navigation' and self.fresh(self.tracker)
-            and self.nav_handle is not None and self.nav_send is None
             and self.tracker[0].get('stopped') and self.tracker[0].get('exploration_ready')
             and self.odom is not None and now-self.odom[1]<self.nc['odom_timeout_sec'])
-        drive=(self.last_cmd[0] if permitted and self.last_cmd is not None
-               and now-self.last_cmd[1]<self.nc['velocity_timeout_sec'] else Twist())
+        if self.straight:
+            permitted=permitted and self.expected_tracker('EXPLORE')
+            drive=Twist()
+            drive.linear.x,drive.angular.z=self.straight.command(now,permitted)
+            if permitted and self.straight.fault_reason:
+                self.fault(self.straight.fault_reason)
+                permitted=False
+        else:
+            permitted=permitted and self.nav_handle is not None and self.nav_send is None
+            drive=(self.last_cmd[0] if permitted and self.last_cmd is not None
+                   and now-self.last_cmd[1]<self.nc['velocity_timeout_sec'] else Twist())
         self.drive_pub.publish(drive)
         status=dict(stamp=self.ros_time(),session=self.session,cycle=self.cycle,request=self.request_id,
             state=self.state,reason=self.reason,mode=self.mode,command_mode=self.request_mode,
@@ -740,6 +788,11 @@ class PatrolSupervisor(Node):
             observation=None if self.scene is None else {k:self.scene[0].get(k) for k in
                 ('association_reason','selected_id','pixel_error','depth_m','desired_distance_m','valid')},
             period_sec=None if not self.timer_periods else self.timer_periods[-1])
+        if self.straight:
+            status['straight_patrol']=dict(
+                direction='forward' if self.straight.forward else 'reverse',
+                position_m=self.straight.position,heading_rad=self.straight.heading,
+                heading_source=self.straight.heading_source)
         self.state_pub.publish(String(data=json.dumps(status,allow_nan=False)))
 
     def publish_command(self):
@@ -770,6 +823,9 @@ class PatrolSupervisor(Node):
         owners=self.get_publishers_info_by_topic(self.nc['output_velocity_topic'])
         if len(owners)>1:
             self.fault('competing_cmd_vel_cr_publisher')
+        if self.straight and (len(self.get_publishers_info_by_topic('/crawler_pwms'))>1
+                or len(self.get_publishers_info_by_topic(self.nc['odom_topic']))>1):
+            self.fault('straight_competing_crawler_nodes')
         if not self.fresh(self.tracker):
             self.fault('tracker_state_stale')
         elif self.tracker[0].get('fault'):
@@ -796,16 +852,16 @@ class PatrolSupervisor(Node):
                 self.tracker[0].get('measurement_stamp'),self.pc['status_timeout_sec']):
             self.fault('motor_measurement_stale')
             return
-        # These motions use measured joints/limits and a predefined destination,
-        # not camera targets. Finish them under motor supervision, then wait for
-        # fresh images before patrol/approach. A camera loss must not interrupt
-        # homing and force a destructive initialization restart.
+        # Homing, posture restoration and coarse alignment have fixed goals.
+        # Monitor measured motion while they run and require a fresh camera
+        # scene again when selecting or tracking a target.
         scout_state=self.uses_scout_scene()
         scout_grace=(scout_state and now-self.started<=max(1.0,
             float(self.scout_cfg.get('frame_timeout_sec',1.0))*1.5))
         handover_grace=(self.state=='D405_ACQUIRE' and now-self.started<=self.pc['camera_timeout_sec'])
-        if not self.active_scene_fresh() and not (scout_grace or handover_grace) and self.state not in (
-                'WAIT_BASE_STOP','INITIALIZING','RETURNING','RESTORING_EXPLORATION'):
+        if (self.state not in ('WAIT_BASE_STOP','INITIALIZING','RETURNING',
+                'RESTORING_EXPLORATION','COARSE_ALIGNMENT')
+                and not (scout_grace or handover_grace) and not self.active_scene_fresh()):
             self.fault('d435_scout_stale' if scout_state else 'camera_scene_stale')
             return
         if self.mode=='navigation' and self.state not in ('WAIT_BASE_STOP',) and (
@@ -833,7 +889,7 @@ class PatrolSupervisor(Node):
             if arm_ready and auxiliary_ready:
                 self.target=None
                 self.target_source='none'
-                destination='PATROL' if self.mode=='stationary' or self.route else 'WAIT_ROUTE'
+                destination='PATROL' if self.mode=='stationary' or self.straight or self.route else 'WAIT_ROUTE'
                 if not self.scene_fresh() and self.rc['enabled']:
                     self.begin_recovery('camera_scene_stale','observation',destination,'EXPLORE')
                 elif not self.scene_fresh():
@@ -855,7 +911,7 @@ class PatrolSupervisor(Node):
             if (self.expected_tracker('RETURN') and self.tracker[0]['arrived']
                     and self.tracker[0]['stopped'] and self.tracker[0].get('exploration_ready')):
                 self.navigation_event('posture_correction_complete',attempt=self.exploration_correction_attempts)
-                destination='PATROL' if self.mode=='stationary' or self.route else 'WAIT_ROUTE'
+                destination='PATROL' if self.mode=='stationary' or self.straight or self.route else 'WAIT_ROUTE'
                 if not self.scene_fresh() and self.rc['enabled']:
                     self.begin_recovery('camera_scene_stale','observation',destination,'EXPLORE')
                 elif not self.scene_fresh():
@@ -906,7 +962,7 @@ class PatrolSupervisor(Node):
                 # A new incident is allowed only after a continuous stable hold.
                 self.exploration_correction_attempts=0
                 self.recovery_attempts={}
-            if self.mode=='navigation':
+            if self.mode=='navigation' and not self.straight:
                 self.send_navigation()
                 if self.nav_send is not None and now-self.nav_sent_at>self.nc['goal_response_timeout_sec']:
                     self.fault('navigation_goal_response_timeout')
@@ -952,7 +1008,7 @@ class PatrolSupervisor(Node):
                     groups=[group for group in groups if group['id'] not in matched]
                 target=choose_group(groups,self.cfg['selection'],s['target_pixel'],s['width'],s['height'],
                     self.ros_time(),None if source=='d435' else self.memory,base,camera,
-                    require_metric=(source=='d435'))
+                    require_metric=(source=='d435'),source=source)
                 if target is not None:
                     target_map=group_points.get(target['id'])
                     self.target=target
@@ -970,7 +1026,9 @@ class PatrolSupervisor(Node):
                     self.cycle+=1
                     self.last_target_seen=now
                     self.arrival.since=None
-                    self.transition('STOPPING_BASE','candidate locked; cancel saved Nav2 goal','EXPLORE')
+                    reason=('candidate locked; pause straight patrol' if self.straight
+                        else 'candidate locked; cancel saved Nav2 goal')
+                    self.transition('STOPPING_BASE',reason,'EXPLORE')
                     self.cancel_navigation()
         elif self.state=='STOPPING_BASE':
             self.cancel_navigation()
@@ -991,32 +1049,14 @@ class PatrolSupervisor(Node):
                         self.transition('COARSE_ALIGNMENT',
                             'base measured stopped; move D405 toward D435-scoped fruit group','COARSE')
                 else:
-                    self.transition('APPROACH','Nav2 terminal and base measured stopped','APPROACH')
+                    reason=('straight patrol paused; base measured stopped' if self.straight
+                        else 'Nav2 terminal and base measured stopped')
+                    self.transition('APPROACH',reason,'APPROACH')
             elif now-self.started>self.nc['stop_timeout_sec']:
                 self.fault('navigation_cancel_or_measured_stop_timeout')
         elif self.state=='COARSE_ALIGNMENT':
-            if not self.base_stopped():
-                self.fault('base_moved_during_coarse_alignment')
-                return
-            observation=self.locked_scout_observation()
-            if observation is not None:
-                self.last_target_seen=now
-            elif (self.scout_scene_fresh() and self.scout_target_world is not None and
-                    self.scout_scene[0].get('groups')):
-                # The D435 coarse goal is a latched world point. During the
-                # bounded reposition, overlapping fruit masks can make the
-                # per-fruit image ID ambiguous even while fresh frames and the
-                # truss remain visible. Do not replace the point or stop the
-                # move for that association-only loss; D405 reacquires locally
-                # after the measured coarse pose is reached.
-                self.last_target_seen=now
-                self.get_logger().warning(
-                    'D435 lock identity is ambiguous during coarse alignment; '
-                    'continuing to the unchanged latched target point',
-                    throttle_duration_sec=2.0)
-            elif now-self.last_target_seen>self.cfg['selection']['lost_timeout_sec']:
-                self.fault('d435_target_lost_during_coarse_alignment')
-                return
+            # The tracker owns the latched 3D destination. D435 can lose sight
+            # of the truss as the stage moves toward it.
             if self.tracker[0].get('ik_status')=='unreachable':
                 self.fault('d435_coarse_pose_unreachable')
                 return
@@ -1024,7 +1064,7 @@ class PatrolSupervisor(Node):
                 self.target=None
                 self.target_source='none'
                 self.transition('D405_ACQUIRE',
-                    'D405 coarse pose reached; acquire its local ripe fruit target','HOLD')
+                    'coarse pose reached and measured stopped; acquire a ripe fruit group with D405','HOLD')
             elif now-self.started>self.scout_cfg['coarse_timeout_sec']+2.0:
                 self.fault('d405_coarse_alignment_timeout')
         elif self.state=='D405_ACQUIRE':

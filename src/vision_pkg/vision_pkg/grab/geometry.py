@@ -97,7 +97,7 @@ class FingerGeometry:
         return np.vstack(tips)
 
 
-def fit_fruit(frame, detection, cfg, gap_axis_camera=None):
+def fit_fruit(frame, detection, cfg, gap_axis_camera=None, *, include_surface=False):
     mask = detection.get("mask")
     if mask is None:
         raise ValueError("fruit segmentation mask required")
@@ -105,6 +105,7 @@ def fit_fruit(frame, detection, cfg, gap_axis_camera=None):
     # diameter estimate; erosion biases the fruit opening too small.
     mask = mask.astype(bool)
     v, u = np.nonzero(mask)
+    mask_pixel_count = len(u)
     depth = frame.depth[v, u]
     valid = np.isfinite(depth) & (depth > 0.06) & (depth < 0.6)
     if (
@@ -151,11 +152,27 @@ def fit_fruit(frame, detection, cfg, gap_axis_camera=None):
         loss="soft_l1",
         f_scale=0.002,
     )
-    # Gripper opening is one-dimensional: measure the fruit span along the
-    # current finger-gap axis, not the largest arbitrary pairwise 3-D distance.
-    # Points are in the camera optical frame; the caller supplies the roll-aware
-    # gap axis in that same frame. Percentiles suppress isolated mask/depth edge
-    # points while retaining the observed silhouette.
+    diameter, axis = fruit_diameter(full_points, cfg, gap_axis_camera)
+    residual = np.median(abs(fit.fun))
+    centre = fit.x[:3]
+    if residual > cfg["maximum_sphere_fit_error_m"] or centre[2] < np.median(depth):
+        raise ValueError("fruit shape/depth fit inconsistent")
+    fruit = dict(
+        centre=centre,
+        diameter=diameter,
+        diameter_axis_camera=axis.tolist(),
+        front=np.percentile(depth, 10),
+        depth_support_fraction=len(full_points) / mask_pixel_count,
+        uncertainty=max(float(residual), cfg["position_uncertainty_m"]),
+        pixels=[float(np.median(u)), float(np.median(v))],
+    )
+    if include_surface:
+        fruit["surface_points"] = full_points
+    return fruit
+
+
+def fruit_diameter(surface_points, cfg, gap_axis_camera):
+    """Measure the supported optical-frame surface along the finger-gap axis."""
     if gap_axis_camera is None:
         gap_axis_camera = np.array([1.0, 0.0, 0.0])
     gap_axis_camera = np.asarray(gap_axis_camera, dtype=float)
@@ -164,9 +181,10 @@ def fit_fruit(frame, detection, cfg, gap_axis_camera=None):
     axis_norm = float(np.linalg.norm(gap_axis_camera))
     if axis_norm < 1e-6:
         raise ValueError("gap axis is degenerate")
-    gap_axis_camera /= axis_norm
-    projected = full_points @ gap_axis_camera
-    estimated_diameter = float(np.percentile(projected, 98.0) - np.percentile(projected, 2.0))
+    gap_axis_camera = gap_axis_camera / axis_norm
+    projected = np.einsum("ij,j->i", surface_points, gap_axis_camera)
+    lower, upper = np.percentile(projected, [2.0, 98.0])
+    estimated_diameter = float(upper - lower)
     if not cfg["minimum_diameter_m"] <= estimated_diameter <= cfg["maximum_diameter_m"]:
         raise ValueError(
             "robust 3-D mask diameter %.1fmm outside configured %.1f-%.1fmm range; "
@@ -177,19 +195,7 @@ def fit_fruit(frame, detection, cfg, gap_axis_camera=None):
                 1000.0 * cfg["maximum_diameter_m"],
             )
         )
-    residual = np.median(abs(fit.fun))
-    centre = fit.x[:3]
-    radius = fit.x[3]
-    if residual > cfg["maximum_sphere_fit_error_m"] or centre[2] < np.median(depth):
-        raise ValueError("fruit shape/depth fit inconsistent")
-    return dict(
-        centre=centre,
-        diameter=estimated_diameter,
-        diameter_axis_camera=gap_axis_camera.tolist(),
-        front=np.percentile(depth, 10),
-        uncertainty=max(float(residual), cfg["position_uncertainty_m"]),
-        pixels=[float(np.median(u)), float(np.median(v))],
-    )
+    return estimated_diameter, gap_axis_camera
 
 
 class TomatoObstacles:

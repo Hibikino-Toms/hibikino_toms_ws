@@ -8,8 +8,30 @@ import numpy as np
 import cv2
 import pyrealsense2 as rs
 from std_msgs.msg import String
-from .cluster_observer import ClusterObserver
+from .cluster_observer import ClusterObserver, selection_roi_ratio
 from .image_servo import ImageServo, robust_depth, robust_depth_diagnostics
+
+
+def draw_scout_roi(image, roi, groups):
+    """Draw the patrol selection region and the observed cluster boxes."""
+    h, w = image.shape[:2]
+    x_min = max(0, min(w - 1, round(float(roi[0]) * w)))
+    y_min = max(0, min(h - 1, round(float(roi[1]) * h)))
+    x_max = max(x_min, min(w - 1, round(float(roi[2]) * w) - 1))
+    y_max = max(y_min, min(h - 1, round(float(roi[3]) * h) - 1))
+    cv2.rectangle(image, (x_min, y_min), (x_max, y_max), (255, 180, 0), 2)
+    label = "D435 ACCEPT ROI"
+    (width, height), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .5, 1)
+    label_y = max(height + baseline + 3, y_min)
+    cv2.rectangle(image, (x_min, label_y - height - baseline - 3),
+                  (x_min + width + 6, label_y + baseline), (20, 20, 20), -1)
+    cv2.putText(image, label, (x_min + 3, label_y - 2),
+                cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 210, 0), 1, cv2.LINE_AA)
+    for group in groups:
+        x0, y0, x1, y1 = map(int, group["box"])
+        cv2.rectangle(image, (x0, y0), (x1, y1), (0, 220, 255), 2)
+    cv2.putText(image, "D435 scout", (10, 24),
+                cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 220, 255), 2)
 
 
 class PatrolVision:
@@ -48,6 +70,7 @@ class PatrolVision:
         self.scout_preview=None
         self.scout_scene_pub=node.create_publisher(String,'/patrol/scout_scene',1)
         if self.scout_enabled:
+            self.scout_roi=selection_roi_ratio(self.cfg['selection'], 'd435')
             self._open_scout_camera()
         self.command=None
         self.applied=None
@@ -220,10 +243,9 @@ class PatrolVision:
             self.node.diag['d435_scout']=dict(stamp=stamp,groups=len(groups),metric_detections=metric_count,
                 selected_id=payload['selected_id'],valid=payload['valid'])
             if self.node.show_window:
-                for group in groups:
-                    x0,y0,x1,y1=map(int,group['box'])
-                    cv2.rectangle(image,(x0,y0),(x1,y1),(0,220,255),2)
-                cv2.putText(image,'D435 scout',(10,24),cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,255),2)
+                # Match the exact normalized ROI used by patrol selection so
+                # the operator can see which image region is eligible.
+                draw_scout_roi(image, self.scout_roi, groups)
                 self.scout_preview=image
         except Exception as exc:
             self.node.get_logger().warning(f'D435 scout frame rejected: {type(exc).__name__}: {exc}',

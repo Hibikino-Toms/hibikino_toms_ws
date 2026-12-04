@@ -51,9 +51,10 @@ maximum_depth_spread_m: 0.050
 waypoint_step_m: 0.005
 maximum_entry_m: 0.250
 maximum_diameter_change_m: 0.003
-maximum_correction_m: 0.004  # Above this shift, widen fingers before moving again.
-moving_opening_extra_m: 0.005  # Additional total inner gap for a moving fruit.
-maximum_fruit_shift_m: 0.050  # Above this, retrace to entry start and replan the same fruit.
+entry_replan_shift_m: 0.005  # Minimum XY fruit shift that triggers a new path.
+entry_replan_z_tolerance_m: 0.010  # Fruit height change allowed at the staged Z.
+entry_continue_after_segment: 6  # Completed XY segments required to finish on the last validated route if the fruit is lost.
+entry_obstacle_max_age_sec: 3.0  # Maximum observation age in the entry obstacle map.
 replan_target_gate_m: 0.020  # Match a single fruit near the last observed centre after retracing.
 maximum_entry_replans: 2  # Per fruit. Return to entry start even when the retry budget is exhausted.
 roll_candidates_deg: [180.0, 150.0, 210.0, 135.0, 225.0]

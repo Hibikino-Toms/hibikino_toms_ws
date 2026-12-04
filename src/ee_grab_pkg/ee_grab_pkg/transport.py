@@ -8,10 +8,35 @@ import math
 import os
 import socket
 import socketserver
+import struct
 import threading
 import time
 
-LIMITS = {2: (90.0, 270.0), 3: (90.0, 190.0), 4: (170.0, 270.0)}
+DEFAULT_LIMITS_DEG = {2: (90.0, 270.0), 3: (90.0, 190.0), 4: (170.0, 270.0)}
+MAX_ENCODER_ANGLE_DEG = 4095 * 360 / 4096
+READ_ATTEMPTS = 3
+DYNAMIXEL_CRC_ERROR = 0x03
+
+
+def validate_angle_range(motor_id, bounds):
+    try:
+        low, high = map(float, bounds)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"EE ID{motor_id:02d} requires two numeric angle limits") from None
+    if not 0.0 <= low < high <= MAX_ENCODER_ANGLE_DEG:
+        raise ValueError(
+            f"EE ID{motor_id:02d} limits must be ordered within "
+            f"0..{MAX_ENCODER_ANGLE_DEG:.4f} deg; got [{low:g}, {high:g}]"
+        )
+    return low, high
+
+
+class CorruptSyncRead(RuntimeError):
+    """A corrupt EE read cannot contribute data to a telemetry sample."""
+
+    def __init__(self, message, *, device_crc=False):
+        super().__init__(message)
+        self.device_crc = device_crc
 
 
 def request(path, operation, **fields):
@@ -21,6 +46,8 @@ def request(path, operation, **fields):
         client.sendall((json.dumps(dict(op=operation, **fields)) + "\n").encode())
         data = client.makefile("rb").readline(16384)
     result = json.loads(data)
+    if result.get("error_code") == "ee_sync_read_corrupt":
+        raise CorruptSyncRead(result["error"])
     if "error" in result:
         raise RuntimeError(result["error"])
     return result
@@ -34,6 +61,13 @@ class SharedDxlServer:
     def __init__(self, q3, path):
         self.q3 = q3
         self.path = path
+        self.limits = {
+            ident: validate_angle_range(ident, (
+                q3.params.get(f"DXL_{ident}_MIN_DEG", low),
+                q3.params.get(f"DXL_{ident}_MAX_DEG", high),
+            ))
+            for ident, (low, high) in DEFAULT_LIMITS_DEG.items()
+        }
         self.last_command = None
         self._last_sample = None
         self._sample_time = 0.0
@@ -56,6 +90,8 @@ class SharedDxlServer:
                     message = json.loads(self.rfile.readline(16384))
                     with outer.q3.io_lock:
                         result = outer.dispatch(message)
+                except CorruptSyncRead as exc:
+                    result = dict(error=str(exc), error_code="ee_sync_read_corrupt")
                 except Exception as exc:
                     result = dict(error=str(exc))
                 try:
@@ -72,21 +108,35 @@ class SharedDxlServer:
         self.closed = False
         self.watch.start()
 
-    def read(self, ident, address, size):
+    def _check_read(self, comm, error, operation):
+        from dynamixel_sdk import COMM_RX_CORRUPT
+
+        device_crc = comm == self.q3._comm_success and error == DYNAMIXEL_CRC_ERROR
+        if device_crc or (comm == COMM_RX_CORRUPT and error == 0):
+            raise CorruptSyncRead(
+                f"{operation} failed: communication={comm}, error={error}",
+                device_crc=device_crc,
+            )
+        self.q3._check(comm, error, operation)
+
+    def _read_register(self, ident, address, size):
         read = getattr(self.q3.packet, f"read{size}ByteTxRx")
-        # A damaged status packet is never accepted as data. Retry the read
-        # with a fresh request after flushing the corrupt response; persistent
-        # communication errors still propagate to the existing hold/fault path.
-        for attempt in range(3):
-            value, comm, error = read(self.q3.port, ident, address)
-            if comm == self.q3._comm_success and not error:
-                return value
-            if comm == -3002 and not error and attempt < 2:
-                self.q3.port.clearPort()
-                time.sleep(0.003)
-                continue
-            self.q3._check(comm, error, f"EE ID{ident} read {address}")
-        raise RuntimeError(f"EE ID{ident} read {address} failed after retries")
+        value, comm, error = read(self.q3.port, ident, address)
+        self._check_read(comm, error, f"EE ID{ident} read {address}")
+        return value
+
+    def _discard_corrupt_read(self):
+        time.sleep(0.003)
+        self.q3.port.ser.reset_input_buffer()
+
+    def read(self, ident, address, size):
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                return self._read_register(ident, address, size)
+            except CorruptSyncRead as exc:
+                if attempt + 1 == READ_ATTEMPTS:
+                    raise RuntimeError(f"{exc}; exhausted {READ_ATTEMPTS} read attempts") from exc
+                self._discard_corrupt_read()
 
     def write(self, ident, address, value, size):
         write = getattr(self.q3.packet, f"write{size}ByteTxRx")
@@ -110,42 +160,73 @@ class SharedDxlServer:
             and time.monotonic() - self._sample_time < 0.02
         ):
             return dict(self._last_sample, fault=self.fault)
-        from dynamixel_sdk import GroupSyncRead
-
-        result = []
+        self._last_sample = None
         if not hasattr(self, "models"):
-            self.models = {}
+            models = {}
             for ident in (2, 3, 4):
                 model = self.read(ident, 0, 2)
                 if model != (1120 if ident == 2 else 1020):
                     raise RuntimeError(f"unverified model ID{ident}={model}")
-                self.models[ident] = model
+                models[ident] = model
+            self.models = models
+        retry_reason = None
+        device_crc_seen = False
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                axes = self._sample_axes()
+            except CorruptSyncRead as exc:
+                retry_reason = str(exc)
+                device_crc_seen |= exc.device_crc
+                self._discard_corrupt_read()
+                if attempt + 1 == READ_ATTEMPTS:
+                    if device_crc_seen:
+                        raise RuntimeError(
+                            f"{exc}; exhausted {READ_ATTEMPTS} EE telemetry attempts"
+                        ) from exc
+                    raise
+            else:
+                self._last_sample = dict(
+                    axes=axes, fault=self.fault, sync_read_retries=attempt,
+                    read_retry_reason=retry_reason,
+                )
+                self._sample_time = time.monotonic()
+                return self._last_sample
+
+    def _sample_axes(self):
+        from dynamixel_sdk import GroupSyncRead
+
         group = GroupSyncRead(self.q3.port, self.q3.packet, 126, 21)
-        for ident in (2, 3, 4):
+        for ident in self.models:
             group.addParam(ident)
-        status = group.txRxPacket()
-        if status != self.q3._comm_success:
-            raise RuntimeError(f"EE sync read failed {status}")
-        for ident in (2, 3, 4):
-            if not group.isAvailable(ident, 126, 21):
-                raise RuntimeError("EE missing sync read")
-            error = self.read(ident, 70, 1)
-            if error:
-                raise RuntimeError(f"ID{ident} hardware error={error}")
+        self._check_read(group.txPacket(), 0, "EE sync read request")
+        # GroupSyncRead.rxPacket() omits the status error byte in the Python SDK.
+        # Check each reply before trusting any of its measurement bytes.
+        telemetry = {}
+        for ident in self.models:
+            data, comm, error = self.q3.packet.readRx(self.q3.port, ident, 21)
+            self._check_read(comm, error, f"EE ID{ident} sync read 126")
+            if len(data) != 21:
+                raise RuntimeError(f"EE ID{ident} missing sync read")
+            telemetry[ident] = bytes(data)
+        result = []
+        for ident, data in telemetry.items():
+            hardware_error = self._read_register(ident, 70, 1)
+            if hardware_error:
+                raise RuntimeError(f"ID{ident} hardware error={hardware_error}")
+            current, velocity, position = struct.unpack_from("<hiI", data)
+            voltage, temperature = struct.unpack_from("<HB", data, 18)
             result.append(
                 dict(
                     id=ident,
                     model=self.models[ident],
-                    degree=group.getData(ident, 132, 4) * 360 / 4096,
-                    current_ma=signed(group.getData(ident, 126, 2), 16) * 2.69,
-                    velocity_deg_s=signed(group.getData(ident, 128, 4), 32) * 0.229 * 6,
-                    temperature_c=group.getData(ident, 146, 1),
-                    voltage_v=group.getData(ident, 144, 2) * 0.1,
+                    degree=position * 360 / 4096,
+                    current_ma=current * 2.69,
+                    velocity_deg_s=velocity * 0.229 * 6,
+                    temperature_c=temperature,
+                    voltage_v=voltage * 0.1,
                 )
             )
-        self._last_sample = dict(axes=result, fault=self.fault)
-        self._sample_time = time.monotonic()
-        return self._last_sample
+        return result
 
     def write_goals(self, degrees):
         from dynamixel_sdk import GroupSyncWrite
@@ -231,14 +312,14 @@ class SharedDxlServer:
             # if telemetry changed by a count since the caller sampled it.
             home = message["home_degrees"]
             if len(home) != 3 or not all(
-                LIMITS[axis["id"]][0] <= target <= LIMITS[axis["id"]][1]
+                self.limits[axis["id"]][0] <= target <= self.limits[axis["id"]][1]
                 for axis, target in zip(measured, home)
             ):
                 raise ValueError("invalid EE home angles")
             safe_angles = []
             for axis, angle, target in zip(measured, angles, home):
                 current = axis["degree"]
-                if not 0 <= current <= 4095 * 360 / 4096:
+                if not 0 <= current <= MAX_ENCODER_ANGLE_DEG:
                     raise RuntimeError(f"EE ID{axis['id']} position outside encoder range")
                 lower, upper = sorted((current, target))
                 safe_angles.append(max(lower, min(angle, upper)))
@@ -246,7 +327,7 @@ class SharedDxlServer:
             self.last_command = time.monotonic()
             return dict(accepted=True, degrees=safe_angles)
         for axis, angle in zip(measured, angles):
-            low, high = LIMITS[axis["id"]]
+            low, high = self.limits[axis["id"]]
             current = axis["degree"]
             inside = low <= angle <= high
             recovering = (

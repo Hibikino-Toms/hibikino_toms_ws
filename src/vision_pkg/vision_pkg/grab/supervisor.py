@@ -35,6 +35,12 @@ class GrabSupervisor(PatrolSupervisor):
                     or not isinstance(d.get("phase"), str)):
                 return
             self.grab_health = (d, time.monotonic())
+            if self.state == "GRABBING" and self.grab_boot is not None and d["boot_id"] != self.grab_boot:
+                self.transition(
+                    "HOLD",
+                    "grab process restarted; explicit recovery required",
+                    "HOLD",
+                )
         except (ValueError, KeyError, TypeError):
             return
 
@@ -84,6 +90,9 @@ class GrabSupervisor(PatrolSupervisor):
         if self.state == "INITIALIZING" and state != "INITIALIZING":
             self.stop_ee_home()
         super().transition(state, reason, mode)
+        if state == "GRABBING":
+            self.grab_result = None
+            self.grab_boot = None if self.grab_health is None else self.grab_health[0]["boot_id"]
         if state == "HOLD" and str(reason).startswith("approach_complete;"):
             self.handover_wait_token = (self.session, self.cycle, self.request_id)
             self.handover_wait_started = time.monotonic()
@@ -151,7 +160,6 @@ class GrabSupervisor(PatrolSupervisor):
             and self.tracker[0].get('stopped') and self.base_stopped() and self.nav_idle()
             and not self.tracker[0].get('fault') and self.grab_ready())
         if response.success:
-            self.grab_result=None
             self.transition('GRABBING','explicit near-harvest retry','GRAB')
         response.message='accepted' if response.success else 'requires fresh measured HOLD'
         return response
@@ -160,22 +168,13 @@ class GrabSupervisor(PatrolSupervisor):
         try:
             d = json.loads(msg.data)
             if (
-                d.get("session") == self.session
+                self.state == "GRABBING"
+                and d.get("session") == self.session
                 and d.get("cycle") == self.cycle
                 and d.get("request") == self.request_id
                 and self.valid_stamp(d["stamp"], 0.5)
+                and (self.grab_boot is None or d.get("boot_id") == self.grab_boot)
             ):
-                if (
-                    self.grab_boot is not None
-                    and d.get("boot_id") != self.grab_boot
-                    and self.state == "GRABBING"
-                ):
-                    self.transition(
-                        "HOLD",
-                        "grab process restarted; explicit recovery required",
-                        "HOLD",
-                    )
-                    return
                 self.grab_boot = d.get("boot_id")
                 self.grab_result = (d, time.monotonic())
         except (ValueError, KeyError, TypeError):
@@ -200,7 +199,6 @@ class GrabSupervisor(PatrolSupervisor):
                 self.transition(
                     "GRABBING", "two-finger near harvest owns arm; Y held", "GRAB"
                 )
-                self.grab_result = None
             elif (
                 self.state == "HOLD"
                 and self.reason.startswith("approach_complete;")

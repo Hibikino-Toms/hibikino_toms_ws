@@ -174,7 +174,7 @@ class HookObserver(Node):
                 d['mask']=mask;detections.append(d)
             self.pending_frame=Frame(rgb,dep,intr,np.eye(4),key[0]+key[1]*1e-9,detections,
                                      packet['frame_id'],simulated=bool(packet.get('synthetic',False)),
-                                     metadata=dict(registered_pose=False))
+                                     metadata=dict(registered_pose=False, patrol=packet.get('patrol')))
             del self.cache[key]
         except (ValueError,KeyError,TypeError) as exc:self.get_logger().warning('Rejected frame bundle: '+str(exc))
 

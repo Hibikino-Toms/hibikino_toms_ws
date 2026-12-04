@@ -4,13 +4,25 @@ from pathlib import Path
 import math
 import numpy as np
 import yaml
+from .front_truss import DEFAULTS as FRONT_TRUSS_DEFAULTS
+
+
+FRUIT_SELECTION_DEFAULTS = {
+    "maximum_comparisons": 3,
+    "fast_clearance_m": 0.003,
+    "fast_joint_margin_deg": 3.0,
+    "similar_clearance_m": 0.001,
+    "similar_joint_margin_deg": 2.0,
+}
 
 
 def load(path):
     path = Path(path)
     cfg = yaml.safe_load(path.read_text())
-    cfg.setdefault("moving_opening_extra_m", 0.005)
-    cfg.setdefault("maximum_fruit_shift_m", 0.050)
+    cfg.setdefault("entry_replan_shift_m", 0.005)
+    cfg.setdefault("entry_replan_z_tolerance_m", 0.010)
+    cfg.setdefault("entry_obstacle_max_age_sec", 3.0)
+    cfg.setdefault("entry_continue_after_segment", 6)
     cfg.setdefault("replan_target_gate_m", 0.020)
     cfg.setdefault("maximum_entry_replans", 2)
     cfg.setdefault("grasp_no_contact_retries", 4)
@@ -19,6 +31,8 @@ def load(path):
     cfg.setdefault("no_ripe_confirm_frames", 3)
     cfg.setdefault("entry_target_association_gate_m", 0.080)
     cfg.setdefault("entry_target_association_ambiguity_m", 0.006)
+    cfg.setdefault("entry_require_mask_and_3d", False)
+    cfg.setdefault("entry_strict_association_gate_m", 0.035)
     cfg.setdefault("target_visibility_depth_gate_m", 0.080)
     cfg.setdefault("grasp_retry_step_m", 0.010)
     cfg.setdefault("retry_near_truss_m", 0.050)
@@ -26,6 +40,34 @@ def load(path):
     cfg.setdefault("retreat_q1_distance_m", 0.100)
     cfg.setdefault("retreat_initial_pull_m", 0.050)
     cfg.setdefault("retreat_timeout_sec", 360.0)
+    front = cfg.get("front_truss", {})
+    if not isinstance(front, dict):
+        raise ValueError("front_truss must be a mapping")
+    front = cfg["front_truss"] = {**FRONT_TRUSS_DEFAULTS, **front}
+    if type(front["enabled"]) is not bool:
+        raise ValueError("front_truss.enabled must be boolean")
+    for key in FRONT_TRUSS_DEFAULTS.keys() - {"enabled"}:
+        value = front[key]
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            raise ValueError("invalid front_truss." + key)
+    for key in ("minimum_valid_frames", "minimum_support_frames"):
+        if type(front[key]) is not int:
+            raise ValueError("front_truss." + key + " must be an integer")
+    if (any(front[k] > 1.0 for k in ("minimum_valid_fraction", "minimum_support_fraction", "minimum_confidence"))
+            or front["minimum_support_frames"] > front["minimum_valid_frames"]
+            or front["shallow_view_deg"] >= 45.0 or front["axis_match_angle_deg"] >= 90.0):
+        raise ValueError("front_truss thresholds are out of range")
+    selection = cfg.get("fruit_selection", {})
+    if not isinstance(selection, dict):
+        raise ValueError("fruit_selection must be a mapping")
+    selection = cfg["fruit_selection"] = {**FRUIT_SELECTION_DEFAULTS, **selection}
+    if (type(selection["maximum_comparisons"]) is not int
+            or not 2 <= selection["maximum_comparisons"] <= 3):
+        raise ValueError("fruit_selection.maximum_comparisons must be 2 or 3")
+    for key in FRUIT_SELECTION_DEFAULTS.keys() - {"maximum_comparisons"}:
+        value = selection[key]
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            raise ValueError("invalid fruit_selection." + key)
     # Right finger closes by increasing ID03; left finger closes by decreasing ID04.
     cfg.setdefault("grasp_close_degrees", [190.0, 170.0])
     if type(cfg.get("require_ripe",True)) is not bool:raise ValueError("require_ripe must be boolean")
@@ -33,6 +75,7 @@ def load(path):
         "calibration_valid",
         "release_calibration_valid",
         "result_unknown_retry",
+        "entry_require_mask_and_3d",
     ):
         if type(cfg[key]) is not bool:
             raise ValueError(key + " must be boolean")
@@ -51,9 +94,9 @@ def load(path):
         "waypoint_step_m",
         "maximum_entry_m",
         "maximum_diameter_change_m",
-        "maximum_correction_m",
-        "moving_opening_extra_m",
-        "maximum_fruit_shift_m",
+        "entry_replan_shift_m",
+        "entry_replan_z_tolerance_m",
+        "entry_obstacle_max_age_sec",
         "replan_target_gate_m",
         "settling_sec",
         "retreat_distance_m",
@@ -64,6 +107,7 @@ def load(path):
         "retry_near_truss_m",
         "entry_target_association_gate_m",
         "entry_target_association_ambiguity_m",
+        "entry_strict_association_gate_m",
         "target_visibility_depth_gate_m",
     ):
         if not math.isfinite(float(cfg[key])) or cfg[key] <= 0:
@@ -75,11 +119,12 @@ def load(path):
         raise ValueError("maximum_entries_per_truss must be a positive integer")
     if type(cfg["no_ripe_confirm_frames"]) is not int or cfg["no_ripe_confirm_frames"] < 2:
         raise ValueError("no_ripe_confirm_frames must be an integer >=2")
-    if cfg["maximum_fruit_shift_m"] < cfg["maximum_correction_m"]:
-        raise ValueError("maximum_fruit_shift_m must cover maximum_correction_m")
     if (type(cfg["maximum_entry_replans"]) is not int
             or cfg["maximum_entry_replans"] < 0):
         raise ValueError("maximum_entry_replans must be a non-negative integer")
+    if (type(cfg["entry_continue_after_segment"]) is not int
+            or cfg["entry_continue_after_segment"] < 1):
+        raise ValueError("entry_continue_after_segment must be a positive integer")
     cfg["grasp_z_offset_m"] = float(cfg.get("grasp_z_offset_m", 0.0))
     if not math.isfinite(cfg["grasp_z_offset_m"]):
         raise ValueError("invalid grasp_z_offset_m")

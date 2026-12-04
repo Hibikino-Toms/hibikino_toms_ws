@@ -9,6 +9,11 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
   <exec_depend>pointcloud_to_laserscan</exec_depend>
@@ -16,6 +21,7 @@
   <exec_depend>cart_controller_pkg</exec_depend>
   <exec_depend>livox_ros_driver2</exec_depend>
   <exec_depend>harvest_task_pkg</exec_depend>
+  <exec_depend>vision_pkg</exec_depend>
   <exec_depend>crawler_robot_pkg</exec_depend>
 
   <test_depend>ament_copyright</test_depend>

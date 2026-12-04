@@ -30,6 +30,7 @@ setup(
         'console_scripts': [
             'patrol_supervisor = harvest_task_pkg.patrol_supervisor:main',
             'patrol_keys = harvest_task_pkg.patrol_keys:main',
+            'straight_patrol = harvest_task_pkg.straight_patrol_node:main',
             'harvest_state_machine = harvest_task_pkg.harvest_state_machine:main',
             'harvest_state_machine_test = harvest_task_pkg.harvest_state_machine_test:main',
             'harvest_task_cart_state = harvest_task_pkg.harvest_task_cart_state:main',

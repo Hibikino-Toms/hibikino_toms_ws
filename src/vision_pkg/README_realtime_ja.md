@@ -159,13 +159,13 @@ ros2 launch vision_pkg vision_service_realtime.launch.py
 上記は認識単独の起動です。アーム追従は従来の `vision_xy_tracking.launch.py` を使用します。
 起動ログの `python=` と `weights=` で使用環境・モデルを確認できます。
 
-統合設定 `config/vision_xy_tracking.yaml` と認識単独設定 `config/realtime_detector.yaml` は
-現在、果実・果梗・主茎の3クラスを持つ学習済みモデルを使用します。
+認識単独設定 `config/realtime_detector.yaml` では、果実・果梗・主茎の3クラスを持つ
+FP16の重みを使用します。
 
 ```yaml
 detector:
   model_type: yolo
-  weights: "../../../test/yolo26l_tomato_bigsizev2-100.pt"
+  weights: "../../../test/yolo26-442.pt"
   tomato_class_name: tomato
   display_classes: [tomato, peduncLe, main-stem]
 
@@ -638,7 +638,16 @@ ros2 run vision_pkg vision_service_realtime
 ros2 launch vision_pkg vision_service_realtime.launch.py
 ```
 
-`/arm_xy/ready` と時刻の合う `/arm_xy/actual` がなければ表示・検出のみで、移動目標を発行しません。モデルはYAML相対パスをまず試し、install配置では祖先から指定パス（現在 `test/yolo26l_tomato_bigsizev2-100.pt`）を探します。別配置は `detector.weights` に絶対パスを指定できます。
+`/arm_xy/ready` と時刻の合う `/arm_xy/actual` がなければ表示・検出のみで、移動目標を発行しません。モデルはYAML相対パスをまず試し、install配置では祖先から指定パス（現在 `test/yolo26-442.pt`）を探します。別配置は `detector.weights` に絶対パスを指定できます。
+
+### D435の俯瞰認識を単独表示
+
+```bash
+ros2 run vision_pkg vision_service_realtime --ros-args \
+  -p camera_view:=d435 -p show_window:=true
+```
+
+`vision_grab_harvest.yaml` のD435とモデル設定を使用し、RGB映像に検出結果、熟度、房候補、`patrol.selection.d435_roi_ratio` の採択範囲を表示します。巡回やアームの指令を出さない表示専用モードです。D435を使う統合Launchは先に終了してください。`q` または `Esc` で終了できます。
 
 ### 実機を使うとき（今回自動実行していない）
 

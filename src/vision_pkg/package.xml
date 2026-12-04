@@ -21,6 +21,7 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>arm_controller_pkg</exec_depend>
+  <exec_depend>y_axis_controller_pkg</exec_depend>
   <exec_depend>end_effector_pkg</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>

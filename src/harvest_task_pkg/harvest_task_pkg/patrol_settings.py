@@ -1,6 +1,8 @@
 """Fail at configuration load, before activating any actuator."""
 import math
+from vision_pkg.modules.cluster_observer import selection_roi_ratio
 from .patrol_recovery import DEFAULTS
+from .straight_patrol import command_floor
 
 
 def validate(cfg):
@@ -96,14 +98,21 @@ def validate(cfg):
     if cfg['mechanism']['command_lease_sec']<2/cfg['patrol']['control_rate_hz']:
         raise ValueError('command lease must allow at least two supervisor ticks')
     nav=cfg['navigation']
+    if 'straight_patrol' in nav:
+        straight=nav['straight_patrol']
+        if not isinstance(straight,dict):
+            raise ValueError('navigation.straight_patrol must be a mapping')
+        for name in ('min_forward_command_m_s', 'min_reverse_command_m_s'):
+            if name in straight:
+                command_floor(str(straight[name]), name)
     for key in ('action_name','frame_id','input_velocity_topic','output_velocity_topic','odom_topic'):
         if not isinstance(nav[key],str) or not nav[key].strip():
             raise ValueError('navigation.'+key+' must be a nonempty string')
     if nav['input_velocity_topic']==nav['output_velocity_topic']:
         raise ValueError('input and output velocity topics must differ')
-    roi=cfg['selection']['roi_ratio']
-    if len(roi)!=4 or not 0<=roi[0]<roi[2]<=1 or not 0<=roi[1]<roi[3]<=1:
-        raise ValueError('roi_ratio must be normalized left,top,right,bottom')
+    selection_roi_ratio(selection, 'd405')
+    if scout['enabled'] or 'd435_roi_ratio' in selection:
+        selection_roi_ratio(selection, 'd435')
     if cfg['arrival']['exit_multiplier']<=1:
         raise ValueError('arrival.exit_multiplier must exceed one')
     a=cfg['arrival']

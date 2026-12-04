@@ -11,7 +11,10 @@ import rclpy
 from rclpy.node import Node
 from ament_index_python.packages import get_package_share_directory
 from std_msgs.msg import String
-from .transport import LIMITS, request
+from .transport import CorruptSyncRead, request, validate_angle_range
+
+
+SYNC_READ_RECOVERY_SEC = 0.35
 
 
 class Gripper(Node):
@@ -26,6 +29,15 @@ class Gripper(Node):
             Path(self.get_parameter("config_file").value).read_text()
         )
         self.cfg.setdefault("grasp_stable_sec", self.cfg["stable_sec"])
+        # Accept existing standalone configuration files without these settings.
+        self.cfg.setdefault(
+            "retighten_low_current_ma", min(60.0, self.cfg["contact_current_ma"] / 2)
+        )
+        self.cfg.setdefault("retighten_open_drift_deg", 1.0)
+        self.cfg.setdefault("retighten_confirm_sec", 0.3)
+        self.cfg.setdefault("retighten_step_deg", 1.0)
+        self.cfg.setdefault("retighten_speed_deg_s", 2.0)
+        self.cfg.setdefault("retighten_max_steps", 2)
         for key in (
             "rate_hz",
             "command_timeout_sec",
@@ -39,30 +51,39 @@ class Gripper(Node):
             "maximum_current_ma",
             "maximum_current_duration_sec",
             "contact_confirm_sec",
+            "retighten_low_current_ma",
+            "retighten_open_drift_deg",
+            "retighten_confirm_sec",
+            "retighten_step_deg",
+            "retighten_speed_deg_s",
             "stall_sec",
         ):
             if not math.isfinite(float(self.cfg[key])) or self.cfg[key] <= 0:
                 raise ValueError("invalid " + key)
         if not self.cfg["contact_current_ma"] < self.cfg["maximum_current_ma"] <= 500:
             raise ValueError("invalid current thresholds")
+        if self.cfg["retighten_low_current_ma"] >= self.cfg["contact_current_ma"]:
+            raise ValueError("retighten_low_current_ma must be below contact_current_ma")
+        steps = self.cfg["retighten_max_steps"]
+        if type(steps) is not int or steps < 0:
+            raise ValueError("retighten_max_steps must be a nonnegative integer")
         if self.cfg["speed_deg_s"] > 20:
             raise ValueError("EE velocity exceeds commissioning bound")
         self.limits = np.asarray(
-            [self.cfg[k + "_limits_deg"] for k in ("roll", "right", "left")], float
+            [
+                validate_angle_range(ident, self.cfg[f"{axis}_limits_deg"])
+                for ident, axis in enumerate(("roll", "right", "left"), start=2)
+            ]
         )
-        hardware_limits = np.asarray(list(LIMITS.values()), float)
         self.initial = np.asarray(self.cfg["initial_deg"], float)
-        if (self.limits.shape != (3, 2) or not np.isfinite(self.limits).all()
-                or np.any(self.limits[:, 0] >= self.limits[:, 1])
-                or np.any(self.limits[:, 0] < hardware_limits[:, 0])
-                or np.any(self.limits[:, 1] > hardware_limits[:, 1])
-                or not self.valid_goal(self.initial)):
-            raise ValueError("invalid EE limits or initial_deg")
+        if not self.valid_goal(self.initial):
+            raise ValueError("EE initial_deg outside configured limits")
         if self.get_parameter("backend").value not in ("sim", "shared"):
             raise ValueError("backend must be sim or shared")
         self.sim = self.get_parameter("backend").value == "sim"
         self.measured_valid = self.sim
         self.measurement_stamp = None
+        self.sync_read_lost_at = None
         self.owner = uuid.uuid4().hex
         self.boot_time = self.get_clock().now().nanoseconds / 1e9
         self.enabled = False
@@ -73,9 +94,8 @@ class Gripper(Node):
         self.position = self.initial.copy()
         self.velocity = np.zeros(3)
         self.goal = self.position.copy()
-        self.contact = np.zeros(3, bool)
         self.grasp_stalled = False
-        self.contact_since = [None] * 3
+        self.reset_finger_hold()
         self.overload_since = None
         self.stable_since = None
         self.last = time.monotonic()
@@ -93,6 +113,14 @@ class Gripper(Node):
         )
         self.timer = self.create_timer(1 / self.cfg["rate_hz"], self.tick)
 
+    def reset_finger_hold(self):
+        self.contact = np.zeros(3, bool)
+        self.contact_since = [None] * 3
+        self.contact_position = [None] * 3
+        self.hold_target = [None] * 3
+        self.slip_since = [None] * 3
+        self.retighten_steps = [0] * 3
+
     def stop(self, reason):
         if not self.sim:
             try:
@@ -103,6 +131,8 @@ class Gripper(Node):
         self.done = False
         self.velocity[:] = 0
         self.command = None
+        self.reset_finger_hold()
+        self.sync_read_lost_at = None
         self.reason = reason
 
     def valid_goal(self, goal):
@@ -156,8 +186,7 @@ class Gripper(Node):
                 self.done = False
                 self.stable_since = None
                 self.started = time.monotonic()
-                self.contact[:] = False
-                self.contact_since = [None] * 3
+                self.reset_finger_hold()
                 self.grasp_stalled = False
                 self.progress_time = self.started
                 self.progress_position = self.position.copy()
@@ -165,6 +194,48 @@ class Gripper(Node):
         except (ValueError, KeyError, TypeError) as exc:
             self.fault = str(exc)
             self.stop(self.fault)
+
+    def grasp_targets(self, target, now):
+        for i in (1, 2):
+            if self.contact[i]:
+                continue
+            if abs(self.current[i]) < self.cfg["contact_current_ma"]:
+                self.contact_since[i] = None
+                continue
+            if self.contact_since[i] is None:
+                self.contact_since[i] = now
+            if now - self.contact_since[i] >= self.cfg["contact_confirm_sec"]:
+                self.contact[i] = True
+                self.contact_position[i] = float(self.position[i])
+                self.hold_target[i] = float(self.goal[i])
+                self.velocity[i] = 0.0
+
+        bilateral = self.contact[1] and self.contact[2]
+        for i, close_sign in ((1, 1), (2, -1)):
+            hold = self.hold_target[i]
+            if hold is None:
+                continue
+            # Compare with the measured contact angle, not the commanded
+            # angle (which already includes the position error under load).
+            drift = close_sign * (self.contact_position[i] - self.position[i])
+            slipping = (
+                bilateral and drift >= self.cfg["retighten_open_drift_deg"]
+                and abs(self.current[i]) < self.cfg["retighten_low_current_ma"]
+                and self.retighten_steps[i] < self.cfg["retighten_max_steps"]
+                and abs(self.goal[i] - hold) < 1e-6
+                and close_sign * (target[i] - hold) > 1e-6
+            )
+            if not slipping:
+                self.slip_since[i] = None
+            elif self.slip_since[i] is None:
+                self.slip_since[i] = now
+            elif now - self.slip_since[i] >= self.cfg["retighten_confirm_sec"]:
+                remaining = close_sign * (target[i] - hold)
+                hold += close_sign * min(self.cfg["retighten_step_deg"], remaining)
+                self.hold_target[i] = hold
+                self.retighten_steps[i] += 1
+                self.slip_since[i] = None
+            target[i] = hold
 
     def tick(self):
         now = time.monotonic()
@@ -178,12 +249,36 @@ class Gripper(Node):
                 axes = sample["axes"]
                 self.position = np.array([v["degree"] for v in axes])
                 self.current = np.array([v["current_ma"] for v in axes])
+                if (self.position.shape != (3,) or not np.isfinite(self.position).all()
+                        or np.any((self.position < 0) | (self.position >= 360))
+                        or self.current.shape != (3,) or not np.isfinite(self.current).all()):
+                    raise RuntimeError("invalid EE position/current sample")
                 if self.enabled and np.max(
                     abs(self.position - self.goal)
                 ) > self.cfg.get("maximum_following_error_deg", 10.0):
                     raise RuntimeError("gripper following error")
                 self.measured_valid = True
                 self.measurement_stamp = self.get_clock().now().nanoseconds / 1e9
+                if self.sync_read_lost_at is not None:
+                    if time.monotonic() - self.sync_read_lost_at > SYNC_READ_RECOVERY_SEC:
+                        raise RuntimeError("EE sync read recovery timed out")
+                    if self.overload_since is not None and (
+                        np.any(abs(self.current) > self.cfg["maximum_current_ma"])
+                        and now - self.overload_since > self.cfg["maximum_current_duration_sec"]
+                    ):
+                        raise RuntimeError("persistent gripper overcurrent")
+                    # A recovered read must not relax fingers already holding a fruit.
+                    self.goal[~self.contact] = self.position[~self.contact]
+                    self.velocity[:] = 0
+                    self.progress_position = self.position.copy()
+                    self.progress_time = now
+                elif sample.get("sync_read_retries"):
+                    self.get_logger().warning(
+                        "EE read recovered with fresh position, current and hardware status "
+                        f"after {sample['sync_read_retries']} retries: "
+                        f"{sample.get('read_retry_reason', '')}",
+                        throttle_duration_sec=2.0,
+                    )
             if (
                 self.command
                 and now - self.command[1] > self.cfg["command_timeout_sec"]
@@ -218,29 +313,19 @@ class Gripper(Node):
                 elif d["op"] != "enable":
                     if not self.enabled:
                         raise RuntimeError("gripper disabled")
-                    target = self.initial.copy() if d["op"] == "home" else np.array(d["degrees"])
+                    target = (
+                        self.initial.copy() if d["op"] == "home"
+                        else np.array(d["degrees"], float)
+                    )
+                    speed = np.full(3, self.cfg["speed_deg_s"], dtype=float)
                     if d["op"] == "grasp":
-                        for i in (1, 2):
-                            touching = (
-                                abs(self.current[i]) >= self.cfg["contact_current_ma"]
-                            )
-                            self.contact_since[i] = (
-                                (self.contact_since[i] or now) if touching else None
-                            )
-                            if (
-                                self.contact_since[i]
-                                and now - self.contact_since[i]
-                                >= self.cfg["contact_confirm_sec"]
-                            ):
-                                self.contact[i] = True
-                            if self.contact[i]:
-                                self.goal[i] = self.position[i]
-                                self.velocity[i] = 0.0
-                                target[i] = self.position[i]
+                        self.grasp_targets(target, now)
+                        speed[self.contact] = min(
+                            self.cfg["speed_deg_s"], self.cfg["retighten_speed_deg_s"]
+                        )
                     desired = np.clip(
                         (target - self.goal) / max(dt, 0.001),
-                        -self.cfg["speed_deg_s"],
-                        self.cfg["speed_deg_s"],
+                        -speed, speed,
                     )
                     self.velocity += np.clip(
                         desired - self.velocity,
@@ -270,7 +355,8 @@ class Gripper(Node):
                         # commanded closed angles without that contact is a
                         # no-contact result for the supervisor to retry.
                         fingers_at_target = all(
-                            abs(target[i] - self.position[i]) <= self.cfg["arrival_deg"]
+                            self.contact[i]
+                            or abs(target[i] - self.position[i]) <= self.cfg["arrival_deg"]
                             for i in (1, 2)
                         )
                         arrived = bool(
@@ -344,15 +430,22 @@ class Gripper(Node):
                 and now - self.overload_since > self.cfg["maximum_current_duration_sec"]
             ):
                 raise RuntimeError("persistent gripper overcurrent")
-        except (OSError, ValueError, RuntimeError) as exc:
+            if self.sync_read_lost_at is not None:
+                self.sync_read_lost_at = None
+                self.get_logger().info("EE telemetry recovered; fresh position, current and hardware status confirmed")
+        except CorruptSyncRead as exc:
+            if self.sync_read_lost_at is None:
+                self.sync_read_lost_at = time.monotonic()
             self.measured_valid = False
-            self.reason = str(exc)
-            if self.enabled or self.command is not None:
-                self.fault = str(exc)
-                try:
-                    self.stop(self.fault)
-                except (OSError, ValueError, RuntimeError):
-                    pass
+            self.done = False
+            self.stable_since = None
+            self.contact_since = [None] * 3
+            self.slip_since = [None] * 3
+            self.reason = "waiting for fresh EE position/current after corrupt sync read"
+            if time.monotonic() - self.sync_read_lost_at >= SYNC_READ_RECOVERY_SEC:
+                self.handle_fault(exc)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.handle_fault(exc)
         self.pub.publish(
             String(
                 data=json.dumps(
@@ -363,6 +456,7 @@ class Gripper(Node):
                         token=self.token,
                         done=self.done,
                         fault=self.fault,
+                        recovering_telemetry=self.sync_read_lost_at is not None and self.fault is None,
                         measurement_valid=self.measured_valid,
                         measurement_stamp=self.measurement_stamp,
                         degrees=self.position.tolist() if self.measured_valid else None,
@@ -370,11 +464,23 @@ class Gripper(Node):
                             self.current.tolist() if self.measured_valid else None
                         ),
                         contact=self.contact.tolist(),
+                        commanded_deg=self.goal.tolist(),
+                        finger_contact_deg=self.contact_position[1:],
+                        finger_hold_target_deg=self.hold_target[1:],
+                        finger_retighten_steps=self.retighten_steps[1:],
                         reason=self.reason,
                     )
                 )
             )
         )
+
+    def handle_fault(self, exc):
+        self.sync_read_lost_at = None
+        self.measured_valid = False
+        self.reason = str(exc)
+        if self.enabled or self.command is not None:
+            self.fault = str(exc)
+            self.stop(self.fault)
 
 
 def main(args=None):

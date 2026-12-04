@@ -14,5 +14,6 @@ setup(
     entry_points={'console_scripts': [
         'y_axis_controller = y_axis_controller_pkg.node:main',
         'y_axis_check = y_axis_controller_pkg.node:check_main',
+        'y_axis_startup_reset = y_axis_controller_pkg.startup_reset:main',
     ]},
 )

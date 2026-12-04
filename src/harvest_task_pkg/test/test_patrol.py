@@ -131,11 +131,29 @@ def test_memory_is_local_expiring_and_does_not_rely_on_track_id():
 
 def test_configuration_invalid_input():
     assert validate(copy.deepcopy(CFG))
-    for key,value in [('roi_ratio',[.8,0,.2,1]),('require_ripe','false')]:
+    for key,value in [('roi_ratio',[.8,0,.2,1]),('require_ripe','false'),
+                      ('d405_roi_ratio',[.2,0,float('nan'),1]),('d435_roi_ratio',[.8,0,.2,1])]:
         c=copy.deepcopy(CFG)
         c['selection'][key]=value
         with pytest.raises(ValueError):
             validate(c)
+
+
+def test_d405_and_d435_select_with_their_own_roi():
+    config = copy.deepcopy(CFG)
+    selection = config['selection']
+    del selection['roi_ratio']
+    selection.update(d405_roi_ratio=[0.40, 0.15, 0.65, 0.95],
+                     d435_roi_ratio=[0.40, 0.15, 0.60, 0.95])
+    validate(config)
+
+    group = dict(id=1, center=[396, 167], confidence=0.95, edge_clipped=False,
+                 detection_window_ready=True, detection_window_frames=10, detection_fraction=1.0,
+                 ripe_fraction=1.0, center_tracking_m=[0.05, 0.3, 0.17])
+    args = ([320, 240], 640, 480, 3.0, None, None, None)
+    assert choose_group([group], selection, *args)['id'] == 1
+    assert choose_group([group], selection, *args, require_metric=True, source='d435') is None
+    assert choose_group([group], CFG['selection'], *args, require_metric=True, source='d435')['id'] == 1
 
 
 def test_cancel_does_not_advance_route_and_same_goal_is_reissued():
@@ -307,6 +325,67 @@ def test_supervisor_faults_keep_motion_gated_and_do_not_retry(case):
     request=p.request_id
     p.step(time.monotonic())
     assert p.state=='FAULT' and p.request_id==request
+
+
+@pytest.mark.parametrize('scout_sends_empty_frames', [True, False])
+def test_coarse_alignment_finishes_before_d405_reacquisition(monkeypatch, scout_sends_empty_frames):
+    from harvest_task_pkg import patrol_supervisor
+
+    now = 10.0
+    monkeypatch.setattr(patrol_supervisor, 'time', SimpleNamespace(monotonic=lambda: now))
+    p = patrol_supervisor.PatrolSupervisor.__new__(patrol_supervisor.PatrolSupervisor)
+    p.pending_start = False
+    p.state, p.request_mode, p.started = 'COARSE_ALIGNMENT', 'COARSE', 1.0
+    p.session, p.cycle, p.request_id = 'session', 2, 14
+    p.straight, p.mode, p.stationary_confirmed = False, 'stationary', True
+    p.pc, p.nc, p.cfg = CFG['patrol'], CFG['navigation'], CFG
+    p.scout_enabled = True
+    p.scout_cfg = dict(frame_timeout_sec=1.0, coarse_timeout_sec=90.0, d405_acquire_timeout_sec=20.0)
+    p.scout_target_world = [0.12, 0.65, 0.15]
+    p.target_source, p.target = 'd435', dict(id=5)
+    p.last_target_seen = 4.0
+    p.scout_scene = (dict(stamp=now, capture_stamp=now, valid=True, groups=[]), now) if scout_sends_empty_frames else None
+    p.scene = None
+    p.ros_time = lambda: now
+    p.get_publishers_info_by_topic = lambda topic: [1]
+    p.get_logger = lambda: SimpleNamespace(info=lambda message: None)
+    p.arrival = SimpleNamespace(since=None)
+    p.approach_yaw_rad = np.pi / 2
+    p.memory = None
+    p.target_context = lambda: (None, None)
+    group = dict(id=8)
+    monkeypatch.setattr(patrol_supervisor, 'choose_group', lambda groups, *args: groups[0])
+
+    tracker = dict(stamp=now, measurement_stamp=now, session=p.session, cycle=p.cycle,
+                   request=p.request_id, mode='COARSE', arrived=False, stopped=False,
+                   fault=None, ik_status='feasible')
+    p.tracker = (tracker, now)
+    p.step(now)
+    assert p.state == 'COARSE_ALIGNMENT'
+    assert p.scout_target_world == [0.12, 0.65, 0.15]
+
+    tracker['arrived'] = True
+    p.step(now)
+    assert p.state == 'COARSE_ALIGNMENT'
+
+    tracker['stopped'] = True
+    p.step(now)
+    assert (p.state, p.request_mode) == ('D405_ACQUIRE', 'HOLD')
+    assert p.target is None
+
+    p.step(now)
+    assert p.state == 'D405_ACQUIRE'
+    tracker.update(mode='HOLD', request=p.request_id)
+    scene = dict(stamp=now, capture_stamp=now, session=p.session, cycle=p.cycle,
+                 request=p.request_id-1, groups=[group], target_pixel=[320, 240], width=640, height=480)
+    p.scene = (scene, now)
+    p.step(now)
+    assert p.state == 'D405_ACQUIRE'
+
+    scene['request'] = p.request_id
+    p.step(now)
+    assert p.state == 'APPROACH'
+    assert (p.target_source, p.target) == ('d405', group)
 
 
 def test_operator_stop_during_approach_and_clear_are_separate_from_restart():

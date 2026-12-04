@@ -14,6 +14,12 @@ contact_current_ma: 240.0  # Doubled contact/hold threshold; cap remains 350 mA.
 maximum_current_ma: 350.0
 maximum_current_duration_sec: 0.3
 contact_confirm_sec: 0.2
+retighten_low_current_ma: 60.0  # 緩み候補とする低電流（mA、暫定）
+retighten_open_drift_deg: 1.0  # 接触時から開く側への実測ずれ（度）
+retighten_confirm_sec: 0.3  # 電流低下と開きずれの継続時間（秒）
+retighten_step_deg: 1.0  # 増し締め角度（度/回）
+retighten_speed_deg_s: 2.0  # 増し締め速度上限（度/秒）
+retighten_max_steps: 2  # 片指・1把持あたりの回数。0で角度保持のみ
 stall_sec: 2.0
 roll_limits_deg: [90.0, 270.0]
 right_limits_deg: [90.0, 190.0]

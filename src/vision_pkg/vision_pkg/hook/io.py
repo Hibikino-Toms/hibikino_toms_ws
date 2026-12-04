@@ -103,7 +103,7 @@ class ObservationPublisher:
         from cv_bridge import CvBridge
         self.bridge=CvBridge()
 
-    def publish(self,image,depth_m,intr,stamp,detections,synthetic=False):
+    def publish(self,image,depth_m,intr,stamp,detections,synthetic=False,patrol=None):
         import cv2
         from sensor_msgs.msg import CameraInfo
         from std_msgs.msg import String
@@ -126,5 +126,7 @@ class ObservationPublisher:
         packet=dict(sec=header.stamp.sec,nanosec=header.stamp.nanosec,frame_id=header.frame_id,
             synthetic=bool(synthetic),
             detections=dets,distortion=dict(model=str(intr.model),coeffs=list(intr.coeffs)))
+        if patrol is not None:
+            packet['patrol'] = patrol
         self.rgb.publish(rgb);self.depth.publish(depth);self.info.publish(info)
         self.packet.publish(String(data=json.dumps(packet,allow_nan=False)))

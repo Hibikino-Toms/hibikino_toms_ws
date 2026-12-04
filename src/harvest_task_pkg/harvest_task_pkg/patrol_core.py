@@ -2,6 +2,8 @@
 import math
 import numpy as np
 
+from vision_pkg.modules.cluster_observer import selection_roi_ratio
+
 
 class ArrivalGate:
     def __init__(self, cfg):
@@ -104,9 +106,10 @@ class TargetMemory:
         return False
 
 
-def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *, require_metric=False):
+def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *,
+                 require_metric=False, source='d405'):
     eligible=[]
-    left,top,right,bottom=cfg['roi_ratio']
+    left,top,right,bottom=selection_roi_ratio(cfg, source)
     for group in groups:
         u,v=group['center']
         if (group['edge_clipped'] or group.get('merged') or

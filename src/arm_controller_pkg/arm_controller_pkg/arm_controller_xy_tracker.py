@@ -76,7 +76,29 @@ class XYTracker(Node):
         if limits is None:
             limits = [[float(dxl[k + "_MIN_DEG"]) - off, float(dxl[k + "_MAX_DEG"]) - off]
                       for k, off in (("DXL_1", 90), ("DXL_3", 90), ("DXL_5", 180))]
-        settings = dict(settings, joint_limits_deg=limits)
+        limits = [[float(pair[0]), float(pair[1])] for pair in limits]
+        command_margin = float(self.config.get("joint_command_margin_deg", 2.0))
+        recovery_allowance = float(self.config.get("joint_recovery_allowance_deg", 2.0))
+        if not math.isfinite(command_margin) or not 0.0 <= command_margin <= 5.0:
+            raise ValueError("joint_command_margin_deg must be within 0..5 degrees")
+        if not math.isfinite(recovery_allowance) or not 0.0 <= recovery_allowance <= 5.0:
+            raise ValueError("joint_recovery_allowance_deg must be within 0..5 degrees")
+        if len(limits) != 3 or any(not math.isfinite(v) for pair in limits for v in pair):
+            raise ValueError("joint_limits_deg must contain three finite intervals")
+        if any(low >= high for low, high in limits):
+            raise ValueError("joint_limits_deg intervals must be increasing")
+        command_limits = self.config.get("joint_command_limits_deg")
+        if command_limits is None:
+            command_limits = [[low + command_margin, high - command_margin]
+                              for low, high in limits]
+        else:
+            command_limits = [[float(pair[0]), float(pair[1])] for pair in command_limits]
+        if (len(command_limits) != 3 or
+                any(not math.isfinite(v) for pair in command_limits for v in pair) or
+                any(not hard[0] <= command[0] < command[1] <= hard[1]
+                    for hard, command in zip(limits, command_limits))):
+            raise ValueError("joint_command_limits_deg must be three intervals inside joint_limits_deg")
+        settings = dict(settings, joint_limits_deg=command_limits)
         self.declare_parameter("tracking_position_tolerance_m", 0.00001)
         self.declare_parameter("tracking_angle_tolerance_rad", 0.0001)
         # Small image corrections must survive widening application/IK acceptance.
@@ -100,8 +122,19 @@ class XYTracker(Node):
         startup = self.config.get("startup", {})
         self.startup_motion = None
         if self.startup_mode == "configured":
-            waypoints = [[math.radians(float(v)) for v in startup[name]]
-                         for name in ("home_joints_deg", "demo_joints_deg")]
+            waypoints = []
+            for name in ("home_joints_deg", "demo_joints_deg"):
+                requested = np.radians([float(v) for v in startup[name]])
+                if requested.shape != (3,) or not np.isfinite(requested).all():
+                    raise ValueError(f"startup.{name} must contain three finite joint angles")
+                bounded = np.clip(requested, self.solver.limits[:, 0], self.solver.limits[:, 1])
+                if not np.allclose(requested, bounded, atol=1e-12, rtol=0):
+                    self.get_logger().warning(
+                        f"startup.{name} moved inside the joint command limits: "
+                        f"requested_deg={np.degrees(requested).round(2).tolist()} "
+                        f"commanded_deg={np.degrees(bounded).round(2).tolist()}"
+                    )
+                waypoints.append(bounded.tolist())
             self.startup_motion = JointStartup(
                 waypoints, self.solver.limits,
                 float(self.get_parameter("max_joint_velocity_rad_s").value),
@@ -115,8 +148,18 @@ class XYTracker(Node):
             if cycle_settings.get('automatic_sequence', False) and not self.get_parameter('z_tracking_enabled').value:
                 raise ValueError('automatic harvest sequence requires z_tracking_enabled:=true')
             return_key = 'home_joints_deg' if cycle_settings.get('automatic_sequence', False) else 'demo_joints_deg'
+            return_requested = np.radians([float(v) for v in startup[return_key]])
+            if return_requested.shape != (3,) or not np.isfinite(return_requested).all():
+                raise ValueError(f"startup.{return_key} must contain three finite joint angles")
+            return_joints = np.clip(return_requested, self.solver.limits[:, 0], self.solver.limits[:, 1])
+            if not np.allclose(return_requested, return_joints, atol=1e-12, rtol=0):
+                self.get_logger().warning(
+                    f"harvest return pose moved inside the joint command limits: "
+                    f"requested_deg={np.degrees(return_requested).round(2).tolist()} "
+                    f"commanded_deg={np.degrees(return_joints).round(2).tolist()}"
+                )
             self.harvest = HarvestCycle(cycle_settings,
-                [math.radians(float(q)) for q in startup[return_key]], self.solver.limits,
+                return_joints.tolist(), self.solver.limits,
                 float(self.get_parameter("max_joint_velocity_rad_s").value),
                 float(self.get_parameter("max_joint_acceleration_rad_s2").value))
         self.harvest_observation = None
@@ -132,8 +175,10 @@ class XYTracker(Node):
         make_backend = lambda: (SimulatedMotorBackend(self.config.get("simulator", {}), initial)
                         if backend_name == "sim" else DynamixelFiveMotorBackend(dxl)
                         if backend_name == "dynamixel" else CanMixedMotorBackend(
-                            self.config.get("can_mixed_backend", {}), dxl,
-                            np.radians(limits).tolist())
+                            dict(self.config.get("can_mixed_backend", {}),
+                                 joint_recovery_allowance_deg=recovery_allowance), dxl,
+                            np.radians(limits).tolist(),
+                            command_limits_rad=np.radians(command_limits).tolist())
                         if backend_name == "can_mixed" else None)
         if self.get_parameter('defer_hardware_open').value:
             from .modules.lazy_backend import LazyBackend
@@ -147,7 +192,10 @@ class XYTracker(Node):
         self.z_hold_command = None
         if self.z_enabled:
             z_config = self.config.get('z_tracking', {})
-            make_z = lambda: SimulatedZBackend(z_config) if backend_name == 'sim' else SerialZBackend(z_config)
+            make_z = lambda: (
+                SimulatedZBackend(z_config) if backend_name == 'sim'
+                else SerialZBackend(z_config, on_limit_event=self.get_logger().info)
+            )
             if self.get_parameter('defer_hardware_open').value:
                 from .modules.lazy_backend import LazyBackend
                 z_backend = LazyBackend(make_z)
@@ -170,6 +218,8 @@ class XYTracker(Node):
         self.last_accepted_stamp = 0.0
         self.last_command = None
         self.last_velocity = [0.0, 0.0, 0.0]
+        self.joint_limit_recovery = None
+        self.joint_recovery_handled_this_tick = False
         self.hold_sent = False
         self.hold_requested = False
         self.diag = {}
@@ -497,6 +547,95 @@ class XYTracker(Node):
         self.diag.update(command_joints=list(command),
                          commanded_pose=self.solver.forward_kinematics(command).tolist())
 
+    def _joint_limit_recovery_tick(self, measured):
+        """Drive measured joints back inside the configured command envelope."""
+        q = np.asarray(measured, dtype=float)
+        limits = self.solver.limits
+        self.joint_recovery_handled_this_tick = False
+        if q.shape != (3,) or not np.isfinite(q).all():
+            raise RuntimeError("invalid joint measurement during limit recovery")
+        if self.joint_limit_recovery is None:
+            outside = np.flatnonzero((q < limits[:, 0]) | (q > limits[:, 1]))
+            if not len(outside):
+                return False
+            target = q.copy()
+            for i in outside:
+                lower, upper = limits[i]
+                # Leave enough room for encoder quantization and settling at
+                # the boundary. Use the midpoint if the envelope is narrow.
+                inset = min(math.radians(2.0), (upper - lower) / 2.0)
+                target[i] = lower + inset if q[i] < lower else upper - inset
+            self.joint_limit_recovery = dict(
+                target=target.tolist(), stable_samples=0,
+                started=time.monotonic(),
+                last_progress=time.monotonic(),
+                last_error=float(np.max(np.abs(q-target))),
+                outside_indices=outside.tolist(),
+            )
+            # Any old time-parameterized path starts from a now-stale pose.
+            self.motion = None
+            if self.startup_motion is not None:
+                self.startup_motion.index = 0
+                self.startup_motion.started = None
+                self.startup_motion.settled = 0
+                self.startup_motion.done = False
+            if hasattr(self, "grab_token"):
+                self.grab_token = None
+            self.get_logger().warning(
+                "Joint command envelope exceeded; returning measured joints inside limits: "
+                f"measured_deg={np.degrees(q).round(2).tolist()} "
+                f"target_deg={np.degrees(target).round(2).tolist()} "
+                f"command_limits_deg={np.degrees(limits).round(2).tolist()}"
+            )
+
+        recovery = self.joint_limit_recovery
+        target = np.asarray(recovery["target"], dtype=float)
+        # Keep the independent Z backend's status/heartbeat fresh while the
+        # joint recovery temporarily owns the arm command path. Its already
+        # accepted move may finish, but no new image-driven Z target is issued
+        # from this timer cycle.
+        if self.z_control is not None:
+            self.z_control.state = self.z_control.backend.tick(time.monotonic())
+        self.send_command(target.tolist())
+        self.last_command = target.tolist()
+        self.last_velocity = [0.0, 0.0, 0.0]
+        self.hold_sent = True
+        now = time.monotonic()
+        error = float(np.max(np.abs(q-target)))
+        if error < recovery["last_error"] - math.radians(0.05):
+            recovery["last_error"] = error
+            recovery["last_progress"] = now
+        elif now-recovery["last_progress"] > 3.0:
+            raise RuntimeError(
+                "joint_limit_recovery_stalled: measured joint position made no progress for 3 seconds"
+            )
+        within = bool(np.all(q >= limits[:, 0]) and np.all(q <= limits[:, 1]))
+        settled = within and bool(np.max(np.abs(q - target)) <= math.radians(0.5))
+        recovery["stable_samples"] = recovery["stable_samples"] + 1 if settled else 0
+        remaining = [
+            dict(joint=f"q{i+1}", measured_deg=round(math.degrees(float(q[i])), 3),
+                 target_deg=round(math.degrees(float(target[i])), 3))
+            for i in recovery["outside_indices"]
+        ]
+        self.diag.update(
+            reason="joint_limit_recovery", joint_limit_recovery={
+                "active": True, "remaining": remaining,
+                "stable_samples": recovery["stable_samples"],
+                "elapsed_sec": round(now - recovery["started"], 3),
+                "max_error_deg": round(math.degrees(error), 3),
+            },
+            measured_joints=q.tolist(), actual_pose=self.solver.forward_kinematics(q).tolist(),
+        )
+        self.publish_actual(self.solver.forward_kinematics(q))
+        self.joints_pub.publish(Float64MultiArray(data=q.tolist()))
+        self.joint_recovery_handled_this_tick = True
+        if recovery["stable_samples"] >= 3:
+            self.joint_limit_recovery = None
+            self.diag.update(reason="joint_limit_recovery_complete",
+                             joint_limit_recovery={"active": False, "remaining": []})
+            self.get_logger().info("Joint limit recovery complete; motion may resume from measured pose")
+        return True
+
     def xy_hold_callback(self, msg):
         self.hold_callback(msg, stop_z=False)
 
@@ -620,6 +759,11 @@ class XYTracker(Node):
                             f"Backend activation verified: {motor_ids}; startup_mode={self.startup_mode}")
                 else:
                     measured = self.backend.read_joints()
+                if self._joint_limit_recovery_tick(measured):
+                    # A joint recovery owns the arm command path and suspends
+                    # new image-based Z corrections until recovery completes.
+                    self.last_tick = time.monotonic()
+                    return
                 z_owns_xy = self.step_z_tracking(measured, tick_start)
                 actual = self.solver.forward_kinematics(measured)
                 self.publish_actual(actual)

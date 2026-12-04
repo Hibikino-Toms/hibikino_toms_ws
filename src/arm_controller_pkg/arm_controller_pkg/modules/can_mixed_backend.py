@@ -170,7 +170,8 @@ class _RmdSerialBridge:
 class _DynamixelQ3:
     """Single ID-5 adapter retaining the previous q3 mapping and limits."""
 
-    def __init__(self, params, *, angle_trim_deg=0.0, direction=1):
+    def __init__(self, params, *, angle_trim_deg=0.0, direction=1,
+                 command_motor_limits_deg=None, recovery_allowance_deg=0.5):
         self.angle_trim_deg = float(angle_trim_deg)
         if not math.isfinite(self.angle_trim_deg):
             raise ValueError("q3 angle_trim_deg must be finite")
@@ -197,9 +198,17 @@ class _DynamixelQ3:
         self.max_angle = float(params["MAX_ANGLE"])
         self.min_deg = float(params["DXL_5_MIN_DEG"])
         self.max_deg = float(params["DXL_5_MAX_DEG"])
+        self.recovery_allowance_deg = float(recovery_allowance_deg)
+        if command_motor_limits_deg is None:
+            self.command_min_deg, self.command_max_deg = self.min_deg, self.max_deg
+        else:
+            self.command_min_deg, self.command_max_deg = map(float, command_motor_limits_deg)
         timeout_ms = int(params.get("communication_timeout_ms", 40))
         if (self.min_tick >= self.max_tick or self.max_angle <= 0 or
-                not math.isfinite(self.max_angle) or self.min_deg >= self.max_deg or timeout_ms < 1):
+                not math.isfinite(self.max_angle) or self.min_deg >= self.max_deg or
+                not math.isfinite(self.recovery_allowance_deg) or not 0 <= self.recovery_allowance_deg <= 5.0 or
+                not self.min_deg <= self.command_min_deg < self.command_max_deg <= self.max_deg or
+                timeout_ms < 1):
             raise ValueError("invalid q3 Dynamixel range/scale/timeout")
         self.port = PortHandler(device)
         self.packet = PacketHandler(float(params["PROTOCOL_VERSION"]))
@@ -297,7 +306,7 @@ class _DynamixelQ3:
         if not self.min_tick <= present <= self.max_tick:
             raise RuntimeError(f"DXL q3 position {present} outside single-turn range")
         angle = (present-self.min_tick)/(self.max_tick-self.min_tick)*self.max_angle
-        if not self.min_deg <= angle <= self.max_deg:
+        if not self.min_deg-self.recovery_allowance_deg <= angle <= self.max_deg+self.recovery_allowance_deg:
             raise RuntimeError(f"DXL q3 present angle {angle:.2f}deg outside configured limits")
         # Preserve the existing tracker profile setup for q3 (the fifth entry
         # in the former five-motor configuration).
@@ -335,7 +344,7 @@ class _DynamixelQ3:
                 valid = (live_torque == torque and
                          self.min_tick <= live_position <= self.max_tick and
                          self.min_tick <= confirmed_goal <= self.max_tick and
-                         self.min_deg <= angle <= self.max_deg and
+                         self.min_deg-self.recovery_allowance_deg <= angle <= self.max_deg+self.recovery_allowance_deg and
                          abs(live_position-present) <= tolerance and
                          abs(confirmed_goal-present) <= tolerance and
                          abs(confirmed_goal-live_position) <= tolerance)
@@ -368,7 +377,7 @@ class _DynamixelQ3:
         tick = self._read(int(self.params["ADDR_PRESENT_POSITION"]), 4)
         joint = self.joint_from_tick(tick)
         angle = (tick-self.min_tick)/(self.max_tick-self.min_tick)*self.max_angle
-        if not self.min_deg-0.5 <= angle <= self.max_deg+0.5:
+        if not self.min_deg-self.recovery_allowance_deg <= angle <= self.max_deg+self.recovery_allowance_deg:
             raise RuntimeError(f"DXL q3 angle {angle:.2f}deg outside configured range")
         return joint
 
@@ -383,8 +392,11 @@ class _DynamixelQ3:
     def send_joint(self, joint_rad):
         q3 = math.degrees(float(joint_rad))
         motor_angle = 180.0 + self.direction * (q3 - self.angle_trim_deg)
-        if not math.isfinite(motor_angle) or not self.min_deg <= motor_angle <= self.max_deg:
-            raise ValueError(f"q3 target {motor_angle:.2f}deg outside {self.min_deg}..{self.max_deg}")
+        if not math.isfinite(motor_angle) or not self.command_min_deg <= motor_angle <= self.command_max_deg:
+            raise ValueError(
+                f"q3 command {motor_angle:.2f}deg outside inner command range "
+                f"{self.command_min_deg}..{self.command_max_deg}"
+            )
         tick = round(self.min_tick + motor_angle/self.max_angle*(self.max_tick-self.min_tick))
         self._write(int(self.params["ADDR_GOAL_POSITION"]), tick, 4)
 
@@ -402,10 +414,21 @@ class _DynamixelQ3:
 class CanMixedMotorBackend:
     """Keep q1/q2/q3 in radians; translate all bus details below this layer."""
 
-    def __init__(self, params, dxl_params, joint_limits_rad):
+    def __init__(self, params, dxl_params, joint_limits_rad, command_limits_rad=None):
         self.params = dict(params)
         self.dxl_params = dict(dxl_params)
         self.joint_limits_rad = joint_limits_rad
+        self.command_limits_rad = (joint_limits_rad if command_limits_rad is None
+                                   else command_limits_rad)
+        if (len(self.joint_limits_rad) != 3 or len(self.command_limits_rad) != 3 or
+                any(not hard[0] <= command[0] < command[1] <= hard[1]
+                    for hard, command in zip(self.joint_limits_rad, self.command_limits_rad))):
+            raise ValueError("command joint limits must be inside the three hard software limits")
+        self.joint_recovery_allowance_deg = float(self.params.get("joint_recovery_allowance_deg", 0.5))
+        if (not math.isfinite(self.joint_recovery_allowance_deg) or
+                not 0.0 <= self.joint_recovery_allowance_deg <= 5.0):
+            raise ValueError("joint recovery allowance must be between 0 and 5 degrees")
+        self.joint_recovery_allowance_rad = math.radians(self.joint_recovery_allowance_deg)
         self.bridge = None
         self.q3 = None
         self.active = False
@@ -464,8 +487,15 @@ class CanMixedMotorBackend:
 
     def _derive_bounds(self):
         result = []
+        # The bridge preflight also checks that the *measured* position lies
+        # inside CONFIG bounds. Keep its fence at the hard interval plus the
+        # configured recovery allowance, so a small boundary overshoot can arm
+        # and be driven inward. send_joints still enforces the stricter command
+        # interval before any MOVE is sent.
+        read_margin = self.joint_recovery_allowance_rad
         for axis, limit in zip(("q1", "q2"), self.joint_limits_rad[:2]):
-            values = [self._motor_target(float(q), axis) for q in limit]
+            values = [self._motor_target(float(limit[0])-read_margin, axis),
+                      self._motor_target(float(limit[1])+read_margin, axis)]
             result.extend([min(values), max(values)])
         return result
 
@@ -489,7 +519,7 @@ class CanMixedMotorBackend:
                 ("q1", state["x8_position_cdeg"], q1cal, self.joint_limits_rad[0]),
                 ("q2", state["x6_position_cdeg"], q2cal, self.joint_limits_rad[1])):
             q = self._joint_from_position(position, name)
-            margin = math.radians(0.5)
+            margin = self.joint_recovery_allowance_rad
             if not limit[0]-margin <= q <= limit[1]+margin:
                 raise RuntimeError(f"{name} motor reading implies joint {math.degrees(q):.2f}deg outside configured limits")
         self.motor_bounds = self._derive_bounds()
@@ -502,10 +532,17 @@ class CanMixedMotorBackend:
         # is issued later by the tracker's single control-timer owner.
         self.bridge.configure_and_arm(self.motor_bounds)
         try:
+            q3_direction = self.q3_direction
+            q3_command_motor_limits = sorted(
+                180.0 + q3_direction * (math.degrees(float(angle)) - self.q3_trim_deg)
+                for angle in self.command_limits_rad[2]
+            )
             self.q3 = _DynamixelQ3(
                 self.dxl_params,
                 angle_trim_deg=self.q3_trim_deg,
                 direction=self.q3_direction,
+                command_motor_limits_deg=q3_command_motor_limits,
+                recovery_allowance_deg=self.joint_recovery_allowance_deg,
             )
             q3_id = self.q3.activate()
         except Exception:
@@ -531,7 +568,7 @@ class CanMixedMotorBackend:
             q3 = self.q3.read_joint()
             for index, q in enumerate((q1, q2, q3)):
                 low, high = self.joint_limits_rad[index]
-                if q < low-math.radians(0.5) or q > high+math.radians(0.5):
+                if q < low-self.joint_recovery_allowance_rad or q > high+self.joint_recovery_allowance_rad:
                     raise RuntimeError(f"q{index+1} measured angle {math.degrees(q):.2f}deg outside joint limits")
             return [q1, q2, q3]
         except Exception:
@@ -544,9 +581,11 @@ class CanMixedMotorBackend:
         if len(joints_rad) != 3 or not all(math.isfinite(float(v)) for v in joints_rad):
             raise ValueError("expected three finite joint angles")
         for i, q in enumerate(joints_rad):
-            low, high = self.joint_limits_rad[i]
+            low, high = self.command_limits_rad[i]
             if not low <= float(q) <= high:
-                raise ValueError(f"q{i+1}={math.degrees(float(q)):.2f}deg outside configured limits")
+                raise ValueError(
+                    f"q{i+1} command {math.degrees(float(q)):.2f}deg outside inner command limits"
+                )
         x8_target = self._motor_target(joints_rad[0], "q1")
         x6_target = self._motor_target(joints_rad[1], "q2")
         if not self.motor_bounds[0] <= x8_target <= self.motor_bounds[1] or not self.motor_bounds[2] <= x6_target <= self.motor_bounds[3]:

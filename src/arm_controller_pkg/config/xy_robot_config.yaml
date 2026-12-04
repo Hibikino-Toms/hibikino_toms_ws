@@ -60,6 +60,8 @@ joint_limits_deg:
   - [0.0, 180.0] #q1
   - [-130.0, 130.0] #q2
   - [-130.0, 130.0] #q3
+joint_command_margin_deg: 2.0  # Q1〜Q3の指令をソフトリミットから内側へ離す角度
+joint_recovery_allowance_deg: 2.0  # 実測角がソフトリミットを越えても内側へ戻せる幅
 # q1/q2 CAN adapter through Arduino Uno R3. Assembly calibration measured
 # with base/q2/q3 axes collinear along +Y: q1=90 deg, q2=q3=0 deg.
 can_mixed_backend:

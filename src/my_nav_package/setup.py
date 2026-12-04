@@ -32,6 +32,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'navigation_patrol = my_nav_package.navigation_patrol:main',
         ],
     },
 )

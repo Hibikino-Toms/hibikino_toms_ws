@@ -172,11 +172,15 @@ class StageTracker(XYTracker):
                     ids = self.backend.activate()
                     measured = self.backend.read_joints()
                     self.backend_active = True
-                    self.send_command(measured)
-                    self.last_command = list(measured)
                     self.get_logger().info('Backend hold activated: '+str(ids))
                 else:
                     measured = self.backend.read_joints()
+                if self._joint_limit_recovery_tick(measured):
+                    self.diag['reason'] = 'joint_limit_recovery'
+                    return
+                if self.last_command is None:
+                    self.send_command(measured)
+                    self.last_command = list(measured)
                 y_ready = self.y_control.startup(time.monotonic())
                 if not y_ready:
                     self.step_z_tracking(measured, start)
@@ -200,6 +204,9 @@ class StageTracker(XYTracker):
                     self.over_100ms += int(start-self.previous_tick > .1)
                 self.previous_tick = start
                 measured = self.backend.read_joints()
+                if self._joint_limit_recovery_tick(measured):
+                    self.last_tick = start
+                    return
                 actual = self.solver.forward_kinematics(measured)
                 now, ros_now = time.monotonic(), self.get_clock().now().nanoseconds/1e9
                 with self.goal_lock:

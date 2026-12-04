@@ -11,6 +11,19 @@ from collections import Counter, deque
 import numpy as np
 
 
+def selection_roi_ratio(selection, source):
+    """Read the camera-specific rectangle, with the legacy shared ROI as fallback."""
+    key = f"{source}_roi_ratio"
+    if key not in selection and "roi_ratio" in selection:
+        key = "roi_ratio"
+    roi = selection.get(key)
+    if (not isinstance(roi, (list, tuple)) or len(roi) != 4
+            or any(type(value) not in (int, float) for value in roi)
+            or not (0 <= roi[0] < roi[2] <= 1 and 0 <= roi[1] < roi[3] <= 1)):
+        raise ValueError(f"selection.{key} must be normalized left,top,right,bottom")
+    return roi
+
+
 class ClusterObserver:
     def __init__(self, cfg, width, height, *, detection_window_sec=2.0):
         self.cfg, self.width, self.height = cfg, width, height

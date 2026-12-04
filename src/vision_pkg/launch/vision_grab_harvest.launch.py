@@ -8,11 +8,14 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
+    ExecuteProcess,
     OpaqueFunction,
     IncludeLaunchDescription,
+    RegisterEventHandler,
 )
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import FindExecutable, LaunchConfiguration
 
 
 def build(context):
@@ -23,6 +26,12 @@ def build(context):
         raise ValueError(
             "grab hardware requires can_mixed with U2D2 IDs2..5 shared ownership"
         )
+    straight = value("straight_patrol").lower() == "true"
+    if straight:
+        if (value("mode") != "navigation" or value("start_navigation").lower() != "false"
+                or value("auto_start").lower() != "false"):
+            raise ValueError("Straight patrol requires navigation mode, start_navigation:=false and auto_start:=false")
+    from ee_grab_pkg.transport import validate_angle_range
     from vision_pkg.grab.settings import load
 
     unified_path = Path(value("unified_config")).expanduser()
@@ -45,14 +54,25 @@ def build(context):
             return stream.name
 
     mission_source = value("config_file") or materialize("patrol", "grab_patrol")
+    mission = yaml.safe_load(Path(mission_source).read_text())
+    straight_args = {}
+    if straight:
+        from harvest_task_pkg.straight_patrol import resolve_motion_settings
+
+        distance, speed, _, _ = resolve_motion_settings(
+            mission,
+            distance_override=value("straight_distance_m"),
+            speed_override=value("straight_speed_m_s"),
+        )
+        straight_args = dict(straight_distance_m=str(distance), straight_speed_m_s=str(speed))
+
     tracking_source = value("tracking_config") or materialize("tracking", "grab_tracking")
     harvest_source = value("grab_config") or materialize("harvest", "grab_harvest")
     ee_source = value("grab_ee_config") or materialize("ee", "grab_ee")
 
     grab_cfg, _ = load(harvest_source)
-    mission = yaml.safe_load(Path(mission_source).read_text())
     if value("synthetic_camera").lower() == "true":
-        mission["simulation"]["targets_camera_m"] = [
+        mission.setdefault("simulation", {})["targets_camera_m"] = [
             grab_cfg["simulation_target_camera_m"]
         ]
     mission.setdefault("scout_camera", {})["enabled"] = (
@@ -75,6 +95,12 @@ def build(context):
     limits = unified["software_limits"]
     joint_limits = limits.get("joint_limits_deg", {})
     servo_limits = limits.get("dynamixel_limits_deg", {})
+    command_margin = float(limits.get("joint_command_margin_deg", 2.0))
+    recovery_allowance = float(limits.get("joint_recovery_allowance_deg", 2.0))
+    if not math.isfinite(command_margin) or not 0.0 <= command_margin <= 5.0:
+        raise ValueError("software_limits.joint_command_margin_deg must be within 0..5 degrees")
+    if not math.isfinite(recovery_allowance) or not 0.0 <= recovery_allowance <= 5.0:
+        raise ValueError("software_limits.joint_recovery_allowance_deg must be between 0 and 5 degrees")
     if (not all(name in joint_limits for name in ("q1", "q2", "q3"))
             or not all(all(k in joint_limits[name] for k in ("min_deg", "max_deg"))
                        for name in ("q1", "q2", "q3"))
@@ -82,18 +108,25 @@ def build(context):
             or not all(all(k in servo_limits[f"id{i}"] for k in ("min_deg", "max_deg"))
                        for i in (2, 3, 4))):
         raise ValueError("software_limits must define q1-q3 and Dynamixel IDs 2-4 intervals")
-    for interval in [joint_limits[name] for name in ("q1", "q2", "q3")] + [
-        servo_limits[f"id{i}"] for i in (2, 3, 4)
-    ]:
-        low, high = float(interval["min_deg"]), float(interval["max_deg"])
+    ee_ranges = {
+        i: validate_angle_range(i, [servo_limits[f"id{i}"][k] for k in ("min_deg", "max_deg")])
+        for i in (2, 3, 4)
+    }
+    command_joint_limits = []
+    for name in ("q1", "q2", "q3"):
+        low = float(joint_limits[name]["min_deg"])
+        high = float(joint_limits[name]["max_deg"])
         if not math.isfinite(low) or not math.isfinite(high) or low >= high:
-            raise ValueError("software_limits angles must be finite increasing intervals")
+            raise ValueError("software_limits joint angles must be finite increasing intervals")
+        if high - low <= 2.0 * command_margin:
+            raise ValueError(f"{name} range is too narrow for the configured command margin")
+        command_joint_limits.append([low + command_margin, high - command_margin])
     # ID03 closes toward larger angles and ID04 toward smaller angles. Derive
     # grasp endpoints from the same authoritative limits used by ee_grab.
     harvest_effective_cfg = yaml.safe_load(Path(harvest_source).read_text())
     harvest_effective_cfg["grasp_close_degrees"] = [
-        float(servo_limits["id3"]["max_deg"]),
-        float(servo_limits["id4"]["min_deg"]),
+        ee_ranges[3][1],
+        ee_ranges[4][0],
     ]
     with tempfile.NamedTemporaryFile(
         "w", suffix="_grab_harvest_effective.yaml", delete=False
@@ -105,9 +138,11 @@ def build(context):
         [joint_limits[name]["min_deg"], joint_limits[name]["max_deg"]]
         for name in ("q1", "q2", "q3")
     ]
-    for motor_id in (2, 3, 4):
-        interval = servo_limits[f"id{motor_id}"]
-        low, high = interval["min_deg"], interval["max_deg"]
+    robot["joint_command_limits_deg"] = command_joint_limits
+    robot["joint_command_margin_deg"] = command_margin
+    robot["joint_recovery_allowance_deg"] = recovery_allowance
+    robot["can_mixed_backend"]["joint_recovery_allowance_deg"] = recovery_allowance
+    for motor_id, (low, high) in ee_ranges.items():
         robot["dxl_params"][f"DXL_{motor_id}_MIN_DEG"] = low
         robot["dxl_params"][f"DXL_{motor_id}_MAX_DEG"] = high
     q3 = robot["can_mixed_backend"]["q3"]
@@ -146,9 +181,8 @@ def build(context):
     ]
     robot["dxl_params"]["DXL_IDs"] = [5]
     ee_config = yaml.safe_load(Path(ee_source).read_text())
-    ee_config["roll_limits_deg"] = [servo_limits["id2"]["min_deg"], servo_limits["id2"]["max_deg"]]
-    ee_config["right_limits_deg"] = [servo_limits["id3"]["min_deg"], servo_limits["id3"]["max_deg"]]
-    ee_config["left_limits_deg"] = [servo_limits["id4"]["min_deg"], servo_limits["id4"]["max_deg"]]
+    for motor_id, axis in enumerate(("roll", "right", "left"), start=2):
+        ee_config[f"{axis}_limits_deg"] = list(ee_ranges[motor_id])
     robot["dxl_params"]["grab_socket"] = ee_config["socket"]
     with tempfile.NamedTemporaryFile(
         "w", suffix="_grab_ee.yaml", delete=False
@@ -185,6 +219,7 @@ def build(context):
             "start_lidar",
             "start_navigation",
             "start_rviz",
+            "straight_patrol",
         )
     }
     args.update(
@@ -194,11 +229,30 @@ def build(context):
         hook_observation_enabled="false",
         grab_config=harvest_source,
         grab_ee_config=ee_effective,
+        **straight_args,
     )
+    patrol = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(parent)), launch_arguments=args.items()
+    )
+    if value("backend") == "sim" or value("reset_y_fault_on_startup").lower() != "true":
+        return [patrol]
+
+    reset_y = ExecuteProcess(
+        cmd=[FindExecutable(name="ros2"), "run", "y_axis_controller_pkg",
+             "y_axis_startup_reset", effective],
+        output="screen",
+    )
+
+    def start_patrol_after_reset(event, launch_context):
+        if launch_context.is_shutdown:
+            return []
+        if event.returncode != 0:
+            raise RuntimeError("Y startup reset failed; see the Pico diagnostic above")
+        return [patrol]
+
     return [
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(parent)), launch_arguments=args.items()
-        )
+        RegisterEventHandler(OnProcessExit(target_action=reset_y, on_exit=start_patrol_after_reset)),
+        reset_y,
     ]
 
 
@@ -212,11 +266,15 @@ def generate_launch_description():
         record_video="false",
         video_output="",
         auto_start="false",
+        reset_y_fault_on_startup="false",
         d435_scout_enabled="true",
         start_crawler="false",
         start_lidar="false",
         start_navigation="false",
         start_rviz="false",
+        straight_patrol="false",
+        straight_distance_m="",
+        straight_speed_m_s="",
         unified_config=str(vision / "config/vision_grab_harvest.yaml"),
         tracking_config="",
         config_file="",

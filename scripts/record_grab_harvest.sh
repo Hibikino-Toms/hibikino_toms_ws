@@ -3,16 +3,53 @@ set -o pipefail
 
 workspace_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 records_dir="$workspace_root/records"
-mkdir -p "$records_dir"
 record_video=false
+rgbd_topics=()
+motion_topics=()
+motion_defaults=()
+motion_args=()
+move_mode=""
 launch_args=()
 for arg in "$@"; do
   if [[ "$arg" == "--record-video" ]]; then
     record_video=true
+  elif [[ "$arg" == "--record-rgbd" ]]; then
+    rgbd_topics=(
+      /harvest_hook/input/rgb
+      /harvest_hook/input/depth
+      /harvest_hook/input/camera_info
+      /harvest_hook/input/detections
+    )
+  elif [[ "$arg" == "--straight" || "$arg" == "--nav2" ]]; then
+    if [[ -n "$move_mode" && "$move_mode" != "$arg" ]]; then
+      printf 'Choose either --straight or --nav2.\n' >&2
+      exit 2
+    fi
+    move_mode="$arg"
+  elif [[ "$arg" == "--help" || "$arg" == "-h" ]]; then
+    printf '%s\n' "Usage: $0 [--straight|--nav2] [--record-video] [--record-rgbd] [launch arguments]" \
+      '  --straight  Use odometry-based out-and-back patrol. Waits for /patrol/start.' \
+      '              Reads patrol.navigation.straight_patrol in vision_grab_harvest.yaml.' \
+      '              Override with straight_distance_m:=5.0 straight_speed_m_s:=0.158.' \
+      '  --nav2      Use Nav2 patrol with the configured map and waypoints.' \
+      '  With neither option, the default launch mode is stationary.'
+    exit 0
   else
     launch_args+=("$arg")
   fi
 done
+case "$move_mode" in
+  --straight)
+    motion_defaults=(start_crawler:=true start_lidar:=true)
+    motion_args=(mode:=navigation straight_patrol:=true start_navigation:=false auto_start:=false)
+    motion_topics=(/odom /livox/imu /cmd_vel_cr /patrol/navigation_event)
+    ;;
+  --nav2)
+    motion_defaults=(start_crawler:=true start_lidar:=true start_rviz:=true)
+    motion_args=(mode:=navigation straight_patrol:=false start_navigation:=true)
+    ;;
+esac
+mkdir -p "$records_dir"
 timestamp="$(date +%Y%m%d_%H%M%S)"
 log_file="$records_dir/grab_harvest_${timestamp}.log"
 bag_dir="$records_dir/grab_harvest_${timestamp}_bag"
@@ -83,6 +120,9 @@ fi
 
 printf 'Saving launch output to %s\n' "$log_file"
 printf 'Saving ROS bag to %s\n' "$bag_dir"
+if [[ ${#rgbd_topics[@]} -gt 0 ]]; then
+  printf 'Including D405 RGB, depth, camera info and detection masks in the bag\n'
+fi
 printf 'Saving Jetson resource metrics to %s\n' "$tegrastats_log"
 printf 'Saving tracker/Y diagnostics to %s and %s\n' "$tracker_diag_file" "$y_diag_file"
 if [[ "$record_video" == true ]]; then
@@ -139,7 +179,8 @@ ros2 bag record -o "$bag_dir" \
   /vision/servo_diagnostics \
   /tf \
   /tf_static \
-  /rosout >"$bag_log" 2>&1 &
+  /rosout \
+  "${rgbd_topics[@]}" "${motion_topics[@]}" >"$bag_log" 2>&1 &
 bag_pid=$!
 
 # Readable copies complement the bag: Y state contains the requested goal and
@@ -167,7 +208,8 @@ ros2 launch vision_pkg vision_grab_harvest.launch.py \
   backend:=can_mixed \
   synthetic_camera:=false \
   auto_start:=false \
+  reset_y_fault_on_startup:=true \
   show_window:=true \
-  "${launch_args[@]}" 2>&1 | tee "$log_file"
+  "${motion_defaults[@]}" "${launch_args[@]}" "${motion_args[@]}" 2>&1 | tee "$log_file"
 launch_status=$?
 exit "$launch_status"

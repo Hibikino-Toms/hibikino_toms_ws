@@ -1,5 +1,6 @@
 """Offline allocation, real FK, concurrent motion and stop semantics."""
 from pathlib import Path
+from types import SimpleNamespace
 import math
 import numpy as np
 import pytest
@@ -30,6 +31,54 @@ def test_y_stop_fence_device_clock_wrap():
     old=dict(received=10.,device_stamp_ms=2**32-20,phase=0,direction=0,reason='STOP_REQUESTED')
     fence=YStopFence(old,10.1,.2)
     assert fence.ready(dict(old,received=10.5,device_stamp_ms=400),10.5)
+
+
+@pytest.mark.parametrize("stopped_pulses", [855, 866])
+def test_grab_y_waits_for_stop_before_finishing_or_retrying(stopped_pulses):
+    from arm_controller_pkg.arm_controller_grab_tracker import GrabTracker
+
+    cfg = validate_config(CFG["y_stage_tracking"])
+    sent = []
+    stage = YStageCoordinator(SimpleNamespace(configured=True, send=sent.append), cfg, False)
+    stage.phase = "READY"
+    node = SimpleNamespace(
+        y_control=stage, grab_y_stop_fence=None, grab_y_motion_active=True,
+        grab_y=531 * cfg["m_per_pulse"], _hold_arm_only=lambda *_: None,
+    )
+    target = 852 * cfg["m_per_pulse"]
+    tolerance = max(cfg["tolerance_pulses"], cfg["brake_pulses"]) * cfg["m_per_pulse"]
+
+    def tick(stamp, pulses, phase, reason):
+        stage.state = dict(
+            enabled=True, homed=True, fault="NONE", phase=phase,
+            direction=int(phase == 1), reason=reason, received=stamp,
+            device_stamp_ms=round(stamp * 1000),
+        )
+        return GrabTracker._grab_y_pending(
+            node, target, pulses * cfg["m_per_pulse"], tolerance, [0.0] * 3, stamp,
+        )
+
+    assert tick(10.0, 531, 0, "STOP_REQUESTED")
+    assert tick(10.1, 836, 1, "POSITION_TRACKING")
+    assert sent[-1].endswith(",852")
+    sent.clear()
+    assert tick(10.2, 853, 4, "TARGET_STOP_COMMAND")
+    assert tick(10.3, stopped_pulses, 4, "TARGET_STOP_COMMAND")
+    assert not sent
+    assert tick(10.5, stopped_pulses, 0, "TARGET_STOP_COMMAND")
+    assert tick(10.6, stopped_pulses, 4, "STOP_REQUESTED")
+    assert tick(10.7, stopped_pulses, 0, "STOP_REQUESTED")
+    assert sent == ["YSTOP"]
+    still_pending = tick(10.9, stopped_pulses, 0, "STOP_REQUESTED")
+    if stopped_pulses == 855:
+        assert not still_pending
+        assert not node.grab_y_motion_active
+        assert node.grab_y == pytest.approx(855 * cfg["m_per_pulse"])
+        assert not tick(11.0, 855, 0, "STOP_REQUESTED")
+        assert sent == ["YSTOP"]
+    else:
+        assert still_pending
+        assert len(sent) == 2 and sent[-1].startswith("YGOAL,")
 
 
 def test_sim_y_home_rejects_stop_settling_like_real_pico():

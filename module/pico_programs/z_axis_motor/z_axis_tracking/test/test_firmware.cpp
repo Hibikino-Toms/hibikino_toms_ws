@@ -4,8 +4,10 @@
 #include "../z_axis_tracking.ino"
 
 void reset() {
-  phase=IDLE;positionSteps=targetSteps=homeTravel=0;
+  phase=IDLE;positionSteps=targetSteps=homeTravel=downTravel=0;
   commandId=lastHost=lastStatus=motionStart=lastStepUs=lastRampUs=0;
+  confirmStarted=limitChangedAt=0;limitPressed=false;
+  limitEventHead=limitEventCount=0;
   maxSpeed=10;speed=0;homed=false;powered=true;modern=false;legacyReply=0;
   fault="NONE";lineLength=0;lineOverflow=false;clockMs=0;
   downSteps=upSteps=0;tripAtStep=-1;
@@ -16,6 +18,11 @@ void tick(unsigned ms=1, bool heartbeat=true) {
   clockMs+=ms;
   if(heartbeat && modern && clockMs-lastHost>=100)parse("ZINFO");
   loop();
+}
+void command(const char *line) {
+  for (; *line; ++line) Serial.input.push_back(*line);
+  Serial.input.push_back('\n');
+  tick();
 }
 void run(unsigned milliseconds, bool heartbeat=true) {
   const auto end=clockMs+milliseconds;
@@ -48,6 +55,53 @@ int main() {
   assert(homed && phase==IDLE && positionSteps==1000 && upSteps==1000 && downSteps==10);
   assert(faultIs("NONE") && levels[AWO]==LOW);
   assert(Serial.output.str().find("ZTRACK_V1,STATE,1000,1,0,1,0,1,NONE")!=std::string::npos);
+  assert(Serial.output.str().find(",HOME_SEEK,1,10,0,EDGE\n")!=std::string::npos);
+  assert(Serial.output.str().find(",HOME_BACKOFF,1,10,0,PRESS_STABLE\n")!=std::string::npos);
+  assert(Serial.output.str().find(",HOME_CONFIRM_RELEASE,0,10,1000,RELEASE_STABLE\n")!=std::string::npos);
+
+  // Press during seek, then bounce. Hold position through all unstable samples.
+  reset();calibrated(243);command("ZHOME,23,40");
+  run(200);
+  auto downAtPress=downSteps;
+  levels[LIMIT_PIN]=LOW;
+  const auto readsBefore=gpioReads[LIMIT_PIN];
+  command("ZINFO");
+  assert(gpioReads[LIMIT_PIN]==readsBefore+1);
+  assert(phase==HOME_CONFIRM_PRESS && !homed && positionSteps==243*STEPS_PER_MM);
+  run(5);
+  levels[LIMIT_PIN]=HIGH;tick();
+  run(5);
+  levels[LIMIT_PIN]=LOW;tick();
+  run(LIMIT_STABLE_MS-1);
+  assert(phase==HOME_CONFIRM_PRESS && downSteps==downAtPress && upSteps==0);
+  tick();assert(phase==HOME_BACKOFF && !homed);
+  run(5000);
+  assert(phase==IDLE && !homed && faultIs("LIMIT_DID_NOT_RELEASE"));
+  assert(downSteps==downAtPress && upSteps==HOME_BACKOFF_STEPS);
+
+  // A disappearing press times out at rest, without restarting the descent.
+  reset();calibrated();command("ZHOME,23,40");run(200);
+  downAtPress=downSteps;
+  levels[LIMIT_PIN]=LOW;tick();
+  levels[LIMIT_PIN]=HIGH;tick();
+  run(LIMIT_CONFIRM_TIMEOUT_MS);
+  assert(!moving() && !homed && faultIs("LIMIT_PRESS_UNCONFIRMED"));
+  assert(downSteps==downAtPress && upSteps==0 && levels[AWO]==LOW);
+  assert(Serial.output.str().find(",LIMIT_PRESS_UNCONFIRMED\n")!=std::string::npos);
+
+  // When clearance arrives at the end of backoff, wait for stable release.
+  reset();parse("ZHOME,24,40");levels[LIMIT_PIN]=LOW;
+  for(int i=0;i<5000 && phase!=HOME_CONFIRM_RELEASE;++i)tick();
+  assert(phase==HOME_CONFIRM_RELEASE && !homed && upSteps==HOME_BACKOFF_STEPS);
+  levels[LIMIT_PIN]=HIGH;tick();run(LIMIT_STABLE_MS-1);
+  assert(phase==HOME_CONFIRM_RELEASE && !homed);
+  tick();assert(phase==IDLE && homed && faultIs("NONE"));
+
+  // A stop during confirmation cancels homing even if the switch stays pressed.
+  reset();parse("ZHOME,24,40");levels[LIMIT_PIN]=LOW;tick();
+  assert(phase==HOME_CONFIRM_PRESS);
+  command("ZSTOP");run(LIMIT_CONFIRM_TIMEOUT_MS);
+  assert(!moving() && !homed && upSteps==0 && levels[AWO]==LOW);
 
   reset();calibrated();parse("ZMOVE,1,245,10");run(200);
   assert(moving() && upSteps>0 && positionSteps<245*200);
@@ -65,12 +119,14 @@ int main() {
   reset();calibrated();parse("ZMOVE,1,210,10");Serial.connected=false;tick();
   assert(!moving() && faultIs("USB_LOST"));
 
-  reset();calibrated();levels[LIMIT_PIN]=LOW;parse("ZMOVE,1,210,10");
+  reset();calibrated();levels[LIMIT_PIN]=LOW;command("ZMOVE,1,210,10");
   assert(!moving() && downSteps==0);
   parse("ZMOVE,2,230,10");tick();assert(moving()); // Away from switch allowed.
   reset();calibrated();parse("ZMOVE,1,210,10");run(100);levels[LIMIT_PIN]=LOW;
   auto downBefore=downSteps;tick();assert(!moving() && downSteps==downBefore && faultIs("LIMIT_ACTIVE"));
-  reset();levels[LIMIT_PIN]=LOW;parse("ZINFO");parse("ZHOME,1");run(5000);
+  run(100);assert(upSteps==0 && levels[AWO]==LOW);
+  assert(Serial.output.str().find(",LIMIT_ACTIVE\n")!=std::string::npos);
+  reset();levels[LIMIT_PIN]=LOW;command("ZINFO");command("ZHOME,1");run(5000);
   assert(!moving() && !homed && faultIs("LIMIT_STUCK_OR_WIRE_FAULT") && upSteps==400);
   reset();parse("ZINFO");parse("ZHOME,1");clockMs=HOME_TIMEOUT_MS+1;parse("ZINFO");loop();
   assert(!moving() && !homed && faultIs("MOTION_TIMEOUT"));
