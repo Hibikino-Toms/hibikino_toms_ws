@@ -47,6 +47,7 @@ def test_no_arrival_no_ready_and_bounded_timeout():
 
 @pytest.mark.parametrize(("initial_deg", "target_deg"), [
     ([16.49, 128.01, -28.44], [16.49, 126.0, -28.44]),
+    ([16.49, 134.47, -28.44], [16.49, 126.0, -28.44]),
     ([1.99, -103.01, -28.44], [4.0, -101.0, -28.44]),
 ])
 def test_joint_limit_recovery_settles_inside_boundary(initial_deg, target_deg):

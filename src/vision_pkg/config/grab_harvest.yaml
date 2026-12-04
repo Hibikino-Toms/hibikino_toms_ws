@@ -8,12 +8,14 @@ reobserve_surface_to_centre_m: 0.020
 # Planning and movement phase deadlines. Communication leases remain active.
 phase_timeout_sec: 180.0
 retreat_timeout_sec: 360.0
-entry_reobserve_timeout_sec: 30.0
+entry_reobserve_timeout_sec: 3.0
 entry_result_valid_sec: 15.0
 # After bilateral grasp, pull 50mm opposite the entry direction in one
 # endpoint move, then return directly to the saved entry-start pose.
 retreat_initial_pull_m: 0.050
 retreat_distance_m: 0.050  # First pull: 50mm opposite the measured entry direction.
+grasp_twist_deg: 30.0
+grasp_twist_before_pull_deg: 10.0
 retreat_q1_distance_m: 0.100  # Then arm-only toward Q1; shorten to reachable maximum.
 grasp_no_contact_retries: 4  # Initial grasp plus four retries = five consecutive attempts.
 grasp_retry_step_m: 0.010  # 10mm toward truss centre; vertically upward when within 50mm.

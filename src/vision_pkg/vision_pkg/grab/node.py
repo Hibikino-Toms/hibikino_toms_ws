@@ -170,6 +170,7 @@ class GrabHarvest(Node):
         self.entry_pending = False
         self.entry_stop_stamp = None
         self.entry_z_verified = False
+        self.entry_staging = None
         self.entry_legs = []
         self.reset_entry_visibility()
         self.entry_count_truss = 0
@@ -604,11 +605,15 @@ class GrabHarvest(Node):
                 self.defer_current_fruit(result["reason"])
                 self.change("SETTLE", "reobserve the nearest remaining fruit")
                 return
-            if result.get("centre_world") is not None:
+            shape_anchor = result.get("shape_reobserve_world")
+            if shape_anchor is not None:
+                self.selected_world = shape_anchor
+                self.fruit_reference = None
+            elif result.get("centre_world") is not None:
                 self.selected_world = result["centre_world"]
             elif result.get("reobserve_world") is not None:
                 self.selected_world = result["reobserve_world"]
-            self.reobserve(result["reason"])
+            self.reobserve(result["reason"], shape_retry=shape_anchor is not None)
             return
         self.plan = result["plan"]
         self.selected = result["fruit_index"]
@@ -643,10 +648,28 @@ class GrabHarvest(Node):
             z_m=float(tracker["z_m"]),
         )
         self.retreat_pull_result = None
-        self.sweep_job = self.submit(
-            "deploy", self.planning_frame(), tracker["joints"], tracker["y_m"],
-            tracker["z_m"], self.ee["degrees"], self.plan["degrees"], self.fruit_reference,
-        )
+        self.entry_staging = None
+        if self.cfg.get("parallel_entry_staging_m", 0.0) > 0.0 and not self.ee["enabled"]:
+            self.ee_move("enable")
+            self.change("ENABLING", "hold measured EE position before staging")
+        else:
+            self.plan_opening()
+
+    def plan_opening(self):
+        tracker = self.control["tracker"]
+        frame = self.planning_frame()
+        self.entry_staging_ee = list(self.ee["degrees"])
+        self.staging_capture_stamp = frame.stamp
+        if self.cfg.get("parallel_entry_staging_m", 0.0) > 0.0:
+            self.sweep_job = self.submit(
+                "entry_staging", frame, tracker["joints"], tracker["y_m"],
+                tracker["z_m"], self.entry_staging_ee, self.plan,
+            )
+        else:
+            self.sweep_job = self.submit(
+                "deploy", frame, tracker["joints"], tracker["y_m"],
+                tracker["z_m"], self.entry_staging_ee, self.plan["degrees"], self.fruit_reference,
+            )
         self.sweep_token = self.session_token
         self.change("OPEN_PLANNING", "certify opening and roll deployment")
 
@@ -656,7 +679,45 @@ class GrabHarvest(Node):
             self.change("ENABLING", "hold measured EE position before opening")
         else:
             self.ee_move("move", self.plan["degrees"])
-            self.change("OPENING", f"open to {self.plan['gap_m'] * 1000.0:.1f} mm")
+            tracker = self.control["tracker"]
+            if (self.entry_staging is not None
+                    and -0.05 <= self.get_clock().now().nanoseconds / 1e9 - self.staging_capture_stamp
+                    <= self.cfg["maximum_observation_age_sec"]
+                    and tracker.get("stopped")
+                    and self.entry_start_matches(self.entry_start, tracker)
+                    and np.allclose(self.ee["degrees"], self.entry_staging_ee,
+                                    atol=self.ee_arrival_deg, rtol=0)):
+                self.start_planned_entry(self.entry_staging)
+            else:
+                self.change("OPENING", f"open to {self.plan['gap_m'] * 1000.0:.1f} mm")
+
+    def start_planned_entry(self, staging=None):
+        if self.entry_count_truss >= self.cfg["maximum_entries_per_truss"]:
+            self.begin_exhausted_reset(
+                "per-truss entry limit reached (%d)" % self.entry_count_truss
+            )
+            return
+        self.entry_count_truss += 1
+        self.index = 0
+        self.clear_entry_preview()
+        self.reset_entry_visibility()
+        self.entry_pending = False
+        self.last_adapt_stamp = None
+        self.entry_stop_stamp = None
+        self.entry_z_verified = False
+        self.entry_legs.clear()
+        if staging is None:
+            self.start_entry_z_stage()
+            reason = "XY held while Z moves to staging height"
+        else:
+            self.arm_move(staging, purpose="entry_staging")
+            reason = (
+                f"parallel staging Z={staging['z_m'] * 1000:.1f}mm "
+                f"Y={staging.get('y_m', self.entry_start['y_m']) * 1000:.1f}mm "
+                f"q_deg={np.degrees(staging['joints']).round(1).tolist()} "
+                f"ee_deg={self.plan['degrees']}"
+            )
+        self.change("ENTERING", f"entry {self.entry_count_truss}/{self.cfg['maximum_entries_per_truss']}: {reason}")
 
     def begin_exhausted_reset(self, reason):
         """Reset the gripper before asking the supervisor to home and resume."""
@@ -752,11 +813,71 @@ class GrabHarvest(Node):
         self.route = [self.pull_waypoint]
         self.index = 0
         self.arm_move(self.route[0])
+        twist = self.retreat_motion.get("twist") if self.retreat_motion else None
         self.change(
             "RETREATING",
-            "bilateral load detected; reverse entry by one endpoint" if confirmed
+            "grasp twist complete; reverse entry by one endpoint" if twist and twist["reached"]
+            else "twisting during reverse-entry pull" if twist
+            else "bilateral load detected; reverse entry by one endpoint" if confirmed
             else "retry budget exhausted; continue retreat with grasp unconfirmed",
         )
+
+    def start_grasp_twist(self):
+        requested = self.cfg["grasp_twist_deg"]
+        if requested == 0.0:
+            self.start_grasp_retreat(True)
+            return
+        if not self.arm_done():
+            return
+        limits = self.ee.get("roll_limits_deg")
+        if (not isinstance(limits, list) or len(limits) != 2
+                or not np.isfinite(limits).all() or limits[0] >= limits[1]):
+            raise ValueError("EE roll limits unavailable for grasp twist")
+        start = float(self.ee["degrees"][0])
+        target = start + requested
+        if not limits[0] <= target <= limits[1]:
+            candidates = [float(np.clip(start + offset, *limits)) for offset in (requested, -requested)]
+            target = max(candidates, key=lambda angle: abs(angle - start))
+        if abs(target - start) <= self.ee_arrival_deg:
+            self.get_logger().warning("grasp twist skipped: insufficient roll travel")
+            self.start_grasp_retreat(True)
+            return
+        # Refresh the existing grasp lease with only a new roll target.
+        # A new token would discard the measured contact/hold angles.
+        self.ee_command["degrees"] = [target, *self.ee_command["degrees"][1:]]
+        self.retreat_motion["twist"] = dict(
+            start_deg=start, target_deg=target, measured_deg=start,
+            pull_start_deg=None, reached=False,
+        )
+        self.change("TWISTING", f"hold fingers and roll from {start:.1f} to {target:.1f} deg")
+
+    def update_grasp_twist(self):
+        twist = self.retreat_motion.get("twist") if self.retreat_motion else None
+        if twist is None:
+            return True
+        if (self.ee is None or self.ee.get("degrees") is None
+                or not self.ee.get("measurement_valid", True)
+                or time.monotonic() - self.ee_received >= 0.5
+                or self.ee.get("token") != self.ee_command["token"]):
+            raise ValueError("grasp twist requires fresh EE position")
+        twist["measured_deg"] = float(self.ee["degrees"][0])
+        roll_arrived = abs(twist["measured_deg"] - twist["target_deg"]) <= self.ee_arrival_deg
+        reached = roll_arrived and self.ee_done()
+        if reached:
+            if not twist["reached"]:
+                self.get_logger().info(f"Grasp twist roll reached {twist['measured_deg']:.1f} deg")
+            twist["reached"] = True
+        return reached
+
+    def advance_grasp_twist(self):
+        reached = self.update_grasp_twist()
+        twist = self.retreat_motion["twist"]
+        direction = math.copysign(1.0, twist["target_deg"] - twist["start_deg"])
+        progress = direction * (twist["measured_deg"] - twist["start_deg"])
+        lead = self.cfg["grasp_twist_before_pull_deg"]
+        if (reached or (lead is not None and progress >= lead)) and self.arm_done():
+            twist["pull_start_deg"] = twist["measured_deg"]
+            self.start_grasp_retreat(True)
 
     def begin_grasp_retry(self):
         waypoint, direction = self.retry_waypoint()
@@ -776,10 +897,11 @@ class GrabHarvest(Node):
                self.cfg["grasp_no_contact_retries"]),
         )
 
-    def reobserve(self, reason):
+    def reobserve(self, reason, *, shape_retry=False):
         angles = [angle for angle in self.cfg["reobserve_angles_deg"]
                   if angle not in self.view_angles_tried]
-        if (not angles or len(self.view_angles_tried) >= self.cfg["maximum_reobservations"]
+        limit = max(self.cfg["maximum_reobservations"], int(shape_retry))
+        if (not angles or len(self.view_angles_tried) >= limit
                 or self.control is None):
             self.begin_view_search_return(
                 "no feasible entry after %d alternate views; %s"
@@ -792,7 +914,14 @@ class GrabHarvest(Node):
                 "no registered fruit centre for alternate-view search; " + reason
             )
             return
-        self.get_logger().info("near-harvest reobservation requested: " + reason)
+        if shape_retry and (self.ee is None or self.ee.get("degrees") is None
+                            or time.monotonic() - self.ee_received > 0.5):
+            self.begin_view_search_return(reason + "; fresh EE pose required to check alternate view")
+            return
+        self.get_logger().info(
+            ("ripe fruit geometry rejected; change view before deciding entry: " if shape_retry
+             else "near-harvest reobservation requested: ") + reason
+        )
         self.observation_tracker = tracker
         self.sweep_job = self.submit(
             "orbit", self.planning_frame(), tracker["joints"], tracker["y_m"],
@@ -971,11 +1100,13 @@ class GrabHarvest(Node):
                 continue
             x0, y0 = max(0, u - 8), max(0, v - 8)
             ys, xs = np.nonzero(mask[y0:v+9, x0:u+9])
-            if not np.any((xs + x0 - u)**2 + (ys + y0 - v)**2 <= 64):
+            support = (xs + x0 - u)**2 + (ys + y0 - v)**2 <= 64
+            if not np.any(support):
                 continue
             if self.frame.depth is not None:
-                measured = float(self.frame.depth[v, u])
-                if not math.isfinite(measured) or measured <= 0 or abs(measured - local[2]) > depth_gate:
+                depth = self.frame.depth[ys[support] + y0, xs[support] + x0]
+                valid = np.isfinite(depth) & (depth > 0.06) & (depth < 0.6)
+                if valid.sum() < 8 or abs(float(np.median(depth[valid])) - local[2]) > depth_gate:
                     continue
             return True
         return False
@@ -1012,13 +1143,14 @@ class GrabHarvest(Node):
 
     def advance_entry(self, now):
         tracker = self.control["tracker"]
-        z_stage = self.arm_command["purpose"] == "entry_z"
+        parallel_stage = self.arm_command["purpose"] == "entry_staging"
+        z_stage = self.arm_command["purpose"] == "entry_z" or parallel_stage
         pausing = self.arm_command.get("pause", False)
         progress = self.path_progress()
         if progress is not None:
             self.index = self.entry_path_offset + progress
         done = self.arm_done() and (not pausing or self.motion["phase"] == "XY_PAUSED")
-        if (z_stage or pausing) and not done:
+        if ((z_stage or pausing) and not done) or (parallel_stage and not self.ee_done()):
             return
         recheck = z_stage or pausing
         if self.entry_using_saved_route and not recheck:
@@ -1029,8 +1161,13 @@ class GrabHarvest(Node):
             self.entry_pending = True
             self.entry_wait_started = now
             self.entry_stop_stamp = float(self.motion["stamp"])
+            self.entry_no_match_since = None
             if z_stage:
-                self.get_logger().info("Z stopped; wait for a newer RGB-D frame to check XY entry")
+                if parallel_stage:
+                    self.entry_stop_stamp = max(
+                        self.entry_stop_stamp, self.ee.get("measurement_stamp") or self.ee["stamp"],
+                    )
+                self.get_logger().info("Staging stopped; wait for a newer RGB-D frame to check XY entry")
             elif pausing and (progress or self.motion["waypoint_fraction"] > 1e-5):
                 self.entry_legs.append((self.arm_command["joint_path"],
                                         [progress, self.motion["waypoint_fraction"]],
@@ -1043,6 +1180,20 @@ class GrabHarvest(Node):
             origin = self.entry_job_origin
             self.entry_job = None
             self.entry_job_origin = None
+            observation = self._entry_association_event
+            if pausing and origin["token"] == self.arm_command["token"] and observation:
+                capture = observation["capture_stamp"]
+                if capture > self.entry_stop_stamp:
+                    if result is None:
+                        if self.entry_no_match_since is None:
+                            self.entry_no_match_since = capture
+                        elif capture - self.entry_no_match_since >= self.cfg["entry_confirmed_loss_sec"]:
+                            self.begin_entry_replan_return(
+                                self.selected_world, "same fruit could not be confirmed after XY stop",
+                            )
+                            return
+                    else:
+                        self.entry_no_match_since = None
             same_job = result is not None and origin["token"] == self.arm_command["token"]
             current = same_job and self.entry_observation_current(result, now)
             if same_job and not recheck and (
@@ -1156,7 +1307,7 @@ class GrabHarvest(Node):
             )
 
         if (self.entry_pending and now - self.entry_wait_started
-                > self.cfg.get("entry_reobserve_timeout_sec", 8.0)):
+                > self.cfg.get("entry_reobserve_timeout_sec", 3.0)):
             status = self.entry_status or "no fresh unambiguous fruit observation"
             self.begin_entry_replan_return(self.selected_world, status)
 
@@ -1294,6 +1445,10 @@ class GrabHarvest(Node):
         else:
             self.retrace_home_sent = True
             tracker = self.control["tracker"]
+            y_moved = abs(tracker["y_m"] - self.entry_start["y_m"]) > 0.002
+            if y_moved:
+                self.arm_move(self.entry_start, purpose="restore")
+                return
             if (np.max(np.abs(np.asarray(tracker["joints"]) - self.entry_start["joints"])) > 0.002
                     or abs(tracker["z_m"] - self.entry_start["z_m"]) > 0.002):
                 self.arm_move(dict(joints=self.entry_start["joints"], z_m=self.entry_start["z_m"]),
@@ -1495,7 +1650,7 @@ class GrabHarvest(Node):
                     and self.sweep_job is not None
                     and self.sweep_job.done()
                 ):
-                    self._timed("sweep_result", self.worker_result, self.sweep_job)
+                    staging = self._timed("sweep_result", self.worker_result, self.sweep_job)
                     self._timing_steps["sweep_wall_ms"] = (
                         0.0 if self._async_job_started is None else
                         (time.monotonic() - self._async_job_started) * 1000.0
@@ -1504,10 +1659,13 @@ class GrabHarvest(Node):
                     self._async_job_started = None
                     self._async_job_kind = None
                     if self.sweep_token == self.session_token:
+                        self.entry_staging = staging if isinstance(staging, dict) else None
                         self.begin_opening()
                 elif self.phase == "ENABLING" and self.ee_done():
-                    self.ee_move("move", self.plan["degrees"])
-                    self.change("OPENING", "measured opening")
+                    if self.cfg.get("parallel_entry_staging_m", 0.0) > 0.0:
+                        self.plan_opening()
+                    else:
+                        self.begin_opening()
                 elif self.phase == "EXHAUSTED_ENABLING" and self.ee_done():
                     self.ee_move("move", self.cfg["initial_ee_degrees"])
                     self.change("EXHAUSTED_RESETTING_EE", "EE hold enabled; reset to initial angles")
@@ -1527,27 +1685,9 @@ class GrabHarvest(Node):
                     self.change("ENTERING", "entry opening and roll reached; confirm fresh fruit observation")
                     self.entry_wait_started = now
                     self.entry_stop_stamp = stamp
+                    self.entry_no_match_since = None
                 elif self.phase == "OPENING" and self.ee_done():
-                    if self.entry_count_truss >= self.cfg["maximum_entries_per_truss"]:
-                        self.begin_exhausted_reset(
-                            "per-truss entry limit reached (%d)" % self.entry_count_truss
-                        )
-                    else:
-                        self.entry_count_truss += 1
-                        self.index = 0
-                        self.clear_entry_preview()
-                        self.reset_entry_visibility()
-                        self.entry_pending = False
-                        self.last_adapt_stamp = None
-                        self.entry_stop_stamp = None
-                        self.entry_z_verified = False
-                        self.entry_legs.clear()
-                        self.start_entry_z_stage()
-                        self.change(
-                            "ENTERING",
-                            "entry %d/%d: XY held while Z moves to staging height"
-                            % (self.entry_count_truss, self.cfg["maximum_entries_per_truss"]),
-                        )
+                    self.start_planned_entry()
                 elif self.phase == "ENTERING":
                     if not self.ee or not self.ee.get("degrees") or now - self.ee_received > 0.5:
                         raise ValueError("EE measured pose stale during entry")
@@ -1580,7 +1720,9 @@ class GrabHarvest(Node):
                     "RETURNING_TRUSS_ARRIVAL",
                     "RELEASING_YAW",
                 ):
-                    if self.arm_done():
+                    twist_done = (self.update_grasp_twist()
+                                  if self.phase in ("RETREATING", "PULLING_Q1") else True)
+                    if self.arm_done() and (self.phase != "PULLING_Q1" or twist_done):
                         self.index += 1
                         if self.index < len(self.route):
                             self.arm_move(self.route[self.index])
@@ -1660,13 +1802,15 @@ class GrabHarvest(Node):
                         and bool(contacts[1]) and bool(contacts[2])
                     )
                     if bilateral_contact:
-                        self.start_grasp_retreat(True)
+                        self.start_grasp_twist()
                     elif self.grasp_retries < self.cfg["grasp_no_contact_retries"]:
                         self.begin_grasp_retry()
                     else:
                         self.start_grasp_retreat(False)
+                elif self.phase == "TWISTING":
+                    self.advance_grasp_twist()
                 elif self.phase == "GRASP_RETRY_OPENING" and self.ee_done():
-                    self.arm_move(self.grasp_retry_waypoint)
+                    self.arm_move(self.grasp_retry_waypoint, purpose="grasp_retry")
                     self.change(
                         "GRASP_RETRY_CORRECTING",
                         "gripper open; apply measured 10mm X/Z retry correction",

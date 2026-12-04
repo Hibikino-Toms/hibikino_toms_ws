@@ -142,6 +142,10 @@ def build(context):
     robot["joint_command_margin_deg"] = command_margin
     robot["joint_recovery_allowance_deg"] = recovery_allowance
     robot["can_mixed_backend"]["joint_recovery_allowance_deg"] = recovery_allowance
+    for name in ("q1", "q2"):
+        robot["can_mixed_backend"].setdefault(name, {})["upper_recovery_allowance_deg"] = (
+            joint_limits[name].get("upper_recovery_allowance_deg", recovery_allowance)
+        )
     for motor_id, (low, high) in ee_ranges.items():
         robot["dxl_params"][f"DXL_{motor_id}_MIN_DEG"] = low
         robot["dxl_params"][f"DXL_{motor_id}_MAX_DEG"] = high

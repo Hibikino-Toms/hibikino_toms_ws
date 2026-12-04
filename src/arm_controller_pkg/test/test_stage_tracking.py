@@ -1,6 +1,7 @@
 """Offline allocation, real FK, concurrent motion and stop semantics."""
 from pathlib import Path
 from types import SimpleNamespace
+import json
 import math
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ def test_y_stop_fence_device_clock_wrap():
     assert fence.ready(dict(old,received=10.5,device_stamp_ms=400),10.5)
 
 
-@pytest.mark.parametrize("stopped_pulses", [855, 866])
+@pytest.mark.parametrize("stopped_pulses", [855, 865, 866])
 def test_grab_y_waits_for_stop_before_finishing_or_retrying(stopped_pulses):
     from arm_controller_pkg.arm_controller_grab_tracker import GrabTracker
 
@@ -43,19 +44,19 @@ def test_grab_y_waits_for_stop_before_finishing_or_retrying(stopped_pulses):
     stage.phase = "READY"
     node = SimpleNamespace(
         y_control=stage, grab_y_stop_fence=None, grab_y_motion_active=True,
-        grab_y=531 * cfg["m_per_pulse"], _hold_arm_only=lambda *_: None,
+        grab_y=531 * cfg["m_per_pulse"],
     )
     target = 852 * cfg["m_per_pulse"]
-    tolerance = max(cfg["tolerance_pulses"], cfg["brake_pulses"]) * cfg["m_per_pulse"]
+    tolerance = max(cfg["tolerance_pulses"], cfg["brake_pulses"])
 
     def tick(stamp, pulses, phase, reason):
         stage.state = dict(
             enabled=True, homed=True, fault="NONE", phase=phase,
             direction=int(phase == 1), reason=reason, received=stamp,
-            device_stamp_ms=round(stamp * 1000),
+            device_stamp_ms=round(stamp * 1000), position_pulses=pulses,
         )
         return GrabTracker._grab_y_pending(
-            node, target, pulses * cfg["m_per_pulse"], tolerance, [0.0] * 3, stamp,
+            node, target, pulses * cfg["m_per_pulse"], tolerance, stamp,
         )
 
     assert tick(10.0, 531, 0, "STOP_REQUESTED")
@@ -70,15 +71,69 @@ def test_grab_y_waits_for_stop_before_finishing_or_retrying(stopped_pulses):
     assert tick(10.7, stopped_pulses, 0, "STOP_REQUESTED")
     assert sent == ["YSTOP"]
     still_pending = tick(10.9, stopped_pulses, 0, "STOP_REQUESTED")
-    if stopped_pulses == 855:
+    if abs(stopped_pulses - 852) <= tolerance:
         assert not still_pending
         assert not node.grab_y_motion_active
-        assert node.grab_y == pytest.approx(855 * cfg["m_per_pulse"])
-        assert not tick(11.0, 855, 0, "STOP_REQUESTED")
+        assert node.grab_y == pytest.approx(stopped_pulses * cfg["m_per_pulse"])
+        assert not tick(11.0, stopped_pulses, 0, "STOP_REQUESTED")
         assert sent == ["YSTOP"]
     else:
         assert still_pending
         assert len(sent) == 2 and sent[-1].startswith("YGOAL,")
+
+
+def test_grab_staging_drives_all_endpoints_before_any_arrival(monkeypatch):
+    from arm_controller_pkg import arm_controller_grab_tracker as grab
+
+    now = 10.0
+    monkeypatch.setattr(grab.time, "monotonic", lambda: now)
+    requested = []
+    identity = dict(session="run", cycle=1, request=2, tracker_boot="boot")
+    command = dict(identity, token="staging", purpose="entry_staging",
+                   joints=[0.1, 0.2, -0.3], y_m=0.15, z_m=0.17)
+    z_state = dict(homed=True, busy=False, fault="NONE", command_id=4)
+    reported = []
+    node = SimpleNamespace(
+        request=(dict(identity, mode="GRAB"), now), applied=("run", 1, 2),
+        grab_command=(command, now), grab_token=None, grab_done=False, motion=None,
+        solver=SimpleNamespace(limits=np.array([[-1., 1.]] * 3), forward_kinematics=np.asarray),
+        mc=dict(command_lease_sec=1.0, joint_arrival_rad=0.02),
+        stage_cfg=dict(tolerance_pulses=3, brake_pulses=3, m_per_pulse=0.001),
+        activation_failed=False, tracking_ready=True, hard_stop_requested=False,
+        backend=SimpleNamespace(read_joints=lambda: [0., 0., 0.]),
+        y_control=SimpleNamespace(ready=True, poll=lambda _: None,
+                                  state=dict(direction=1, phase=1)),
+        z_control=SimpleNamespace(
+            state=z_state, cfg=dict(speed_m_s=0.02),
+            backend=SimpleNamespace(tick=lambda _: z_state,
+                                    move=lambda z, speed: requested.append(("z", z)) or 5),
+        ),
+        stage_position=lambda: 0.12, current_z=lambda: 0.12,
+        send_command=lambda q: requested.append(("arm", q)),
+        _grab_y_pending=lambda *args: requested.append(("y", args[0])) or True,
+        _measure_stop=lambda *args: None, _joint_limit_recovery_tick=lambda _: False,
+        stopped=False, grab_error=None, grab_y=0.12, diag={}, last_command=[0.] * 3,
+        get_parameter=lambda name: SimpleNamespace(
+            value=120.0 if name == "grab_segment_timeout_sec" else 1.0),
+        publish_actual=lambda _: None, owner="run",
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10**10)),
+        grab_pub=SimpleNamespace(publish=lambda msg: reported.append(json.loads(msg.data))),
+        _fault=lambda reason: pytest.fail(reason),
+    )
+    GrabTracker = grab.GrabTracker
+    GrabTracker._control_tick(node)
+    assert requested == [("y", 0.15), ("z", 0.17), ("arm", [0., 0., 0.])]
+    assert reported[-1]["phase"] == "XYZ_MOVING"
+    assert not reported[-1]["done"]
+    node.motion = SimpleNamespace(step=lambda q, stamp: (command["joints"], True))
+    node.stopped = True
+    node._grab_y_pending = lambda *args: False
+    GrabTracker._control_tick(node)
+    assert not reported[-1]["done"]  # The Z controller still reports the old position.
+    z_state.update(command_id=5)
+    node.current_z = lambda: command["z_m"]
+    GrabTracker._control_tick(node)
+    assert reported[-1]["done"]
 
 
 def test_sim_y_home_rejects_stop_settling_like_real_pico():

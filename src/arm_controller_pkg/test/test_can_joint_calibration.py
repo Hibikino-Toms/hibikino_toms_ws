@@ -141,6 +141,63 @@ def test_existing_calibration_without_trim_remains_compatible():
     assert math.degrees(backend._joint_from_position(-11000, "q1")) == pytest.approx(90.0)
 
 
+def test_can_goal_rates_are_smoothed_per_axis_with_existing_cap(monkeypatch):
+    from arm_controller_pkg.modules import can_mixed_backend
+
+    config = robot_config()
+    config["can_mixed_backend"]["speed_following_sec"] = 0.2
+    backend = calibrated_backend(config)
+    backend.active = True
+    backend.bridge, backend.q3 = Mock(), Mock()
+    backend.motor_bounds = backend._derive_bounds()
+    targets = (-11000, 17000)
+    backend.last_state = dict(x8_position_cdeg=-11100, x6_position_cdeg=17025)
+    backend.last_rmd_goal = (10.0, (-11080, 17000))
+    monkeypatch.setattr(can_mixed_backend.time, "monotonic", lambda: 10.125)
+
+    backend.send_joints([math.pi / 2, 0., 0.])
+
+    backend.bridge.move.assert_called_once_with(*targets, 7, 2)
+    backend.last_state["x8_position_cdeg"] -= 1000
+    assert backend._rmd_move_speeds(targets, 10.25)[0] == backend.max_speed_dps
+
+
+def test_q2_upper_recovery_accepts_feedback_without_allowing_outward_goals(monkeypatch):
+    from arm_controller_pkg.modules import can_mixed_backend
+
+    config = robot_config()
+    params = config["can_mixed_backend"]
+    params["calibration_valid"] = True
+    params["joint_recovery_allowance_deg"] = 2.0
+    params["q2"] = dict(direction=-1, reference_joint_deg=0.0,
+                        reference_motor_cdeg=17000, upper_recovery_allowance_deg=5.0)
+    limits = np.radians([[0, 180], [-105, 130], [-130, 130]])
+    command_limits = limits + np.radians([2, -2])
+    backend = CanMixedMotorBackend(params, config["dxl_params"], limits, command_limits)
+    bridge, q3 = Mock(), Mock()
+    raw = dict(armed=1, x8_position_cdeg=-11000, x6_position_cdeg=3553,
+               x8_errors=0, x6_errors=0, x8_voltage_10v=480, x6_voltage_10v=480,
+               x8_speed_dps=0, x6_speed_dps=0)
+    bridge.read.side_effect = lambda: raw.copy()
+    q3.read_joint.return_value = 0.0
+    monkeypatch.setattr(can_mixed_backend, "_RmdSerialBridge", lambda *args: bridge)
+    monkeypatch.setattr(can_mixed_backend, "_DynamixelQ3", lambda *args, **kwargs: q3)
+
+    backend.activate()
+    assert backend.motor_bounds[2:] == [3500, 27700]
+    assert np.degrees(backend.read_joints()) == pytest.approx([90., 134.47, 0.])
+    with pytest.raises(ValueError, match="q2 command"):
+        backend.send_joints(np.radians([90., 129., 0.]))
+    bridge.move.assert_not_called()
+
+    backend.send_joints(np.radians([90., 126., 0.]))
+    bridge.move.assert_called_once_with(-11000, 4400, backend.max_speed_dps)
+    raw["x6_position_cdeg"] = 3499  # 135.01 degrees
+    with pytest.raises(RuntimeError, match="q2 measured angle.*outside recovery limits"):
+        backend.read_joints()
+    bridge.stop.assert_called_once()
+
+
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_default_circle_is_reachable_after_offset_removal(direction):
     config = robot_config()

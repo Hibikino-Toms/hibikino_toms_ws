@@ -29,6 +29,7 @@ class Gripper(Node):
             Path(self.get_parameter("config_file").value).read_text()
         )
         self.cfg.setdefault("grasp_stable_sec", self.cfg["stable_sec"])
+        self.cfg.setdefault("grasp_close_speed_deg_s", self.cfg["speed_deg_s"])
         # Accept existing standalone configuration files without these settings.
         self.cfg.setdefault(
             "retighten_low_current_ma", min(60.0, self.cfg["contact_current_ma"] / 2)
@@ -46,6 +47,7 @@ class Gripper(Node):
             "stable_sec",
             "grasp_stable_sec",
             "speed_deg_s",
+            "grasp_close_speed_deg_s",
             "acceleration_deg_s2",
             "contact_current_ma",
             "maximum_current_ma",
@@ -69,6 +71,8 @@ class Gripper(Node):
             raise ValueError("retighten_max_steps must be a nonnegative integer")
         if self.cfg["speed_deg_s"] > 20:
             raise ValueError("EE velocity exceeds commissioning bound")
+        if self.cfg["grasp_close_speed_deg_s"] > self.cfg["speed_deg_s"]:
+            raise ValueError("grasp close speed exceeds the EE speed limit")
         self.limits = np.asarray(
             [
                 validate_angle_range(ident, self.cfg[f"{axis}_limits_deg"])
@@ -181,6 +185,19 @@ class Gripper(Node):
                     and not self.cfg["force_calibration_valid"]
                 ):
                     raise ValueError("contact current requires dummy-fruit calibration")
+                if d["op"] == "grasp" and self.command and d["token"] == self.token:
+                    previous = self.command[0]["degrees"]
+                    if list(d["degrees"][1:]) != list(previous[1:]):
+                        raise ValueError("cannot change finger targets within a grasp")
+                    if goal[0] != previous[0]:
+                        if not (self.enabled and self.done and all(self.contact[1:])):
+                            raise ValueError("roll during grasp requires confirmed bilateral contact")
+                        # Keep the contact angles and retightening history. Only
+                        # restart arrival and progress monitoring for the roll.
+                        self.done = False
+                        self.stable_since = None
+                        self.started = self.progress_time = time.monotonic()
+                        self.progress_position = self.position.copy()
             if d["token"] != self.token:
                 self.token = d["token"]
                 self.done = False
@@ -320,8 +337,10 @@ class Gripper(Node):
                     speed = np.full(3, self.cfg["speed_deg_s"], dtype=float)
                     if d["op"] == "grasp":
                         self.grasp_targets(target, now)
+                        speed[1:] = self.cfg["grasp_close_speed_deg_s"]
                         speed[self.contact] = min(
-                            self.cfg["speed_deg_s"], self.cfg["retighten_speed_deg_s"]
+                            self.cfg["grasp_close_speed_deg_s"],
+                            self.cfg["retighten_speed_deg_s"],
                         )
                     desired = np.clip(
                         (target - self.goal) / max(dt, 0.001),
@@ -359,11 +378,12 @@ class Gripper(Node):
                             or abs(target[i] - self.position[i]) <= self.cfg["arrival_deg"]
                             for i in (1, 2)
                         )
-                        arrived = bool(
+                        roll_arrived = abs(target[0] - self.position[0]) <= self.cfg["arrival_deg"]
+                        arrived = bool(roll_arrived and (
                             (self.contact[1] and self.contact[2])
                             or fingers_at_target
                             or self.grasp_stalled
-                        )
+                        ))
                     self.stable_since = (self.stable_since or now) if arrived else None
                     stable_duration = (
                         self.cfg["grasp_stable_sec"]
@@ -393,11 +413,14 @@ class Gripper(Node):
                         and now - self.progress_time >= self.cfg["stall_sec"]
                     ):
                         moving = abs(target - self.position) > self.cfg["arrival_deg"]
-                        if np.any(
+                        stalled = (
                             moving
                             & (abs(self.position - self.progress_position) < 0.2)
                             & ~self.contact
-                        ):
+                        )
+                        if stalled[0]:
+                            raise RuntimeError("gripper roll stalled")
+                        if np.any(stalled):
                             if d["op"] == "grasp":
                                 # A stalled close with no measured load is a
                                 # bounded retry outcome, not a successful grip.
@@ -464,6 +487,7 @@ class Gripper(Node):
                             self.current.tolist() if self.measured_valid else None
                         ),
                         contact=self.contact.tolist(),
+                        roll_limits_deg=self.limits[0].tolist(),
                         commanded_deg=self.goal.tolist(),
                         finger_contact_deg=self.contact_position[1:],
                         finger_hold_target_deg=self.hold_target[1:],

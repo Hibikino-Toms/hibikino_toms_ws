@@ -12,11 +12,13 @@ from arm_controller_pkg.modules.ik_solver_arm3 import InverseKinematicsSolver
 from vision_pkg.hook.cut_intrinsics import camera_model
 from vision_pkg.hook.mapping import Evidence
 from .geometry import (
-    FingerGeometry, TomatoObstacles, collision_check, fit_fruit, fruit_diameter, rotation_y,
+    FingerGeometry, FruitShapeError, TomatoObstacles, collision_check, fit_fruit,
+    fruit_diameter, rotation_y,
 )
 from .planner import (
     ENTRY_IK_MAX_JOINT_STEP_RAD, plan_entry, certify_deployment, certify_waypoints,
-    certify_opening_segment, continuous_samples, minimum_joint_margin_deg, plan_retreat, tool_pose,
+    certify_opening_segment, continuous_samples, minimum_joint_margin_deg, plan_retreat,
+    plan_entry_staging, tool_pose,
 )
 from .settings import FRUIT_SELECTION_DEFAULTS
 from . import front_truss
@@ -106,6 +108,9 @@ class PlanningContext:
         if op != "entry":
             self.tomato_obstacles.add(frame)
         frame.metadata["evidence"] = self.evidence
+        if op == "entry_staging":
+            frame.metadata["tomato_sweep"] = self.tomato_obstacles.for_target()
+            return plan_entry_staging(frame, *args, self.solver, self.geometry, self.robot, self.cfg)
         if op == "deploy":
             q, y, z, current, goal, fruit_reference = args
             frame.metadata["tomato_sweep"] = self.tomato_obstacles.for_target(fruit_reference)
@@ -202,6 +207,7 @@ class PlanningContext:
             ripe.append(fruit)
             candidates.append((fruit, dict(
                 centre_world=world.tolist(), diameter_m=fruit["diameter"],
+                sphere_radius_m=fruit.get("sphere_radius_m"), metric_attempt_stamp=frame.stamp,
                 detection_index=i, capture_stamp=frame.stamp,
             )))
         centre = np.median(centres, axis=0).tolist() if centres else None
@@ -271,6 +277,7 @@ class PlanningContext:
         errors = []
         ripe_errors = []
         fallback_world = None
+        shape_reobserve_world = None
         visible = unknown = ripe_available = 0
         deferred_reference = None
         truss_members = []
@@ -318,6 +325,7 @@ class PlanningContext:
                     ripe_fruits.append(fruit)
                 reference = dict(
                     centre_world=world.tolist(), diameter_m=fruit["diameter"],
+                    sphere_radius_m=fruit.get("sphere_radius_m"), metric_attempt_stamp=frame.stamp,
                     detection_index=i, capture_stamp=frame.stamp,
                 )
                 if any(np.linalg.norm(world - point) < self.cfg["completed_fruit_gate_m"]
@@ -333,14 +341,31 @@ class PlanningContext:
                     ripe_errors.append(str(exc))
                 # This approximate near-surface anchor is only for a bounded
                 # camera re-view. It is never used to plan a grasp.
-                if fallback_world is None and d.get("mask") is not None:
+                shape_failed = (
+                    self.cfg.get("reobserve_on_fruit_shape_error", False)
+                    and preferred_target is None and is_ripe
+                    and shape_reobserve_world is None and isinstance(exc, FruitShapeError)
+                )
+                if (fallback_world is None or shape_failed) and d.get("mask") is not None:
                     try:
                         anchor = self.reobserve_anchor(frame, d)
                         if anchor is not None:
-                            fallback_world = (
+                            anchor_world = (
                                 anchor @ frame.t_map_camera[:3, :3].T
                                 + frame.t_map_camera[:3, 3]
                             )
+                            if fallback_world is None:
+                                fallback_world = anchor_world
+                            if (shape_failed
+                                    and (not truss_centres or any(
+                                        np.linalg.norm(anchor_world - p) <= self.cfg["truss_member_gate_m"]
+                                        for p in truss_centres
+                                    ))
+                                    and not any(
+                                        np.linalg.norm(anchor_world - p) < self.cfg["completed_fruit_gate_m"]
+                                        for p in (*excluded, *deferred)
+                                    )):
+                                shape_reobserve_world = anchor_world.tolist()
                     except (ValueError, IndexError):
                         pass
         truss_centre_world = (
@@ -378,6 +403,7 @@ class PlanningContext:
                 truss_centres=truss_centres,
                 truss_center_world=truss_centre_world,
                 fruit_reference=deferred_reference,
+                shape_reobserve_world=shape_reobserve_world,
                 reobserve_world=(
                     deferred_reference["centre_world"] if deferred_reference is not None
                     else None if fallback_world is None else fallback_world.tolist()
@@ -388,6 +414,7 @@ class PlanningContext:
             preferred_target, prefer_front,
         )
         return dict(choice, metadata=metadata, truss_centres=truss_centres,
+                    shape_reobserve_world=shape_reobserve_world,
                     truss_center_world=truss_centre_world)
 
     def choose_fruit(self, frame, tracker, candidates, observed_fruits, ripe_fruits,
@@ -435,7 +462,10 @@ class PlanningContext:
         failed = []
         for fruit, reference in candidates:
             index = reference["detection_index"]
-            details = dict(scores[index], detection_index=index)
+            details = dict(
+                scores[index], detection_index=index,
+                centre_method=fruit.get("centre_method"), centre_pixel=fruit.get("centre_pixel"),
+            )
             observed.append(details)
             frame.metadata["tomato_sweep"] = self.tomato_obstacles.for_target(reference)
             try:
@@ -752,7 +782,8 @@ class PlanningContext:
         add_ms = (time.perf_counter() - start) * 1000.0
         return map_ms, add_ms, map_profile
 
-    def match_entry_fruit(self, frame, selected, current_angles):
+    def match_entry_fruit(self, frame, selected, current_angles, plan, previous_reference,
+                          recheck_path):
         started = time.perf_counter()
         previous_centre = np.asarray(selected, dtype=float)
         strict = self.cfg.get("entry_require_mask_and_3d", False)
@@ -781,7 +812,7 @@ class PlanningContext:
         diagnostics["projected_pixel"] = [u, v]
         # Only the small area around the projected centre can support a match.
         radius = 8
-        gap_axis = self.gap_axis_camera(current_angles[0])
+        projected_masks = []
         for index, detection in enumerate(frame.detections):
             if str(detection.get("class_name", "")).lower() != "tomato":
                 continue
@@ -789,23 +820,71 @@ class PlanningContext:
             if mask is None:
                 diagnostics["candidates"].append(dict(index=index, reason="no_mask"))
                 continue
-            mask_support = False
+            rows, cols = (), ()
             if 0 <= v < mask.shape[0] and 0 <= u < mask.shape[1]:
                 x0, y0 = max(0, u - radius), max(0, v - radius)
                 ys, xs = np.nonzero(mask[y0:v + radius + 1, x0:u + radius + 1])
-                mask_support = bool(np.any(
-                    (xs + x0 - u) ** 2 + (ys + y0 - v) ** 2 <= radius ** 2
-                ))
-            if strict and not mask_support:
+                inside = (xs + x0 - u) ** 2 + (ys + y0 - v) ** 2 <= radius ** 2
+                rows, cols = ys[inside] + y0, xs[inside] + x0
+            if strict and not len(rows):
                 diagnostics["candidates"].append(
                     dict(index=index, mask_support=False, reason="outside_reference_mask",
                          fitted=False)
                 )
                 continue
+            projected_masks.append((index, rows, cols))
+
+        surface_match = None
+        ref = previous_reference or {}
+        sphere_radius = ref.get("sphere_radius_m")
+        drift = previous_centre - np.asarray(plan["centre_world"])
+        # A provisional centre shift must be confirmed by more metric fits.
+        # The local depth check can only corroborate a centre on the current path.
+        if (strict and len(projected_masks) == 1 and sphere_radius is not None
+                and np.linalg.norm(drift[:2]) < self.cfg["entry_replan_shift_m"]
+                and abs(drift[2]) <= self.cfg["entry_replan_z_tolerance_m"]):
+            index, rows, cols = projected_masks[0]
+            gate_m = self.cfg["entry_surface_gate_m"]
+            depth = frame.depth[rows, cols]
+            valid = np.isfinite(depth) & (depth > 0.06) & (depth < 0.6)
+            rays = frame.ray_grid()[rows[valid], cols[valid]]
+            # Intersect the calibrated rays with the last fitted fruit sphere.
+            # Use the camera-facing surface; background and occluders do not
+            # count as evidence, even when their pixels belong to the mask.
+            ray_sq = np.einsum("ij,ij->i", rays, rays)
+            along = rays @ local
+            disc = along**2 - ray_sq * (local @ local - sphere_radius**2)
+            intersects = disc > 0
+            expected = (along[intersects] - np.sqrt(disc[intersects])) / ray_sq[intersects]
+            error = depth[valid][intersects] - expected
+            close = (expected > 0.06) & (abs(error) <= gate_m)
+            support = int(np.count_nonzero(close))
+            diagnostics["local_surface"] = dict(
+                valid_points=int(valid.sum()), matching_points=support,
+                gate_mm=gate_m * 1000.0,
+            )
+            if support >= max(24, 0.40 * len(rows), 0.65 * valid.sum()):
+                last_attempt = ref.get("metric_attempt_stamp", ref["capture_stamp"])
+                retained_geometry = dict(
+                    centre=local, diameter=plan["diameter_m"], sphere_radius_m=sphere_radius,
+                    local_surface_only=True, metric_attempt_stamp=last_attempt,
+                )
+                surface_match = (index, retained_geometry, previous_centre)
+                if (not recheck_path
+                        and 0.0 <= frame.stamp - last_attempt < self.cfg["entry_geometry_refresh_sec"]):
+                    diagnostics.update(reason="matched", method="local_surface",
+                                       selected_index=index,
+                                       association_ms=(time.perf_counter() - started) * 1000.0)
+                    return surface_match
+
+        gap_axis = self.gap_axis_camera(current_angles[0])
+        for index, rows, _ in projected_masks:
+            mask_support = bool(len(rows))
             fit_started = time.perf_counter()
             diagnostics["fit_count"] += 1
             try:
-                fruit = fit_fruit(frame, detection, self.cfg, gap_axis, include_surface=True)
+                fruit = fit_fruit(frame, frame.detections[index], self.cfg, gap_axis,
+                                  include_surface=True)
             except ValueError as exc:
                 diagnostics["candidates"].append(
                     dict(index=index, mask_support=mask_support, reason=str(exc), fitted=True)
@@ -819,6 +898,7 @@ class PlanningContext:
             within_3d = distance <= gate
             diagnostics["candidates"].append(dict(
                 index=index, centre_m=world.tolist(), distance_mm=distance * 1000.0,
+                centre_method=fruit.get("centre_method"), centre_pixel=fruit.get("centre_pixel"),
                 mask_support=mask_support, within_3d=within_3d, fitted=True,
             ))
             if not within_3d:
@@ -827,6 +907,13 @@ class PlanningContext:
             matches.append((score, distance, index, fruit, world, mask_support))
         diagnostics["association_ms"] = (time.perf_counter() - started) * 1000.0
         if not matches:
+            if surface_match is not None and not any(
+                    "distance_mm" in candidate for candidate in diagnostics["candidates"]):
+                index, fruit, _ = surface_match
+                fruit["metric_attempt_stamp"] = frame.stamp
+                diagnostics.update(reason="matched", method="local_surface_after_fit_rejection",
+                                   selected_index=index)
+                return surface_match
             diagnostics["reason"] = "no_mask_and_3d_match" if strict else "no_3d_match"
             return None
         matches.sort(key=lambda item: (item[0], item[1]))
@@ -836,7 +923,7 @@ class PlanningContext:
             diagnostics["reason"] = "ambiguous_candidates"
             return None
         _, _, detection_index, fruit, world, _ = matches[0]
-        diagnostics.update(reason="matched", selected_index=detection_index)
+        diagnostics.update(reason="matched", method="metric_fit", selected_index=detection_index)
         return detection_index, fruit, world
 
     def recheck_entry_candidate(self, frame, cached, result, tracker, current_angles,
@@ -877,7 +964,9 @@ class PlanningContext:
 
     def update_entry(self, frame, plan, selected, tracker, current_angles,
                      previous_reference, recheck_path, entry_segment=None, *, register_obstacles=False):
-        match = self.match_entry_fruit(frame, selected, current_angles)
+        match = self.match_entry_fruit(
+            frame, selected, current_angles, plan, previous_reference, recheck_path,
+        )
         sender = getattr(self, "match_sender", None)
         if match is not None and sender is not None:
             sender.send(("match", self.scene, tracker["token"], frame.stamp, match[2].tolist()))
@@ -888,6 +977,7 @@ class PlanningContext:
         detection_index, fruit, world = match
         previous_centre = np.asarray(selected, dtype=float)
         diagnostics = frame.metadata.get("sweep_diagnostics", {}).get("entry_association", {})
+        local_only = fruit.get("local_surface_only", False)
         old_diameter = float(plan["diameter_m"])
         diameter = max(old_diameter, min(
             fruit["diameter"], old_diameter + self.cfg["maximum_diameter_change_m"]
@@ -895,6 +985,8 @@ class PlanningContext:
         margin = self.cfg["opening_margin_m"]
         reference = dict(
             centre_world=world.tolist(), diameter_m=fruit["diameter"],
+            sphere_radius_m=fruit.get("sphere_radius_m"),
+            metric_attempt_stamp=fruit.get("metric_attempt_stamp", frame.stamp),
             detection_index=detection_index, capture_stamp=frame.stamp,
         )
         if previous_reference is not None:
@@ -911,7 +1003,8 @@ class PlanningContext:
         result = dict(
             route=None, centre=world.tolist(), fruit_reference=reference,
             degrees=list(plan["degrees"]), diameter_m=diameter, gap_m=plan["gap_m"],
-            opening_margin_m=margin, measured_diameter_mm=float(fruit["diameter"] * 1000),
+            opening_margin_m=margin,
+            measured_diameter_mm=None if local_only else float(fruit["diameter"] * 1000),
             xy_shift_mm=shift * 1000, path_status="unchanged", opening_error=None,
         )
         shift_threshold = float(self.cfg["entry_replan_shift_m"])
@@ -936,7 +1029,7 @@ class PlanningContext:
             if abs(delta[2]) > self.cfg["entry_replan_z_tolerance_m"]:
                 result["path_status"] = "fruit_height_changed"
                 return result
-        needs_wider_opening = diameter + margin > result["gap_m"] + 0.0005
+        needs_wider_opening = not local_only and diameter + margin > result["gap_m"] + 0.0005
         opening_in_progress = entry_segment is not None and entry_segment["opening_in_progress"]
         next_waypoint = None if entry_segment is None else entry_segment["next_waypoint"]
         if (recheck_path or refresh_xy or needs_wider_opening
@@ -993,6 +1086,8 @@ class PlanningContext:
                     refreshed = plan_entry(*plan_args, route_cfg, **plan_options,
                                            roll_change_from=current_angles if recheck_path else None)
                 except ValueError:
+                    if local_only:
+                        raise
                     if cached and cached["degrees"][0] != current_roll:
                         try:
                             measured, _ = fruit_diameter(fruit["surface_points"], self.cfg,
@@ -1040,7 +1135,7 @@ class PlanningContext:
         roll_changed = abs(result["degrees"][0] - plan["degrees"][0]) > 0.1
         if not recheck_path and not roll_changed:
             try:
-                if diameter + margin > result["gap_m"] + 0.0005:
+                if needs_wider_opening:
                     fingers, gap = self.geometry.opening(
                         diameter, depth=plan["grasp_depth_m"], margin=margin,
                     )

@@ -11,6 +11,7 @@ software_limits:  # 関節・Dynamixelの角度制限をまとめて指定
     q2:  # Q2の関節角下限・上限
       min_deg: -105.0  # 角度の下限（度）
       max_deg: 130.0  # 角度の上限（度）
+      upper_recovery_allowance_deg: 5.0  # 上限を超えた位置から内側に戻せる幅（度）
     q3:  # Q3の関節角下限・上限
       min_deg: -130.0  # 角度の下限（度）
       max_deg: 130.0  # 角度の上限（度）
@@ -119,7 +120,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
   selection:  # 房候補の採択条件
     rate_hz: 1.0  # ノードの更新周期
     d435_roi_ratio: [0.40, 0.15, 0.60, 0.95]  # D435の房探索で採択する範囲（左、上、右、下の比率）
-    d405_roi_ratio: [0.2, 0.2, 0.80, 0.8]  # D405で房を採択する範囲（左、上、右、下の比率）
+    d405_roi_ratio: [0.15, 0.15, 0.85, 0.85]  # D405で房を採択する範囲（左、上、右、下の比率）
     detection_window_sec: 2.0  # 検出安定性を集計する時間窓
     detection_min_frames: 6  # 安定判定に必要な検出フレーム数
     detection_min_fraction: 0.6  # 時間窓内で必要な検出割合
@@ -278,6 +279,7 @@ tracking:  # カメラ・アーム追従ノードの設定
     baudrate: 115200  # 機器とのシリアル通信速度
     communication_timeout_sec: 0.8  # 機器通信のタイムアウト
     max_command_speed_dps: 15  # RMD軸の指令速度上限
+    speed_following_sec: 0.20  # 各RMDの実測遅れをこの時間で埋める速度を指令に反映。0で固定速度
     calibration_valid: true  # 機構寸法の校正を有効にするか
     q1:  # Q1軸の設定
       direction: -1  # 正負の回転方向（+1または−1）
@@ -319,7 +321,7 @@ tracking:  # カメラ・アーム追従ノードの設定
     - 30
     - 30
     - 30
-    - 30
+    - 11  # ID05は約15.1度/秒。連続位置指令を小刻みに追う際の急加速を抑える
     DXL_MIN_POSITION_VALUE: 0  # 位置レジスタの最小値
     DXL_MAX_POSITION_VALUE: 4095  # 位置レジスタの最大値
     MAX_ANGLE: 360.0  # 位置値を角度へ換算する1回転角
@@ -456,10 +458,14 @@ harvest:  # 近接把持・収穫シーケンスの設定
   phase_timeout_sec: 180.0  # 通常工程の待ち時間上限
   retreat_timeout_sec: 360.0  # 退避工程の待ち時間上限
   entry_reobserve_timeout_sec: 3.0  # 進入中の再観測待ち時間
+  entry_confirmed_loss_sec: 1.0  # XY停止後も連続して照合できない場合に引き返すまでの観測時間
+  parallel_entry_staging_m: 0.025  # Z・指と同時に動かす進入初期のXY距離上限（m）。0で順次動作
   entry_continue_after_segment: 6  # この数のXY区間に実測到達後、果実を見失ったら確認済み経路で続行
   entry_result_valid_sec: 15.0  # 進入計画結果を再利用できる時間
   retreat_initial_pull_m: 0.05  # 引き戻しの最初の距離
   retreat_distance_m: 0.05  # 進入方向と逆へ引く距離
+  grasp_twist_deg: 60.0  # 把持したままID2でひねる角度（度、符号で優先方向、0で無効）
+  grasp_twist_before_pull_deg: null  # nullはひねりの実測到達を待つ。角度を指定すると途中から引き戻す
   retreat_q1_distance_m: 0.15  # Q1側へ追加で引く距離
   grasp_no_contact_retries: 3  # 把持接触なしの再試行回数
   grasp_retry_step_m: 0.01  # 把持再試行1回あたりの移動量
@@ -485,7 +491,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   grasp_close_degrees:  # 統合LaunchがID3上限・ID4下限から上書きする閉じ位置
   - 198.0
   - 162.0
-  grasp_depth_m: 0.0375  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
+  grasp_depth_m: 0.03  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
   grasp_z_offset_m: 0.0  # 果実中心に対する把持高さ補正
   j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
   - 0.0
@@ -531,6 +537,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   - 20.0
   - -20.0
   maximum_reobservations: 0  # 別視点での再観測回数上限。角度リストと小さい方まで実行
+  reobserve_on_fruit_shape_error: true  # 熟果の球近似が崩れたときだけ、経路を確認して別視点から1回再観測
   front_truss:  # 正面房軸モード。角度は度、距離はm
     enabled: true  # 房軸を確認できた場合に左右を順番に収穫
     minimum_valid_fraction: 0.50  # 処理済みD405フレームのうち房と深度・姿勢を確認できた割合
@@ -557,6 +564,8 @@ harvest:  # 近接把持・収穫シーケンスの設定
   entry_target_association_ambiguity_m: 0.01  # 進入中の対象対応付け保留幅
   entry_require_mask_and_3d: true  # 前回の中心がマスク付近にあり、3D距離も近い候補だけを採用
   entry_strict_association_gate_m: 0.035  # マスクと3Dを併用するときの中心間距離上限（試行値）
+  entry_surface_gate_m: 0.008  # 前回の果実形状から予測した表面と局所深度との差の上限
+  entry_geometry_refresh_sec: 0.3  # 進入中に球近似と果径を再計測する間隔。局所深度の照合は各観測で実施
   target_visibility_depth_gate_m: 0.12  # 対象果の視認継続を許す深度幅
   completed_fruit_gate_m: 0.01  # 収穫済み果実を除外する距離
   truss_member_gate_m: 0.1  # 同じ房の果実とみなす距離
@@ -574,8 +583,9 @@ ee:  # 2本指エンドエフェクタの設定
   arrival_deg: 1.0  # EEと収穫ノードが共通で使うサーボの到達許容差（度）
   stable_sec: 0.3  # 安定状態の確認時間
   grasp_stable_sec: 1.0  # 把持状態の保持確認時間
-  speed_deg_s: 6.0  # ロール実測速度約6.5°/sを超えない指令速度
-  acceleration_deg_s2: 20.0  # サーボの角加速度指令
+  speed_deg_s: 12.0  # ロールと、指の開閉位置合わせ・放果の角速度上限（度/秒）
+  grasp_close_speed_deg_s: 8.0  # 電流で接触を検出するまでの指の閉じ速度上限（度/秒）
+  acceleration_deg_s2: 35.0  # サーボの角加速度指令（度/秒²）
   force_calibration_valid: true  # 電流による接触判定校正を有効にするか
   contact_current_ma: 250.0  # 把持接触とみなす電流
   maximum_current_ma: 350.0  # 許容電流の上限

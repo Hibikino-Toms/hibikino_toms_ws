@@ -12,6 +12,7 @@ from .modules.stage_tracking import YStopFence
 
 GRAB_Y_DRIFT_TOLERANCE_M = 0.010
 CONTINUOUS_PURPOSES = ("view", "entry_xy", "entry_retrace")
+PARALLEL_ENDPOINTS = ("entry_staging", "grasp_retry", "retreat", "retreat_q1", "restore", "release")
 
 
 class _JointLimitRecoveryTick(Exception):
@@ -19,6 +20,8 @@ class _JointLimitRecoveryTick(Exception):
 
 
 class GrabTracker(PatrolTracker):
+    parallel_return_axes = True
+
     def camera_tf_height(self):
         # Use the signed mount offset in the effective tracking config.
         return None
@@ -76,7 +79,7 @@ class GrabTracker(PatrolTracker):
                 raise ValueError("near-harvest Z target outside limits")
             if "y_m" in d:
                 y = float(d["y_m"])
-                if d.get("purpose") not in ("retreat", "retreat_q1", "restore", "release") or not np.isfinite(y) or not (
+                if d.get("purpose") not in PARALLEL_ENDPOINTS or not np.isfinite(y) or not (
                     0.0 <= y <= self.stage_cfg["goal_max_m"]
                 ):
                     raise ValueError("invalid near-harvest Y target")
@@ -130,9 +133,19 @@ class GrabTracker(PatrolTracker):
             self.y_control.poll(now)
             self.z_control.state = self.z_control.backend.tick(now)
             q = np.asarray(self.backend.read_joints())
+            checked_motion_active = not self.grab_done and (
+                isinstance(self.motion, JointPathMotion)
+                or self.motion is not None and self.grab_command is not None
+                and self.grab_command[0].get("purpose") == "entry_staging"
+            )
             if self._joint_limit_recovery_tick(q):
-                if isinstance(self.motion, JointPathMotion) and not self.grab_done:
-                    self.grab_error = "continuous path interrupted by joint limit recovery"
+                if checked_motion_active:
+                    self.grab_error = "approved motion interrupted by joint limit recovery"
+                if self.grab_y_motion_active or self.z_control.state["busy"]:
+                    self.y_control.hold("grab_joint_limit_recovery")
+                    if self.z_control.state["busy"]:
+                        self.z_control.backend.stop()
+                    self.grab_error = "combined motion interrupted by joint limit recovery"
                 self.grab_done = False
                 self.grab_phase = "JOINT_LIMIT_RECOVERY"
                 raise _JointLimitRecoveryTick()
@@ -157,7 +170,7 @@ class GrabTracker(PatrolTracker):
                         self.grab_error = self.grab_error or "continuous path interrupted; fresh handover required"
                     self.motion = None
                 if self.grab_y_motion_active:
-                    self.grab_error = self.grab_error or "Y retreat interrupted; fresh handover required"
+                    self.grab_error = self.grab_error or "near-harvest Y motion interrupted; fresh handover required"
                 elif abs(y - self.grab_y) > GRAB_Y_DRIFT_TOLERANCE_M:
                     self.grab_error = self.grab_error or "Y moved outside the near-harvest retreat"
                 # A mode handover sends YSTOP. Let the firmware finish its
@@ -171,7 +184,7 @@ class GrabTracker(PatrolTracker):
                 d = command[0]
                 target_y = d.get("y_m", self.grab_y)
                 y_tolerance = max(self.stage_cfg["tolerance_pulses"],
-                                  self.stage_cfg["brake_pulses"]) * self.stage_cfg["m_per_pulse"]
+                                  self.stage_cfg["brake_pulses"])
                 segment_timeout = self.get_parameter("grab_segment_timeout_sec").value
                 if d["token"] != self.grab_token:
                     target = np.asarray(d["joints"])
@@ -180,7 +193,7 @@ class GrabTracker(PatrolTracker):
                     # following-error check and deadline still apply.
                     planned_segment = d.get("purpose") in (
                         "entry", "entry_z", "entry_xy", "entry_retrace", "view",
-                        "retreat", "retreat_q1", "restore", "release"
+                        *PARALLEL_ENDPOINTS,
                     )
                     if not planned_segment and (max(abs(target - q)) > 0.35 or abs(d["z_m"] - z) > 0.03):
                         raise ValueError("near-harvest segment exceeds 20deg/30mm")
@@ -193,7 +206,9 @@ class GrabTracker(PatrolTracker):
                     self.entry_z_y_stop_fence = None
                     self.entry_z_y_stop_confirmed = False
                     self.grab_phase = (
-                        "Z_MOVING" if d.get("purpose") == "entry_z" else "XY_MOVING"
+                        "Z_MOVING" if d.get("purpose") == "entry_z"
+                        else "XYZ_MOVING" if d.get("purpose") in PARALLEL_ENDPOINTS
+                        else "XY_MOVING"
                     )
                     velocity = self.get_parameter("max_joint_velocity_rad_s").value
                     acceleration = self.get_parameter("max_joint_acceleration_rad_s2").value
@@ -207,7 +222,7 @@ class GrabTracker(PatrolTracker):
                         is_view = d.get("purpose") == "view"
                         self.motion = JointPathMotion(
                             path, velocity, acceleration, segment_timeout, self.mc["joint_arrival_rad"],
-                            view_timing=is_view,
+                            view_timing=True,
                         )
                         if is_view:
                             self.get_logger().info(
@@ -270,17 +285,23 @@ class GrabTracker(PatrolTracker):
                     )
                     self.grab_done = bool(not z_unsettled and z_command_confirmed and self.stopped)
                     self.grab_phase = "Z_STOPPED" if self.grab_done else "Z_MOVING"
-                elif "y_m" in d and self._grab_y_pending(target_y, y, y_tolerance, q, now):
-                    self.grab_done = False
-                    self.grab_y_motion_active = True
-                elif z_unsettled:
-                    self._hold_planar(q, "grab_z_alignment")
-                    if self.z_move_id is None:
+                else:
+                    parallel = d.get("purpose") in PARALLEL_ENDPOINTS
+                    y_pending = self._grab_y_pending(target_y, y, y_tolerance, now) if "y_m" in d else False
+                    self.grab_y_motion_active = y_pending
+                    if z_unsettled and self.z_move_id is None and not self.z_control.state["busy"]:
                         self.z_move_id = self.z_control.backend.move(
                             d["z_m"], self.z_control.cfg["speed_m_s"]
                         )
-                else:
-                    if isinstance(self.motion, JointPathMotion):
+                    z_confirmed = (
+                        not z_unsettled and
+                        (self.z_move_id is None or self.z_control.state["command_id"] == self.z_move_id)
+                    )
+                    if not parallel and (y_pending or not z_confirmed):
+                        self._hold_planar(q, "grab_z_alignment")
+                        self.grab_done = False
+                        cmd, done = None, False
+                    elif isinstance(self.motion, JointPathMotion):
                         cmd, arrived = self.motion.step(q, now, d.get("pause", False))
                         self.grab_path_progress = self.motion.index
                         self.grab_path_fraction = self.motion.fraction
@@ -297,9 +318,10 @@ class GrabTracker(PatrolTracker):
                                 >= self.mc["stop_window_sec"] * 0.9)
                     else:
                         cmd, done = self.motion.step(q, now)
-                    self.send_command(cmd)
-                    self.last_command = list(cmd)
-                    self.grab_done = bool(done and self.stopped)
+                    if cmd is not None:
+                        self.send_command(cmd)
+                        self.last_command = list(cmd)
+                    self.grab_done = bool(done and z_confirmed and not y_pending and self.stopped)
                     if self.grab_done:
                         self.grab_phase = (
                             "XY_PAUSED" if isinstance(self.motion, JointPathMotion) and self.motion.pausing
@@ -348,8 +370,8 @@ class GrabTracker(PatrolTracker):
             )
         )
 
-    def _grab_y_pending(self, target, measured, tolerance, joints, now):
-        """Complete and clear the Y goal before moving Z or the arm."""
+    def _grab_y_pending(self, target, measured, tolerance_pulses, now):
+        """Drive the Y endpoint and confirm its independent measured stop."""
         stage = self.y_control
         state = stage.state
         fence = self.grab_y_stop_fence
@@ -358,7 +380,8 @@ class GrabTracker(PatrolTracker):
         # In particular, STOPPING needs to run to completion without a new
         # goal. IDLE telemetry from before our own YSTOP is fenced above.
         waiting_for_stop = self.grab_y_stop_fence is not None or state["phase"] not in (0, 1)
-        within = abs(target - measured) <= tolerance
+        target_pulses = round(target / stage.cfg["m_per_pulse"])
+        within = abs(target_pulses - state["position_pulses"]) <= tolerance_pulses
         moving = state["phase"] == 1 or state["direction"] != 0
         if not waiting_for_stop and within and not moving and not stage.goal_active:
             stage.hold("grab_y_retreat_complete")
@@ -366,7 +389,6 @@ class GrabTracker(PatrolTracker):
             self.grab_y_motion_active = False
             return False
 
-        self._hold_arm_only(joints, "grab_y_retreat")
         if waiting_for_stop:
             return True
         # A completed goal must be cleared even if coasting took Y outside
@@ -381,15 +403,6 @@ class GrabTracker(PatrolTracker):
         else:
             stage.command(target, now)
         return True
-
-    def _hold_arm_only(self, measured, reason):
-        """Hold arm joints without cancelling an active Y-stage move."""
-        if not self.hold_sent:
-            self.send_command(measured)
-            self.last_command = list(measured)
-            self.hold_sent = True
-        self.last_velocity = [0.0, 0.0, 0.0]
-        self.diag["reason"] = reason
 
 
 def main(args=None):

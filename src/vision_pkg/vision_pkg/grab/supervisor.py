@@ -197,7 +197,7 @@ class GrabSupervisor(PatrolSupervisor):
             ):
                 self.grab_seen = token
                 self.transition(
-                    "GRABBING", "two-finger near harvest owns arm; Y held", "GRAB"
+                    "GRABBING", "two-finger near harvest owns arm and linear axes", "GRAB"
                 )
             elif (
                 self.state == "HOLD"

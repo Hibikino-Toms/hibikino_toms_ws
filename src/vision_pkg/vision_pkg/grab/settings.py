@@ -33,10 +33,27 @@ def load(path):
     cfg.setdefault("entry_target_association_ambiguity_m", 0.006)
     cfg.setdefault("entry_require_mask_and_3d", False)
     cfg.setdefault("entry_strict_association_gate_m", 0.035)
+    cfg.setdefault("entry_surface_gate_m", 0.008)
+    cfg.setdefault("entry_geometry_refresh_sec", 0.3)
+    cfg.setdefault("entry_reobserve_timeout_sec", 3.0)
+    cfg.setdefault("reobserve_on_fruit_shape_error", False)
+    cfg.setdefault("entry_confirmed_loss_sec", 1.0)
+    cfg.setdefault("parallel_entry_staging_m", 0.0)
+    if not 0.0 <= float(cfg["parallel_entry_staging_m"]) <= 0.040:
+        raise ValueError("parallel_entry_staging_m must be between 0 and 0.04 m")
     cfg.setdefault("target_visibility_depth_gate_m", 0.080)
     cfg.setdefault("grasp_retry_step_m", 0.010)
     cfg.setdefault("retry_near_truss_m", 0.050)
     cfg.setdefault("retreat_distance_m", 0.050)
+    cfg.setdefault("grasp_twist_deg", 0.0)
+    cfg.setdefault("grasp_twist_before_pull_deg", 10.0)
+    cfg["grasp_twist_deg"] = float(cfg["grasp_twist_deg"])
+    twist_lead = cfg["grasp_twist_before_pull_deg"]
+    if twist_lead is not None:
+        twist_lead = cfg["grasp_twist_before_pull_deg"] = float(twist_lead)
+    if (not -180.0 <= cfg["grasp_twist_deg"] <= 180.0
+            or twist_lead is not None and not 0.0 <= twist_lead <= 180.0):
+        raise ValueError("invalid grasp twist angles")
     cfg.setdefault("retreat_q1_distance_m", 0.100)
     cfg.setdefault("retreat_initial_pull_m", 0.050)
     cfg.setdefault("retreat_timeout_sec", 360.0)
@@ -76,6 +93,7 @@ def load(path):
         "release_calibration_valid",
         "result_unknown_retry",
         "entry_require_mask_and_3d",
+        "reobserve_on_fruit_shape_error",
     ):
         if type(cfg[key]) is not bool:
             raise ValueError(key + " must be boolean")
@@ -108,6 +126,10 @@ def load(path):
         "entry_target_association_gate_m",
         "entry_target_association_ambiguity_m",
         "entry_strict_association_gate_m",
+        "entry_surface_gate_m",
+        "entry_geometry_refresh_sec",
+        "entry_reobserve_timeout_sec",
+        "entry_confirmed_loss_sec",
         "target_visibility_depth_gate_m",
     ):
         if not math.isfinite(float(cfg[key])) or cfg[key] <= 0:

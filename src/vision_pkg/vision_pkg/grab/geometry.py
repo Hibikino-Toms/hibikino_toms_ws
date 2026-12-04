@@ -4,6 +4,7 @@ import math
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
+from vision_pkg.cutting.geometry import deproject, project
 
 
 def rotation_y(angle):
@@ -97,6 +98,10 @@ class FingerGeometry:
         return np.vstack(tips)
 
 
+class FruitShapeError(ValueError):
+    """The depth points do not support a usable 3D fruit centre."""
+
+
 def fit_fruit(frame, detection, cfg, gap_axis_camera=None, *, include_surface=False):
     mask = detection.get("mask")
     if mask is None:
@@ -139,29 +144,69 @@ def fit_fruit(frame, detection, cfg, gap_axis_camera=None, *, include_surface=Fa
     full_points, depth, u, v = (
         full_points[inlier], depth[inlier], u[inlier], v[inlier]
     )
-    stride = max(1, len(full_points) // 1200)
-    sample = np.arange(0, len(full_points), stride)
-    points = full_points[sample]
-    centre0 = np.median(points, axis=0)
-    centre0[2] += 0.02
-    lo, hi = 0.005, 0.100
+    diameter, axis = fruit_diameter(full_points, cfg, gap_axis_camera)
+    pixels = np.column_stack((u, v))
+    median_uv = np.median(pixels, axis=0)
+    seed_uv = pixels[np.argmin(np.sum((pixels - median_uv)**2, axis=1))]
+    ray = deproject(seed_uv, 1.0, frame.intr)
+    points = full_points[::max(1, math.ceil(len(full_points) / 1200))]
+    surface_z = float(np.median(depth))
+    front_z = float(np.percentile(depth, 10))
+    lo = 0.005
+    hi = cfg["maximum_diameter_m"] / 2 + cfg["position_uncertainty_m"]
+    lateral = np.percentile(full_points[:, :2], [2, 98], axis=0)
+    radius0 = float(np.clip(max(lateral[1] - lateral[0]) / 2, lo, hi))
+    centre0 = ray * max(surface_z, front_z + radius0 / np.linalg.norm(ray))
     fit = least_squares(
         lambda x: np.linalg.norm(points - x[:3], axis=1) - x[3],
-        np.r_[centre0, (lo + hi) / 2],
+        np.r_[centre0, radius0],
         bounds=(np.r_[centre0 - 0.08, lo], np.r_[centre0 + 0.08, hi]),
         loss="soft_l1",
         f_scale=0.002,
     )
-    diameter, axis = fruit_diameter(full_points, cfg, gap_axis_camera)
-    residual = np.median(abs(fit.fun))
-    centre = fit.x[:3]
-    if residual > cfg["maximum_sphere_fit_error_m"] or centre[2] < np.median(depth):
-        raise ValueError("fruit shape/depth fit inconsistent")
+    residual = float(np.median(abs(fit.fun)))
+    centre, radius = fit.x[:3], float(fit.x[3])
+    uv = project(centre, frame.intr) if centre[2] > 0 else np.full(2, np.nan)
+    # A shallow patch can fit the side of a sphere centred outside the fruit.
+    # Check the reprojection against the measured silhouette before using it as an aim.
+    spans = np.ptp(np.percentile(pixels, [5, 95], axis=0), axis=0)
+    central = np.all(abs(uv - seed_uv) <= np.maximum(8.0, 0.35 * spans))
+    supported = False
+    if central:
+        x, y = np.rint(uv).astype(int)
+        supported = (
+            0 <= y < mask.shape[0] and 0 <= x < mask.shape[1] and mask[y, x]
+            and np.any(np.sum((pixels - uv)**2, axis=1) <= 8.0**2)
+        )
+    method = "free_sphere"
+    if not supported:
+        # Refit depth and radius on the calibrated ray through a supported
+        # central pixel. Keep the same residual test and metric surface points.
+        anchored = least_squares(
+            lambda x: np.linalg.norm(points - ray * x[0], axis=1) - x[1],
+            [centre0[2], radius0],
+            bounds=([surface_z, max(lo, 0.8 * radius0)],
+                    [surface_z + hi, min(hi, 1.5 * radius0)]),
+            loss="soft_l1", f_scale=0.002,
+        )
+        centre, radius = ray * anchored.x[0], float(anchored.x[1])
+        residual = float(np.median(abs(anchored.fun)))
+        method = "mask_anchored_sphere"
+        uv = project(centre, frame.intr)
+    if residual > cfg["maximum_sphere_fit_error_m"]:
+        raise FruitShapeError(f"fruit {method} residual {residual * 1000:.1f} mm exceeds limit")
+    if centre[2] < surface_z:
+        raise FruitShapeError(
+            f"fruit sphere centre {(surface_z - centre[2]) * 1000:.1f} mm in front of median surface"
+        )
     fruit = dict(
         centre=centre,
+        sphere_radius_m=radius,
+        centre_method=method,
+        centre_pixel=uv.tolist(),
         diameter=diameter,
         diameter_axis_camera=axis.tolist(),
-        front=np.percentile(depth, 10),
+        front=front_z,
         depth_support_fraction=len(full_points) / mask_pixel_count,
         uncertainty=max(float(residual), cfg["position_uncertainty_m"]),
         pixels=[float(np.median(u)), float(np.median(v))],

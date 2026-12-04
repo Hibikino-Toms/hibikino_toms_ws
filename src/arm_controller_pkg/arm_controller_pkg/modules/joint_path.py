@@ -129,18 +129,18 @@ class JointPathMotion:
         h = path.intervals[:, None, None]
         slope = 3 * np.diff(path.controls, axis=1) / h
         curvature = 2 * np.diff(slope, axis=1) / h
+        peak_slope = float(np.max(np.abs(slope)))
+        stretch = max(0.05, peak_slope / velocity,
+                      math.sqrt(float(np.max(np.abs(curvature))) / (0.6 * acceleration)))
+        self.ends = np.cumsum(path.intervals * stretch)
         self.view_profile = None
         if view_timing:
             ends, speed = _view_path_timing(
                 slope, curvature, path.intervals, velocity, acceleration,
             )
-            self.ends = ends[:, -1]
-            self.view_profile = ends, speed
-        else:
-            peak_slope = float(np.max(np.abs(slope)))
-            stretch = max(0.05, peak_slope / velocity,
-                          math.sqrt(float(np.max(np.abs(curvature))) / (0.6 * acceleration)))
-            self.ends = np.cumsum(path.intervals * stretch)
+            if ends[-1, -1] < self.ends[-1]:
+                self.ends = ends[:, -1]
+                self.view_profile = ends, speed
         self.brake = 0.4 * acceleration / velocity
         if self.ends[-1] >= timeout:
             raise ValueError("continuous path exceeds motion timeout at configured speed")

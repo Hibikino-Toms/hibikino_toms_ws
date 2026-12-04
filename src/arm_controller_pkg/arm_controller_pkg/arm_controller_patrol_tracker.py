@@ -24,6 +24,8 @@ from .modules.patrol_view import camera_pose, orbit, scout_coarse_goal
 
 
 class PatrolTracker(StageTracker):
+    parallel_return_axes = False
+
     def __init__(self):
         super().__init__()
         self.declare_parameter('mission_config', '')
@@ -489,44 +491,53 @@ class PatrolTracker(StageTracker):
                 if now-self.move_started>self.mc['return_timeout_sec']:
                     raise RuntimeError('Y exploration homing timeout')
                 if not self.y_control.startup(time.monotonic()):
-                    self.send_command(q)
-                    self.last_command=list(q)
-                    self.diag.update(reason='exploration_y_homing',measured_joints=list(q))
-                    self.publish_actual(self.solver.forward_kinematics(q))
-                    self.stopped=False
-                    return
-                self.return_y_home=False
-                y=self.stage_position()
+                    if not self.parallel_return_axes:
+                        self.send_command(q)
+                        self.last_command=list(q)
+                        self.diag.update(reason='exploration_y_homing',measured_joints=list(q))
+                        self.publish_actual(self.solver.forward_kinematics(q))
+                        self.stopped=False
+                        return
+                else:
+                    self.return_y_home=False
+                    y=self.stage_position()
             if self.mode=='RETURN' and self.return_z_home:
                 if self.return_z_home_id is None:
                     self.return_z_home_id=self.z_control.backend.home()
                     self.return_z_home_started=now
                     self.hold_sent=False
-                    self.get_logger().info('Harvest return: start measured Z homing before exploration posture')
+                    self.get_logger().info('Harvest return: start measured Z homing')
                 if now-self.return_z_home_started>self.mc['return_timeout_sec']:
                     raise RuntimeError('Z homing timeout after near harvest')
                 state=self.z_control.state or {}
                 if state.get('fault') not in (None,'NONE',''):
                     raise RuntimeError('Z homing fault after near harvest: '+str(state.get('fault')))
-                self._hold_planar(q,'return_z_homing')
-                self.publish_actual(self.solver.forward_kinematics(q))
-                self.stopped=False
                 if not (state.get('homed') is True and state.get('busy') is False
                         and state.get('command_id')==self.return_z_home_id):
-                    self.diag.update(reason='return_z_homing',z_home_command_id=self.return_z_home_id,
-                        z_state=state,measured_joints=list(q))
-                    return
-                self.return_z_home=False
-                self.return_z_home_id=None
-                self.return_z_home_started=None
-                self.move_started=now
-                self.hold_sent=False
-                self.get_logger().info('Harvest return: Z origin verified; move to exploration posture')
-            if y is None:
+                    if not self.parallel_return_axes:
+                        self._hold_planar(q,'return_z_homing')
+                        self.publish_actual(self.solver.forward_kinematics(q))
+                        self.stopped=False
+                        self.diag.update(reason='return_z_homing',z_home_command_id=self.return_z_home_id,
+                            z_state=state,measured_joints=list(q))
+                        return
+                else:
+                    self.return_z_home=False
+                    self.return_z_home_id=None
+                    self.return_z_home_started=None
+                    if not self.parallel_return_axes:
+                        self.move_started=now
+                    self.hold_sent=False
+                    self.get_logger().info('Harvest return: Z origin verified')
+            if y is None and not (self.mode=='RETURN' and self.return_y_home):
                 raise RuntimeError('Y reference lost during mission; restart required')
             self.publish_actual(self.solver.forward_kinematics(q))
             self.joints_pub.publish(Float64MultiArray(data=list(q)))
-            self._measure_stop(q,y,z,time.monotonic())
+            if self.mode=='RETURN' and (self.return_y_home or self.return_z_home):
+                self.samples.clear()
+                self.stopped=False
+            else:
+                self._measure_stop(q,y,z,time.monotonic())
             if self.mode=='VIEW':
                 if self.motion is None and self.view_error is None:
                     try:
@@ -563,9 +574,10 @@ class PatrolTracker(StageTracker):
                 self.last_command=list(cmd)
                 if self.mc['exploration_y_m']!=0:
                     self.y_control.command(self.mc['exploration_y_m'],time.monotonic())
-                if self.z_move_id is None and not self.z_control.state['busy']:
+                if not self.return_z_home and self.z_move_id is None and not self.z_control.state['busy']:
                     self.z_move_id=self.z_control.backend.move(self.mc['exploration_z_m'],self.z_control.cfg['speed_m_s'])
-                self.arrived=bool(done and abs(y-self.mc['exploration_y_m'])<=self.mc['linear_arrival_m']
+                self.arrived=bool(done and not self.return_y_home and not self.return_z_home
+                    and abs(y-self.mc['exploration_y_m'])<=self.mc['linear_arrival_m']
                     and abs(z-self.mc['exploration_z_m'])<=self.mc['linear_arrival_m']
                     and self.z_control.state['command_id']==self.z_move_id and self.stopped)
             else:

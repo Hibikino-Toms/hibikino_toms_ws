@@ -342,6 +342,76 @@ def certify_deployment(
     return True
 
 
+def plan_entry_staging(frame, q, y, z, current, plan, solver, geometry, robot, cfg):
+    """Find a short prefix with clearance for independent arm, rail, lift and EE timing."""
+    q, current, goal = np.asarray(q), np.asarray(current), np.asarray(plan["degrees"])
+    target = robot["target"]
+    z_goal = float(plan["waypoints"][0]["z_m"])
+    tree, _, _ = frame.metadata["tomato_sweep"]  # Include the target during preshape.
+    if tree is None:
+        return None
+
+    # Bound each finger separately. The two fingers may finish at different
+    # times, so their individual sweeps must fit throughout roll travel.
+    roll_steps = max(1, math.ceil(abs(goal[0] - current[0]) / 3.0))
+    finger_steps = max(1, math.ceil(max(abs(goal[1:] - current[1:])) / 3.0))
+    hand = np.asarray([
+        geometry.points([roll, right, left]).reshape(2, -1, 3)
+        for roll in np.linspace(current[0], goal[0], roll_steps + 1)
+        for right, left in np.linspace(current[1:], goal[1:], finger_steps + 1)
+    ])
+    lower, upper = hand.min(axis=(0, 2)), hand.max(axis=(0, 2))
+    corner_signs = np.indices((2, 2, 2)).reshape(3, -1).T
+    corners = np.where(corner_signs[None, :, :], upper[:, None, :], lower[:, None, :])
+    tip_radius = float(np.max(np.linalg.norm(corners, axis=-1)))
+    hand_margin = math.radians(1.5) * (
+        (tip_radius if goal[0] != current[0] else 0.0)
+        + (geometry.length + np.linalg.norm(geometry.tip_size) if np.any(goal[1:] != current[1:]) else 0.0)
+    )
+    arm_radius = sum(solver.lengths) + np.linalg.norm(cfg["j3_to_horn_m"]) + tip_radius
+    obstacles = tree.data
+
+    def clear(joints, rail):
+        joint_steps = max(1, math.ceil(math.degrees(max(abs(joints - q)))))
+        swept = []
+        for sample in np.linspace(q, joints, joint_steps + 1):
+            pose = tool_pose(solver, sample, 0.0, 0.0, target, cfg)
+            swept.append(corners @ pose[:3, :3].T + pose[:3, 3])
+        swept = np.asarray(swept)
+        joint_margin = arm_radius * sum(abs(joints - q)) / (2 * joint_steps)
+        margin = cfg["clearance_margin_m"] + hand_margin + joint_margin + 0.003
+        low = swept.min(axis=(0, 2)) + [0.0, min(y, rail), min(z, z_goal)] - margin
+        high = swept.max(axis=(0, 2)) + [0.0, max(y, rail), max(z, z_goal)] + margin
+        return not any(np.any(np.all((obstacles >= lo) & (obstacles <= hi), axis=1))
+                       for lo, hi in zip(low, high))
+
+    origin = solver.forward_kinematics(q)
+    stage = robot["y_stage_tracking"]
+    rail_max = stage.get("goal_max_m", stage["max_position_m"] - stage["upper_margin_m"])
+    candidates = []
+    for point in plan["waypoints"][:-1]:
+        joints = np.asarray(point["joints"])
+        end = solver.forward_kinematics(joints)
+        if (np.linalg.norm(end[:2] - origin[:2]) > cfg["parallel_entry_staging_m"]
+                or max(abs(joints - q)) > math.radians(10.0)):
+            break
+        if max(abs(joints - q)) > math.radians(0.3):
+            candidates.append((joints, end))
+    for joints, end in reversed(candidates):
+        # Assign up to 10 mm of the planned world-Y displacement to the rail.
+        # Keep room above the lower switch for an ordinary position return.
+        rail = float(np.clip(y + 0.5 * (end[1] - origin[1]), y - 0.010, y + 0.010))
+        if 0.020 <= min(y, rail) and rail <= rail_max and abs(rail - y) > 0.003:
+            seed = solver.solve_tracking([end[0], end[1] + y - rail, end[2]], joints)
+            if seed.success and max(abs(seed.joints - q)) <= math.radians(10.0) and clear(seed.joints, rail):
+                return dict(joints=seed.joints.tolist(), y_m=rail, z_m=z_goal)
+        if clear(joints, y):
+            return dict(joints=joints.tolist(), z_m=z_goal)
+    if abs(z_goal - z) > 0.002 and clear(q, y):
+        return dict(joints=q.tolist(), z_m=z_goal)
+    return None
+
+
 def plan_retreat(joints, y, z, solver, robot, cfg, return_pose):
     """Plan a straight reverse-entry pull, then an arm-only move toward Q1.
 

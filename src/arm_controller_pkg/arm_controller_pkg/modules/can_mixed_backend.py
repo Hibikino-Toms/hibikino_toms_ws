@@ -116,9 +116,11 @@ class _RmdSerialBridge:
         self._request(f"CONFIG,{x8_low},{x8_high},{x6_low},{x6_high}", "OK,CONFIG")
         self._request("ARM", "OK,ARMED", timeout=1.5)
 
-    def move(self, x8_cdeg: int, x6_cdeg: int, speed_dps: int):
+    def move(self, x8_cdeg: int, x6_cdeg: int, speed_dps: int, x6_speed_dps: int | None = None):
+        if x6_speed_dps is None:
+            x6_speed_dps = speed_dps
         seq = self._next_seq()
-        self._request(f"MOVE,{seq},{x8_cdeg},{x6_cdeg},{speed_dps},{speed_dps}",
+        self._request(f"MOVE,{seq},{x8_cdeg},{x6_cdeg},{speed_dps},{x6_speed_dps}",
                       f"OK,MOVE,{seq}")
 
     def start_heartbeat(self, period_sec: float = 0.15):
@@ -429,12 +431,28 @@ class CanMixedMotorBackend:
                 not 0.0 <= self.joint_recovery_allowance_deg <= 5.0):
             raise ValueError("joint recovery allowance must be between 0 and 5 degrees")
         self.joint_recovery_allowance_rad = math.radians(self.joint_recovery_allowance_deg)
+        upper_allowances_deg = [
+            float(self.params.get(name, {}).get(
+                "upper_recovery_allowance_deg", self.joint_recovery_allowance_deg
+            )) for name in ("q1", "q2")
+        ] + [self.joint_recovery_allowance_deg]
+        if any(not math.isfinite(value) or not 0.0 <= value <= 5.0
+               for value in upper_allowances_deg):
+            raise ValueError("joint upper recovery allowances must be between 0 and 5 degrees")
+        self.measured_limits_rad = [
+            (low - self.joint_recovery_allowance_rad, high + math.radians(upper))
+            for (low, high), upper in zip(self.joint_limits_rad, upper_allowances_deg)
+        ]
         self.bridge = None
         self.q3 = None
         self.active = False
         self.calibration = None
         self.motor_bounds = None
         self.max_speed_dps = int(self.params.get("max_command_speed_dps", 15))
+        self.speed_following_sec = float(self.params.get("speed_following_sec", 0.0))
+        if not math.isfinite(self.speed_following_sec) or self.speed_following_sec < 0.0:
+            raise ValueError("invalid RMD speed_following_sec")
+        self.last_rmd_goal = None
         self.bridge_timeout = float(self.params.get("communication_timeout_sec", 0.8))
         self.q3_trim_deg = float(self.params.get("q3", {}).get("angle_trim_deg", 0.0))
         self.q3_direction = self.params.get("q3", {}).get("direction", 1)
@@ -492,10 +510,8 @@ class CanMixedMotorBackend:
         # configured recovery allowance, so a small boundary overshoot can arm
         # and be driven inward. send_joints still enforces the stricter command
         # interval before any MOVE is sent.
-        read_margin = self.joint_recovery_allowance_rad
-        for axis, limit in zip(("q1", "q2"), self.joint_limits_rad[:2]):
-            values = [self._motor_target(float(limit[0])-read_margin, axis),
-                      self._motor_target(float(limit[1])+read_margin, axis)]
+        for axis, (low, high) in zip(("q1", "q2"), self.measured_limits_rad[:2]):
+            values = [self._motor_target(low, axis), self._motor_target(high, axis)]
             result.extend([min(values), max(values)])
         return result
 
@@ -515,13 +531,15 @@ class CanMixedMotorBackend:
                 f"X6 ID1={state['x6_position_cdeg']/100:.2f}deg. Set each q axis direction and "
                 "a physically verified reference_joint_deg/reference_motor_cdeg in YAML, then set calibration_valid=true.")
         self.calibration = {"q1": q1cal, "q2": q2cal}
-        for name, position, calibration, limit in (
-                ("q1", state["x8_position_cdeg"], q1cal, self.joint_limits_rad[0]),
-                ("q2", state["x6_position_cdeg"], q2cal, self.joint_limits_rad[1])):
+        for name, position, (low, high) in (
+                ("q1", state["x8_position_cdeg"], self.measured_limits_rad[0]),
+                ("q2", state["x6_position_cdeg"], self.measured_limits_rad[1])):
             q = self._joint_from_position(position, name)
-            margin = self.joint_recovery_allowance_rad
-            if not limit[0]-margin <= q <= limit[1]+margin:
-                raise RuntimeError(f"{name} motor reading implies joint {math.degrees(q):.2f}deg outside configured limits")
+            if not low <= q <= high:
+                raise RuntimeError(
+                    f"{name} motor reading implies joint {math.degrees(q):.2f}deg "
+                    f"outside recovery limits [{math.degrees(low):.2f}, {math.degrees(high):.2f}]deg"
+                )
         self.motor_bounds = self._derive_bounds()
         if any(abs(value) > 72000 for value in self.motor_bounds):
             raise ValueError("derived RMD raw position limits exceed bridge's +/-720deg safety window")
@@ -566,10 +584,11 @@ class CanMixedMotorBackend:
             q1 = self._joint_from_position(state["x8_position_cdeg"], "q1")
             q2 = self._joint_from_position(state["x6_position_cdeg"], "q2")
             q3 = self.q3.read_joint()
-            for index, q in enumerate((q1, q2, q3)):
-                low, high = self.joint_limits_rad[index]
-                if q < low-self.joint_recovery_allowance_rad or q > high+self.joint_recovery_allowance_rad:
-                    raise RuntimeError(f"q{index+1} measured angle {math.degrees(q):.2f}deg outside joint limits")
+            for index, (q, (low, high)) in enumerate(
+                zip((q1, q2, q3), self.measured_limits_rad), start=1
+            ):
+                if not low <= q <= high:
+                    raise RuntimeError(f"q{index} measured angle {math.degrees(q):.2f}deg outside recovery limits")
             return [q1, q2, q3]
         except Exception:
             self._safe_stop()
@@ -594,12 +613,33 @@ class CanMixedMotorBackend:
         # in the same control tick; q1 and q2 are sent together by one CAN cycle.
         try:
             self.q3.send_joint(joints_rad[2])
-            self.bridge.move(x8_target, x6_target, self.max_speed_dps)
+            if self.speed_following_sec:
+                now = time.monotonic()
+                targets = (x8_target, x6_target)
+                speeds = self._rmd_move_speeds(targets, now)
+                self.bridge.move(x8_target, x6_target, *speeds)
+                self.last_rmd_goal = (now, targets)
+                self.last_state.update(x8_goal_speed_dps=speeds[0], x6_goal_speed_dps=speeds[1])
+            else:
+                self.bridge.move(x8_target, x6_target, self.max_speed_dps)
         except Exception:
             self._safe_stop()
             raise
 
+    def _rmd_move_speeds(self, targets, now):
+        """Follow each commanded axis rate with room to recover measured lag."""
+        measured = (self.last_state["x8_position_cdeg"], self.last_state["x6_position_cdeg"])
+        previous_time, previous_targets = self.last_rmd_goal or (now, targets)
+        elapsed = now - previous_time
+        speeds = []
+        for target, actual, previous in zip(targets, measured, previous_targets):
+            nominal = abs(target - previous) / (100.0 * elapsed) if 0.025 <= elapsed <= 0.35 else 0.0
+            following = abs(target - actual) / (100.0 * self.speed_following_sec)
+            speeds.append(min(self.max_speed_dps, max(1, math.ceil(max(nominal, following)))))
+        return speeds
+
     def _safe_stop(self):
+        self.last_rmd_goal = None
         if self.bridge is not None:
             self.bridge.stop()
         if self.q3 is not None:
