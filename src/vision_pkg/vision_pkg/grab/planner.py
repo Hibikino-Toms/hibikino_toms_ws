@@ -4,7 +4,7 @@ import math
 import json
 import numpy as np
 from arm_controller_pkg.modules.joint_path import JointPath
-from .geometry import collision_check, rotation_y
+from .geometry import collision_check, grasp_roll_target, record_sweep, rotation_y, stem_in_grasp
 
 ENTRY_IK_MAX_JOINT_STEP_RAD = 0.25
 
@@ -192,6 +192,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                 tool = tool_pose(solver, seed, y, height, target, cfg)
                 clear, why, margin = collision_check(
                     frame, geometry, tool, degrees, cfg,
+                    allow_tip_contact=True,
                     path="entry", waypoint_index=i, waypoint_count=steps + 1,
                     yaw_offset_deg=float(yaw_offset),
                     target_detection_index=target_detection_index,
@@ -199,6 +200,14 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                 if not clear:
                     reason = why
                     break
+                if i >= steps - 1:
+                    stem = stem_in_grasp(frame, geometry, tool, degrees, cfg)
+                    if stem:
+                        reason = "stem_in_grasp"
+                        record_sweep(frame, reason, path="entry_grasp_zone", waypoint_index=i,
+                                     target_detection_index=target_detection_index,
+                                     servo_deg=degrees, **stem)
+                        break
                 if margin is not None and (clearance is None or margin < clearance):
                     clearance = margin
                 waypoints.append(
@@ -213,6 +222,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                     certify_waypoints(
                         frame, samples,
                         y, solver, geometry, degrees, target, cfg, path="continuous_entry",
+                        allow_tip_contact=True,
                         target_detection_index=target_detection_index,
                     )
                     if aligned_entry:
@@ -307,6 +317,53 @@ def continuous_samples(start, waypoints, limits):
     ]
 
 
+def certify_view_y(frame, path, start_y, goal_y, z, solver, geometry, degrees, target, cfg,
+                   *, order, **context):
+    """Check both fingertip sweeps, allowing arbitrary relative arm/Y timing."""
+    tree, sources, _ = frame.metadata["tomato_sweep"]
+    if tree is None:
+        return
+    fingers = geometry.points(degrees).reshape(2, -1, 3)
+    radius = sum(solver.lengths) + np.linalg.norm(cfg["j3_to_horn_m"]) + np.max(
+        np.linalg.norm(fingers, axis=-1),
+    )
+    def bounds(joints):
+        tool = tool_pose(solver, joints, 0.0, z, target, cfg)
+        corners = fingers @ tool[:3, :3].T + tool[:3, 3]
+        return corners.min(axis=1), corners.max(axis=1)
+
+    def check(envelopes, y_start, y_end, extra):
+        low, high = np.asarray(envelopes).transpose(1, 0, 2, 3)
+        # Include stage tracking tolerance, Z hold tolerance and space between
+        # arm samples. The rail direction may lag or lead the entire XY curve.
+        margin = cfg["clearance_margin_m"] + extra + np.array([0.0, 0.003, 0.002])
+        low = low.reshape(-1, 3) + [0, min(y_start, y_end), 0] - margin
+        high = high.reshape(-1, 3) + [0, max(y_start, y_end), 0] + margin
+        points = tree.data
+        possible = np.flatnonzero(np.all((points >= low.min(axis=0)) & (points <= high.max(axis=0)), axis=1))
+        if not len(possible):
+            return
+        nearby = points[possible]
+        hits = np.nonzero(np.any(np.all((nearby >= low[:, None]) & (nearby <= high[:, None]), axis=2), axis=0))[0]
+        if len(hits):
+            hit = possible[hits[0]]
+            record_sweep(frame, "occupied_view_y_sweep", obstacle=sources[hit],
+                         tomato_point_m=points[hit].round(5).tolist(), **context)
+            raise ValueError("Y-assisted view sweep occupied")
+
+    if order != "parallel":
+        held_joints = path.controls[0, 0] if order == "before" else path.controls[-1, -1]
+        check([bounds(held_joints)], start_y, goal_y, 0.0)
+    arm_start_y = goal_y if order == "before" else start_y
+    arm_end_y = goal_y if order == "parallel" else arm_start_y
+    for index, segment in enumerate(path.controls):
+        max_speed = 3.0 * radius * np.max(np.sum(np.abs(np.diff(segment, axis=0)), axis=1))
+        n = max(4, math.ceil(max_speed / 0.004))
+        check([bounds(path.sample(index, fraction)) for fraction in np.linspace(0, 1, n + 1)],
+              arm_start_y, arm_end_y, max_speed / (2 * n))
+    record_sweep(frame)
+
+
 def certify_opening_segment(frame, q_start, q_end, y, z, solver, geometry,
                             current_degrees, goal_degrees, target, cfg, *, joint_samples=None):
     """Check the roll and finger sweep along the tracker's joint interpolation."""
@@ -327,7 +384,8 @@ def certify_opening_segment(frame, q_start, q_end, y, z, solver, geometry,
         for roll in rolls:
             for right, left in fingers:
                 clear, reason, _ = collision_check(
-                    frame, geometry, tool, [roll, right, left], cfg, path="entry_ee_sweep",
+                    frame, geometry, tool, [roll, right, left], cfg,
+                    path="entry_ee_sweep", allow_tip_contact=True,
                 )
                 if not clear:
                     raise ValueError("EE sweep " + reason)
@@ -412,6 +470,50 @@ def plan_entry_staging(frame, q, y, z, current, plan, solver, geometry, robot, c
     return None
 
 
+def plan_calyx_lift(frame, joints, y, z, degrees, roll_limits, fruit, solver, geometry, robot, cfg):
+    """Check a short upward bend at the grasp pose before axial pull."""
+    requested = cfg["grasp_calyx_lift_m"]
+    maximum = min(requested, robot["z_tracking"]["max_position_m"] - z)
+    if maximum < 0.004:
+        return dict(reason="insufficient Z clearance to upper limit")
+    pose = tool_pose(solver, joints, y, z, robot["target"], cfg)
+    target_roll = grasp_roll_target(degrees[0], cfg["grasp_twist_deg"], roll_limits)
+    limits = np.sort([degrees[1:], cfg["grasp_close_degrees"]], axis=0)
+    finger_samples = max(2, 1 + math.ceil(np.max(limits[1] - limits[0]) / 3))
+    tip_poses = [
+        (pose[:3, :3] @ centre + pose[:3, 3], pose[:3, :3] @ basis)
+        for right, left in np.linspace(*limits, finger_samples)
+        for centre, basis in geometry.tip_poses([target_roll, right, left])
+    ]
+    tree, sources, _ = frame.metadata["tomato_sweep"]
+    centre = np.asarray(fruit["centre_world"], dtype=float)
+    fruit_clearance = float(fruit.get("sphere_radius_m") or fruit["diameter_m"] / 2)
+    fruit_clearance += cfg["position_uncertainty_m"]
+    if tree is not None:
+        other_fruit = tree.data[[source["class_name"] == "tomato" for source in sources]]
+        nearby = other_fruit[np.linalg.norm(other_fruit - centre, axis=1) < fruit_clearance + maximum]
+        # Dense fruit can already touch. Allow a lift that opens an existing
+        # contact, while rejecting travel farther into a neighbour.
+        fruit_floor = np.minimum(np.linalg.norm(nearby - centre, axis=1), fruit_clearance)
+        # Include the distance between the sampled finger angles.
+        finger_margin = cfg["clearance_margin_m"] + geometry.length * math.radians(2.5)
+        samples = math.ceil(maximum / 0.001)
+        step_m = maximum / samples
+        for dz in np.linspace(step_m, maximum, samples):
+            step = np.array([0.0, 0.0, dz])
+            if (geometry.nearest_obstacle(
+                    tree, ((centre + step, basis) for centre, basis in tip_poses)
+                )[0] <= finger_margin
+                    or np.any(np.linalg.norm(nearby - (centre + step), axis=1) < fruit_floor - 0.001)):
+                maximum = dz - step_m
+                break
+    if maximum < 0.004:
+        return dict(reason="upward path occupied")
+    return dict(reason="prechecked", lift_m=float(maximum), start_z_m=float(z), start_y_m=float(y),
+                joints=list(joints), start_roll_deg=degrees[0], target_roll_deg=target_roll,
+                finger_limits_deg=limits.tolist())
+
+
 def plan_retreat(joints, y, z, solver, robot, cfg, return_pose):
     """Plan a straight reverse-entry pull, then an arm-only move toward Q1.
 
@@ -481,7 +583,7 @@ def plan_retreat(joints, y, z, solver, robot, cfg, return_pose):
         distance = distance_mm / 1000.0
         desired = pull_tool + q1_direction * distance
         ik = solve_tool_xy(desired, pull_stage, pull_solution.joints)
-        if ik.success:
+        if ik.success and minimum_joint_margin_deg(ik.joints, solver.limits) >= 1.0:
             q1_solution, q1_distance = ik, distance
             break
     if q1_solution is None:

@@ -86,7 +86,7 @@ class GrabPreview(Node):
         t, q = transform.translation, transform.rotation
         view_rotation = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
         tool = np.asarray(plan["waypoints"][-1]["tool"])
-        points = self.geometry.points(plan["degrees"])[::12]
+        points = self.geometry.points(plan["degrees"])
         world = points @ tool[:3, :3].T + tool[:3, 3]
         optical = (world - [t.x, t.y, t.z]) @ view_rotation
         intr = from_packet(info, packet)

@@ -5,6 +5,9 @@ import math
 import numpy as np
 
 
+RETRACE_JOIN_TOLERANCE_RAD = 0.003
+
+
 class JointPath:
     """Cubic segments with shared tangents and a stationary start and end."""
 
@@ -71,8 +74,37 @@ class JointPath:
         path.intervals = np.asarray(intervals)[::-1]
         return path
 
+    @classmethod
+    def join_retraces(cls, legs, limits):
+        """Join reversed curves with only small connectors at their original joins."""
+        curves, intervals, stops = [], [], []
+        for points, prefix in legs:
+            path = cls(points[0], points[1:], limits).reverse_prefix(*prefix)
+            start = path.controls[0, 0]
+            if curves:
+                end = curves[-1][-1]
+                gap = float(np.max(np.abs(start - end)))
+                if gap > RETRACE_JOIN_TOLERANCE_RAD:
+                    raise ValueError("retrace join differs from the saved path")
+                stops.append(len(curves))
+                if gap > 0.0:
+                    # The previous command stopped here and the next curve
+                    # started from its measured encoder pose.
+                    curves.append([end, end, start, start])
+                    intervals.append(math.sqrt(max(gap, RETRACE_JOIN_TOLERANCE_RAD)))
+                    stops.append(len(curves))
+            curves.extend(path.controls)
+            intervals.extend(path.intervals)
+        if not 2 <= len(curves) <= 128 or not stops:
+            raise ValueError("invalid combined retrace length")
+        path = object.__new__(cls)
+        path.controls = np.asarray(curves)
+        path.intervals = np.asarray(intervals)
+        path.stop_boundaries = stops
+        return path
 
-def _view_path_timing(slope, curvature, intervals, velocity, acceleration):
+
+def _view_path_timing(slope, curvature, intervals, velocity, acceleration, stop_boundaries=()):
     """Assign a continuous path speed using local Bézier derivative bounds."""
     # Bound each small span independently using the derivative control hulls.
     fractions = np.linspace(0.0, 1.0, 13)[None, :, None]
@@ -101,6 +133,8 @@ def _view_path_timing(slope, curvature, intervals, velocity, acceleration):
         0.65 * nominal / np.maximum(curvature_bound, 1e-12),
     ).clip(max=20.0**2)  # Same maximum path-parameter rate as the uniform timing.
     speed_sq = np.minimum(np.r_[0.0, caps], np.r_[caps, 0.0])
+    for boundary in stop_boundaries:
+        speed_sq[boundary * (fractions.shape[1] - 1)] = 0.0
     max_change = 2 * spans * (0.35 * nominal) / np.maximum(slope_bound, 1e-12)
     # The passes propagate the start/end stops and upcoming speed limits.
     for i, change in enumerate(max_change):
@@ -134,11 +168,12 @@ class JointPathMotion:
                       math.sqrt(float(np.max(np.abs(curvature))) / (0.6 * acceleration)))
         self.ends = np.cumsum(path.intervals * stretch)
         self.view_profile = None
-        if view_timing:
+        stop_boundaries = getattr(path, "stop_boundaries", ())
+        if view_timing or stop_boundaries:
             ends, speed = _view_path_timing(
-                slope, curvature, path.intervals, velocity, acceleration,
+                slope, curvature, path.intervals, velocity, acceleration, stop_boundaries,
             )
-            if ends[-1, -1] < self.ends[-1]:
+            if stop_boundaries or ends[-1, -1] < self.ends[-1]:
                 self.ends = ends[:, -1]
                 self.view_profile = ends, speed
         self.brake = 0.4 * acceleration / velocity
@@ -148,6 +183,9 @@ class JointPathMotion:
         self.previous = None
         self.elapsed = 0.
         self.rate = 0. if np.any(path.controls[0, 0] != path.controls[0, 1]) else 1.
+        if stop_boundaries:
+            # Its timing profile already ramps up from zero path velocity.
+            self.rate = 1.0
         self.index = 0  # Number of path waypoints passed by the commanded trajectory.
         self.fraction = 0.
         self.pausing = False

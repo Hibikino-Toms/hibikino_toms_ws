@@ -266,15 +266,17 @@ class PatrolSupervisor(Node):
                 or self.odom and stamp<=self.odom[0]['stamp']):
             return
         now=time.monotonic()
-        stopped=(math.sqrt(t.linear.x**2+t.linear.y**2+t.linear.z**2)<=self.nc['stop_linear_m_s']
-                 and max(abs(t.angular.x),abs(t.angular.y),abs(t.angular.z))<=self.nc['stop_angular_rad_s'])
+        linear_speed=math.sqrt(t.linear.x**2+t.linear.y**2+t.linear.z**2)
+        angular_speed=max(abs(t.angular.x),abs(t.angular.y),abs(t.angular.z))
+        stopped=(linear_speed<=self.nc['stop_linear_m_s'] and angular_speed<=self.nc['stop_angular_rad_s'])
         gap=self.odom is not None and now-self.odom[1]>self.nc['odom_timeout_sec']
         if not stopped or gap:
             self.odom_still_since=None
         elif self.odom_still_since is None:
             self.odom_still_since=now
         yaw=math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
-        sample=dict(stamp=stamp,pose=[p.x,p.y,yaw],frame=msg.header.frame_id,stopped=stopped)
+        sample=dict(stamp=stamp,pose=[p.x,p.y,yaw],frame=msg.header.frame_id,stopped=stopped,
+                    linear_m_s=linear_speed,angular_rad_s=angular_speed)
         self.odom=(sample,now)
         self.odom_history.append(sample)
         if self.straight:

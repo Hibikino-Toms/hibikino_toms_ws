@@ -466,8 +466,9 @@ harvest:  # 近接把持・収穫シーケンスの設定
   retreat_distance_m: 0.05  # 進入方向と逆へ引く距離
   grasp_twist_deg: 60.0  # 把持したままID2でひねる角度（度、符号で優先方向、0で無効）
   grasp_twist_before_pull_deg: null  # nullはひねりの実測到達を待つ。角度を指定すると途中から引き戻す
+  grasp_calyx_lift_m: 0.0  # ひねり後は上昇を省き、そのまま引き戻す。0で上昇なし
   retreat_q1_distance_m: 0.15  # Q1側へ追加で引く距離
-  grasp_no_contact_retries: 3  # 把持接触なしの再試行回数
+  grasp_no_contact_retries: 1  # 把持接触なしの補正を1回試し、未確認なら別の果実へ進む
   grasp_retry_step_m: 0.01  # 把持再試行1回あたりの移動量
   retry_near_truss_m: 0.05  # 房中心近くで上方向再試行する距離条件
   initial_ee_degrees:  # 収穫工程開始時のID2・ID3・ID4角度
@@ -482,12 +483,13 @@ harvest:  # 近接把持・収穫シーケンスの設定
   horn_forward_m: 0.0  # ホーンから前方へのオフセット
   finger_thickness_m: 0.004  # 指の厚み
   cushion_thickness_m: 0.005  # 指クッションの厚み
-  finger_length_m: 0.07  # ホーン軸から指先までの長さ
-  finger_tip_gap_straight_m: 0.028  # 指が直線時の先端内側間隔
+  finger_length_m: 0.07  # ホーン軸中心から指先中心までの距離
+  finger_tip_lateral_offset_m: 0.0095  # 指が直線時のホーン軸中心から指先中心までの外向き横ずれ（片側、m）
+  finger_tip_gap_straight_m: 0.045  # 指が直線時の先端内側間隔
   finger_tip_box_m:  # 干渉判定に使う指先簡易寸法（XYZ）
-  - 0.001
   - 0.003
-  - 0.001
+  - 0.005
+  - 0.005
   grasp_close_degrees:  # 統合LaunchがID3上限・ID4下限から上書きする閉じ位置
   - 198.0
   - 162.0
@@ -498,29 +500,35 @@ harvest:  # 近接把持・収穫シーケンスの設定
   - 0.08
   - -0.113
   camera_depth_origin_x_m: -0.009  # 深度原点の左右補正
-  opening_margin_m: 0.005  # 果径に加える指の開き余裕
+  opening_margin_m: 0.015  # 果径に加える指の開き余裕
   minimum_diameter_m: 0.025  # 扱う果実直径の下限
   maximum_diameter_m: 0.08  # 扱う果実直径の上限
   maximum_sphere_fit_error_m: 0.003  # 球近似を許す最大誤差
   position_uncertainty_m: 0.003  # 位置推定の不確かさ
   clearance_margin_m: 0.001  # 障害物との必要余裕
+  entry_tip_contact_allowance_m: 0.001  # 進入時に許す指先モデルへの浅い接触。茎を挟む判定には使わない
   fruit_selection:  # 同じRGB-D観測から収穫順を決める設定
     maximum_comparisons: 3  # 経路が成立したときに比較する上位候補の上限
-    fast_clearance_m: 0.003  # 即採用に必要な指先の隙間の余裕（干渉下限に加えて3 mm）
-    fast_joint_margin_deg: 3.0  # 即採用に必要な各関節の指令上限・下限までの余裕
-    similar_clearance_m: 0.001  # 候補間で隙間の差がこの値以内なら同程度とみなす
-    similar_joint_margin_deg: 2.0  # 候補間で関節余裕の差がこの値以内なら同程度とみなす
+    fast_clearance_m: 0.003  # この隙間を下回る候補は接触に近いため、順位をさらに下げる
+    fast_joint_margin_deg: 3.0  # この関節余裕を下回る候補は順位を下げる
+    preferred_clearance_m: 0.025  # 経路全体の指先の隙間。この値を超えた分は順位に加点しない
+    clearance_weight: 3.0  # 隙間が目安より1 mm小さい場合、経路の比較で移動3 mm分を加算
+    obstacle_voxel_cost_m: 0.00015  # 周囲の点群1区画を移動距離の何m分として評価するか。茎は5倍
+    obstacle_neighbourhood_m: 0.025  # 果実の推定表面からこの距離までの隣果・茎を候補比較に使う
   minimum_valid_depth_fraction: 0.3  # 果径推定に必要な有効深度割合
   minimum_surface_points: 80  # 果径推定に必要な深度点数
   maximum_depth_spread_m: 0.05  # 果径推定で許す深度範囲
   waypoint_step_m: 0.01  # 進入経路の補間間隔
   maximum_entry_m: 0.25  # 進入距離上限
   maximum_diameter_change_m: 0.03  # 再観測で許す果径変化
-  entry_replan_shift_m: 0.005  # 経路を更新するXY上の果実中心のずれ
+  entry_replan_shift_m: 0.010  # 経路を更新するXY上の果実中心のずれ
   entry_replan_z_tolerance_m: 0.010  # XY進入中に現在の高さで続けられる果実中心の上下ずれ
   entry_obstacle_max_age_sec: 3.0  # 進入判定に使う障害物点群の最大観測経過時間
+  grasp_stem_max_age_sec: 10.0  # 茎の検出が途切れたときに直前の登録点を保持する時間
+  grasp_stem_margin_m: 0.005  # 指を閉じる範囲の茎検査に加える余裕（m）
   replan_target_gate_m: 0.02  # 再計画で同じ果実とみなす距離
-  maximum_entry_replans: 2  # 進入経路の再計画回数
+  maximum_entry_replans: 0  # 進入中断から戻った後、同じ視点では別の熟果を選ぶ
+  deferred_fruit_gate_m: 0.02  # 見送った果実を停止観測時の3D位置と対応付ける距離上限
   roll_candidates_deg:  # 評価するロール角候補
   - 180.0
   - 150.0
@@ -536,7 +544,16 @@ harvest:  # 近接把持・収穫シーケンスの設定
   reobserve_angles_deg:  # 正面視点から房の周囲へ移動する相対yaw角。進入yaw候補とは別設定
   - 20.0
   - -20.0
-  maximum_reobservations: 0  # 別視点での再観測回数上限。角度リストと小さい方まで実行
+  - 12.0  # 20度側の関節余裕が足りない場合の浅い候補
+  - -12.0
+  - 35.0
+  - -35.0
+  view_stage_max_shift_m: 0.06  # 回り込み1回に使うYステージの変位上限。0で腕だけ
+  view_stage_step_m: 0.02  # Y位置候補の刻み
+  view_stage_speed_m_s: 0.04  # 経路の所要時間比較に使うYの実測相当速度。駆動速度の指令値ではない
+  maximum_reobservations: 3  # 経路が成立する別視点での再観測回数上限
+  side_view_on_entry_retry: true  # 最初の進入中断後、同じ果実へ再進入する前に左右の視点を比較する
+  entry_retry_view_angles_deg: [12.0, -12.0, 20.0, -20.0, 30.0, -30.0]  # 進入再試行時の回り込み角度。実験時は±40度まで指定可能
   reobserve_on_fruit_shape_error: true  # 熟果の球近似が崩れたときだけ、経路を確認して別視点から1回再観測
   front_truss:  # 正面房軸モード。角度は度、距離はm
     enabled: true  # 房軸を確認できた場合に左右を順番に収穫
@@ -565,6 +582,9 @@ harvest:  # 近接把持・収穫シーケンスの設定
   entry_require_mask_and_3d: true  # 前回の中心がマスク付近にあり、3D距離も近い候補だけを採用
   entry_strict_association_gate_m: 0.035  # マスクと3Dを併用するときの中心間距離上限（試行値）
   entry_surface_gate_m: 0.008  # 前回の果実形状から予測した表面と局所深度との差の上限
+  entry_partial_surface_enabled: true  # 球近似が失敗しても、保存した果実表面と新しいマスク・深度が一意に一致すれば進入を維持
+  entry_sweep_max_age_sec: 1.0  # 対象の確認が続いている間の進入経路確認の更新期限
+  entry_grasp_after_pause_max_age_sec: 2.5  # 果実の移動で制動した直後、把持位置を照合する観測の最大経過時間。0で無効
   entry_geometry_refresh_sec: 0.3  # 進入中に球近似と果径を再計測する間隔。局所深度の照合は各観測で実施
   target_visibility_depth_gate_m: 0.12  # 対象果の視認継続を許す深度幅
   completed_fruit_gate_m: 0.01  # 収穫済み果実を除外する距離
@@ -587,7 +607,7 @@ ee:  # 2本指エンドエフェクタの設定
   grasp_close_speed_deg_s: 8.0  # 電流で接触を検出するまでの指の閉じ速度上限（度/秒）
   acceleration_deg_s2: 35.0  # サーボの角加速度指令（度/秒²）
   force_calibration_valid: true  # 電流による接触判定校正を有効にするか
-  contact_current_ma: 250.0  # 把持接触とみなす電流
+  contact_current_ma: 150.0  # 把持接触とみなす電流
   maximum_current_ma: 350.0  # 許容電流の上限
   maximum_current_duration_sec: 1.0  # 最大電流を許す継続時間
   contact_confirm_sec: 0.2  # 接触判定の継続確認時間

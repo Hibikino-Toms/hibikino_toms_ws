@@ -11,8 +11,10 @@ FRUIT_SELECTION_DEFAULTS = {
     "maximum_comparisons": 3,
     "fast_clearance_m": 0.003,
     "fast_joint_margin_deg": 3.0,
-    "similar_clearance_m": 0.001,
-    "similar_joint_margin_deg": 2.0,
+    "preferred_clearance_m": 0.025,
+    "clearance_weight": 3.0,
+    "obstacle_voxel_cost_m": 0.00015,
+    "obstacle_neighbourhood_m": 0.025,
 }
 
 
@@ -21,10 +23,30 @@ def load(path):
     cfg = yaml.safe_load(path.read_text())
     cfg.setdefault("entry_replan_shift_m", 0.005)
     cfg.setdefault("entry_replan_z_tolerance_m", 0.010)
+    cfg.setdefault("entry_partial_surface_enabled", False)
+    cfg["entry_tip_contact_allowance_m"] = float(cfg.get("entry_tip_contact_allowance_m", 0.0))
+    maximum_age = float(cfg["maximum_observation_age_sec"])
+    cfg["entry_sweep_max_age_sec"] = float(cfg.get("entry_sweep_max_age_sec", maximum_age))
+    if not 0 <= cfg["entry_tip_contact_allowance_m"] <= 0.002:
+        raise ValueError("entry_tip_contact_allowance_m must be between 0 and 2 mm")
+    if not maximum_age <= cfg["entry_sweep_max_age_sec"] <= max(2.0, maximum_age):
+        raise ValueError("entry_sweep_max_age_sec must be at least the observation age and at most 2 sec")
     cfg.setdefault("entry_obstacle_max_age_sec", 3.0)
+    cfg["grasp_stem_max_age_sec"] = float(cfg.get("grasp_stem_max_age_sec", 10.0))
+    cfg["grasp_stem_margin_m"] = float(cfg.get("grasp_stem_margin_m", 0.005))
+    if not 0 < cfg["grasp_stem_max_age_sec"] <= 15:
+        raise ValueError("grasp_stem_max_age_sec must be within (0, 15] sec")
+    if not 0 < cfg["grasp_stem_margin_m"] <= 0.015:
+        raise ValueError("grasp_stem_margin_m must be within (0, 0.015] m")
     cfg.setdefault("entry_continue_after_segment", 6)
     cfg.setdefault("replan_target_gate_m", 0.020)
     cfg.setdefault("maximum_entry_replans", 2)
+    cfg["entry_grasp_after_pause_max_age_sec"] = float(cfg.get("entry_grasp_after_pause_max_age_sec", 0.0))
+    cfg["deferred_fruit_gate_m"] = float(cfg.get("deferred_fruit_gate_m", 0.020))
+    if not 0.0 <= cfg["entry_grasp_after_pause_max_age_sec"] <= 3.0:
+        raise ValueError("entry_grasp_after_pause_max_age_sec must be between 0 and 3 sec")
+    if not 0.0 < cfg["deferred_fruit_gate_m"] <= 0.04:
+        raise ValueError("deferred_fruit_gate_m must be within (0, 0.04] m")
     cfg.setdefault("grasp_no_contact_retries", 4)
     cfg.setdefault("release_overall_yaw_deg", 90.0)
     cfg.setdefault("maximum_entries_per_truss", 10)
@@ -46,6 +68,10 @@ def load(path):
     cfg.setdefault("retry_near_truss_m", 0.050)
     cfg.setdefault("retreat_distance_m", 0.050)
     cfg.setdefault("grasp_twist_deg", 0.0)
+    cfg.setdefault("grasp_calyx_lift_m", 0.0)
+    cfg["grasp_calyx_lift_m"] = float(cfg["grasp_calyx_lift_m"])
+    if not 0.0 <= cfg["grasp_calyx_lift_m"] <= 0.020:
+        raise ValueError("grasp_calyx_lift_m must be between 0 and 0.020 m")
     cfg.setdefault("grasp_twist_before_pull_deg", 10.0)
     cfg["grasp_twist_deg"] = float(cfg["grasp_twist_deg"])
     twist_lead = cfg["grasp_twist_before_pull_deg"]
@@ -93,6 +119,7 @@ def load(path):
         "release_calibration_valid",
         "result_unknown_retry",
         "entry_require_mask_and_3d",
+        "entry_partial_surface_enabled",
         "reobserve_on_fruit_shape_error",
     ):
         if type(cfg[key]) is not bool:
@@ -184,12 +211,14 @@ def load(path):
     half_spacing = float(cfg["horn_half_spacing_m"])
     if not math.isfinite(half_spacing) or half_spacing <= 0:
         raise ValueError("horn_half_spacing_m must be finite and positive")
-    # The two fingertip box centres sit at +/- horn_half_spacing when straight.
-    # Their inner surfaces therefore equal centre spacing minus box width.
-    if abs(2.0 * half_spacing - (
-            float(cfg["finger_tip_gap_straight_m"]) + tip_box[0])) > 0.001:
+    lateral_offset = float(cfg.get("finger_tip_lateral_offset_m", 0.0))
+    if not math.isfinite(lateral_offset) or abs(lateral_offset) >= float(cfg["finger_length_m"]):
+        raise ValueError("finger_tip_lateral_offset_m must be finite and smaller in magnitude than finger_length_m")
+    cfg["finger_tip_lateral_offset_m"] = lateral_offset
+    straight_gap = 2.0 * (half_spacing + lateral_offset) - tip_box[0]
+    if straight_gap <= 0.0 or abs(straight_gap - float(cfg["finger_tip_gap_straight_m"])) > 0.001:
         raise ValueError(
-            "horn spacing, straight tip gap, and fingertip width are inconsistent"
+            "horn spacing, fingertip lateral offset, straight tip gap, and fingertip width are inconsistent"
         )
     if float(cfg["grasp_depth_m"]) > float(cfg["finger_length_m"]):
         raise ValueError("grasp_depth_m cannot exceed finger_length_m")
@@ -204,12 +233,31 @@ def load(path):
     if type(cfg["view_search_exhausted_auto_return"]) is not bool:
         raise ValueError("view_search_exhausted_auto_return must be boolean")
     cfg.setdefault("reobserve_angles_deg", [20.0, -20.0])
+    for key, default, lo, hi in (
+        ("view_stage_max_shift_m", 0.0, 0.0, 0.15),
+        ("view_stage_step_m", 0.020, 0.010, 0.050),
+        ("view_stage_speed_m_s", 0.040, 0.005, 0.15),
+    ):
+        cfg[key] = float(cfg.get(key, default))
+        if not lo <= cfg[key] <= hi:
+            raise ValueError(f"{key} outside supported bounds")
     cfg.setdefault("maximum_reobservations", len(cfg["reobserve_angles_deg"]))
+    cfg.setdefault("side_view_on_entry_retry", False)
+    if type(cfg["side_view_on_entry_retry"]) is not bool:
+        raise ValueError("side_view_on_entry_retry must be boolean")
     view_angles = np.asarray(cfg["reobserve_angles_deg"], dtype=float)
     if view_angles.ndim != 1 or not np.isfinite(view_angles).all():
         raise ValueError("reobserve_angles_deg must be a finite angle list")
     if np.any(np.abs(view_angles) > 45.0):
         raise ValueError("reobserve_angles_deg must stay within the 45-degree orbit bound")
+    magnitudes = np.abs(view_angles)
+    cfg.setdefault("entry_retry_view_angles_deg",
+                   view_angles[(magnitudes > 0.0) & (magnitudes <= 40.0)].tolist())
+    retry_angles = np.asarray(cfg["entry_retry_view_angles_deg"], dtype=float)
+    if (retry_angles.ndim != 1 or not np.isfinite(retry_angles).all()
+            or np.any(np.abs(retry_angles) > 40.0) or np.any(retry_angles == 0.0)):
+        raise ValueError("entry_retry_view_angles_deg must be a list of nonzero angles within ±40 degrees")
+    cfg["entry_retry_view_angles_deg"] = retry_angles.tolist()
     if (type(cfg["maximum_reobservations"]) is not int
             or cfg["maximum_reobservations"] < 0):
         raise ValueError("maximum_reobservations must be a non-negative integer")

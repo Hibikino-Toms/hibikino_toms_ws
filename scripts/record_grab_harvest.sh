@@ -47,6 +47,7 @@ case "$move_mode" in
   --nav2)
     motion_defaults=(start_crawler:=true start_lidar:=true start_rviz:=true)
     motion_args=(mode:=navigation straight_patrol:=false start_navigation:=true)
+    motion_topics=(/odom /cmd_vel /cmd_vel_cr)
     ;;
 esac
 mkdir -p "$records_dir"
@@ -186,11 +187,11 @@ bag_pid=$!
 # Readable copies complement the bag: Y state contains the requested goal and
 # decoded Pico telemetry; tracker state contains measured arm/Y/Z and control
 # status; motion state confirms whether each harvest segment completed.
-ros2 topic echo /patrol/tracker_state >"$tracker_diag_file" 2>&1 &
+ros2 topic echo /patrol/tracker_state std_msgs/msg/String >"$tracker_diag_file" 2>&1 &
 tracker_echo_pid=$!
-ros2 topic echo /arm_xy/y/state >"$y_diag_file" 2>&1 &
+ros2 topic echo /arm_xy/y/state std_msgs/msg/String >"$y_diag_file" 2>&1 &
 y_echo_pid=$!
-ros2 topic echo /grab/motion_state >"$motion_diag_file" 2>&1 &
+ros2 topic echo /grab/motion_state std_msgs/msg/String >"$motion_diag_file" 2>&1 &
 motion_echo_pid=$!
 
 # Give rosbag a moment to initialize before launching nodes that publish data.

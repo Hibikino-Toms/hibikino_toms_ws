@@ -26,3 +26,5 @@ right_limits_deg: [90.0, 190.0]
 left_limits_deg: [170.0, 270.0]
 initial_deg: [180.0, 150.0, 210.0]
 maximum_following_error_deg: 10.0
+finger_length_m: 0.070  # サーボホーン中心から指先までの長さ（m）
+finger_tip_gap_straight_m: 0.028  # 両指が180度のときの指先内面間隔（m）

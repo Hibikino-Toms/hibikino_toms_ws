@@ -31,7 +31,9 @@ def test_previous_truss_result_is_rejected_while_grab_handover_is_pending():
     worker.truss_center_world = worker.retreat_motion = worker._async_job_kind = None
     worker.fruit_count = worker.entry_count_truss = worker.index = 2
     worker.entry_status, worker.entry_using_saved_route = "", False
-    worker.grasp_confidence, worker.deferred_fruits = "unconfirmed", []
+    worker.grasp_confidence = "unconfirmed"
+    worker.deferred_fruits_by_view = {}
+    worker.set_search_view(0)
     worker.view_angles_tried = set()
     worker._timing_steps = {}
     worker.cfg = {"front_truss": {"enabled": False}}
@@ -158,10 +160,13 @@ def test_grasp_twist_starts_pull_at_configured_milestone(roll, expected, lead):
         get_logger=lambda: SimpleNamespace(info=lambda _: None),
         change=lambda phase, _: calls.append(phase),
         start_grasp_retreat=lambda confirmed: calls.append(confirmed),
+        phase="TWISTING",
     )
     import time
     hold.ee_received = time.monotonic()
     hold.update_grasp_twist = lambda: GrabHarvest.update_grasp_twist(hold)
+    hold.start_calyx_bend = lambda: GrabHarvest.start_calyx_bend(hold)
+    hold.finish_calyx_bend = lambda: GrabHarvest.finish_calyx_bend(hold)
 
     GrabHarvest.start_grasp_twist(hold)
     assert hold.ee_command == {"token": "grasp-token", "op": "grasp",
@@ -180,6 +185,87 @@ def test_grasp_twist_starts_pull_at_configured_milestone(roll, expected, lead):
     assert calls == ["TWISTING", True]
     assert hold.retreat_motion["twist"]["pull_start_deg"] == hold.ee["degrees"][0]
     assert hold.retreat_motion["twist"]["reached"] == (lead is None)
+
+
+@pytest.mark.parametrize(("z", "neighbour", "expected"), [
+    (.200, None, .012),
+    (.445, None, .005),
+    (.448, None, None),
+    (.200, [0.0, 0.10, .230], None),
+])
+def test_calyx_lift_respects_upper_limit_and_neighbour(geometry, z, neighbour, expected):
+    from scipy.spatial import cKDTree
+    from vision_pkg.grab.planner import plan_calyx_lift
+
+    tree = None if neighbour is None else cKDTree([neighbour])
+    sources = [] if neighbour is None else [{"class_name": "tomato"}]
+    frame = SimpleNamespace(metadata={"tomato_sweep": (tree, sources, [])})
+    solver = SimpleNamespace(lengths=[.18, 0., .18, 0.], forward_kinematics=np.asarray)
+    robot = dict(target={"camera_reference_yaw_deg": 0.}, z_tracking={"max_position_m": .45})
+    cfg = dict(grasp_calyx_lift_m=.012, grasp_twist_deg=60., grasp_close_degrees=[190., 170.],
+               clearance_margin_m=.003, position_uncertainty_m=.003, j3_to_horn_m=[0., 0., 0.])
+    fruit = dict(centre_world=[0., .10, z], sphere_radius_m=.024, diameter_m=.046)
+    plan = plan_calyx_lift(frame, [0., 0., 0.], 0., z, [210., 170., 190.], [90., 270.],
+                           fruit, solver, geometry, robot, cfg)
+    if expected is None:
+        assert "lift_m" not in plan
+    else:
+        assert plan["lift_m"] == pytest.approx(expected)
+        assert plan["target_roll_deg"] == 270.
+
+
+def test_calyx_lift_excludes_only_a_uniquely_matching_fruit_surface():
+    from vision_pkg.grab.geometry import TomatoObstacles
+
+    obstacles = TomatoObstacles({})
+    angles = np.linspace(0., 2. * math.pi, 12, endpoint=False)
+    surface = .030 * np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+    fruits = [(1, "tomato", surface), (2, "tomato", surface + [0., 0., .060]),
+              (3, "peduncle", surface)]
+    obstacles.views = [(1., np.eye(4), fruits)]
+    target = dict(centre_world=[0., 0., 0.], diameter_m=.04, capture_stamp=0., detection_index=0)
+
+    _, sources, excluded = obstacles.for_target(target, surface_radius_m=.03)
+    assert excluded == [{"capture_stamp": 1., "detection_index": 1}]
+    assert {source["detection_index"] for source in sources} == {2, 3}
+
+    fruits.append((4, "tomato", surface.copy()))
+    _, sources, excluded = obstacles.for_target(target, surface_radius_m=.03)
+    assert not excluded
+    assert {source["detection_index"] for source in sources} == {1, 2, 3, 4}
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_calyx_lift_holds_xy_and_reuses_measured_stopped_z_for_retreat(drift):
+    from vision_pkg.grab.node import GrabHarvest
+
+    calls = []
+    bend = dict(lift_m=.012, start_z_m=.2, start_y_m=.1, target_roll_deg=270.,
+                joints=[1., .5, -.2], finger_limits_deg=[[170., 170.], [190., 190.]])
+    tracker = dict(joints=bend["joints"], y_m=.106 if drift else .1, z_m=.2)
+    node = SimpleNamespace(
+        phase="TWISTING", control={"tracker": tracker}, ee={"degrees": [270., 181., 173.]},
+        ee_arrival_deg=1., retreat_motion={"calyx_bend": bend}, pull_waypoint={"z_m": .2},
+        q1_waypoint={"z_m": .2}, get_logger=lambda: SimpleNamespace(info=lambda _: None),
+        arm_move=lambda waypoint, purpose: calls.append((waypoint, purpose)),
+        start_grasp_retreat=lambda confirmed: calls.append(confirmed), update_grasp_twist=lambda: True,
+    )
+    node.change = lambda phase, _: setattr(node, "phase", phase)
+    node.finish_calyx_bend = lambda: GrabHarvest.finish_calyx_bend(node)
+
+    GrabHarvest.start_calyx_bend(node)
+    if drift:
+        assert calls == [True]
+        assert bend["execution"] == "grasp pose differs from precheck"
+        assert node.pull_waypoint["z_m"] == .2
+        return
+    assert calls == [({"joints": tracker["joints"], "z_m": pytest.approx(.212)}, "entry_z")]
+    assert node.phase == "CALYX_BENDING"
+    node.motion = {"z_m": .211}
+    GrabHarvest.finish_calyx_bend(node)
+    assert calls[-1] is True
+    assert node.pull_waypoint["z_m"] == node.q1_waypoint["z_m"] == .211
+    assert bend["measured_m"] == pytest.approx(.011)
 
 
 def test_parallel_staging_checks_intermediate_height_and_keeps_insertion_for_later():
@@ -238,6 +324,133 @@ def test_roll_direction(geometry):
     # Viewed from camera towards tip (+Y), reducing raw roll turns right to up.
     point = rotation_y(math.radians(170 - 180)) @ np.array([1.0, 0, 0])
     assert point[2] > 0
+
+
+def test_stem_between_open_fingers_survives_missed_detection(geometry):
+    from scipy.spatial import cKDTree
+    from vision_pkg.grab.geometry import TomatoObstacles, collision_check, stem_in_grasp
+
+    obstacles = TomatoObstacles(dict(fusion_window_sec=3.0, max_views=8))
+    stem = np.array([[0.0, 0.055, 0.0]])
+    mask = np.ones((1, 1), dtype=bool)
+    frame = SimpleNamespace(
+        stamp=1.0, t_map_camera=np.eye(4), metadata={},
+        detections=[dict(class_name="main-stem", mask=mask)], points=lambda **_: stem,
+    )
+    obstacles.add(frame)
+    frame.stamp, frame.detections = 8.0, []
+    obstacles.add(frame)
+    frame.metadata["grasp_stems"] = obstacles.stems(frame.stamp, 10.0)
+    source, points = frame.metadata["grasp_stems"][0]
+    frame.metadata["tomato_sweep"] = cKDTree(points), [source], []
+    angles, _ = geometry.opening(0.050)
+    assert collision_check(frame, geometry, np.eye(4), angles, geometry.cfg)[0]
+    hit = stem_in_grasp(frame, geometry, np.eye(4), angles, geometry.cfg)
+    assert hit["obstacle"]["capture_stamp"] == 1.0
+    outside = np.eye(4)
+    outside[2, 3] = 0.03
+    assert stem_in_grasp(frame, geometry, outside, angles, geometry.cfg) is None
+    assert not obstacles.stems(11.01, 10.0)
+
+
+def test_shallow_tip_contact_is_permitted_only_during_entry(geometry):
+    from scipy.spatial import cKDTree
+    from vision_pkg.grab.geometry import collision_check
+
+    cfg = dict(geometry.cfg, finger_tip_box_m=[.003, .005, .005],
+               clearance_margin_m=.001, entry_tip_contact_allowance_m=.001)
+    geometry = FingerGeometry(cfg)
+    angles = [180.] * 3
+    tip, rotation = next(geometry.tip_poses(angles))
+    frame = SimpleNamespace(metadata={})
+    def check(point, entry):
+        frame.metadata["tomato_sweep"] = cKDTree([point]), [{"class_name": "peduncle"}], []
+        return collision_check(frame, geometry, np.eye(4), angles, cfg, allow_tip_contact=entry)[0]
+    grazing = tip + rotation @ [.0012, 0., 0.]
+    assert check(grazing, True)
+    assert not check(grazing, False)
+    assert not check(tip, True)
+
+
+@pytest.mark.parametrize("stem", [None, {"obstacle": {"class_name": "peduncle"}}])
+def test_close_requires_clear_stem_result(stem):
+    from concurrent.futures import Future
+    from vision_pkg.grab.node import GrabHarvest
+
+    job = Future()
+    job.set_result(dict(stem=stem, capture_stamp=9.9))
+    commands = []
+    node = SimpleNamespace(
+        sweep_job=job,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000)),
+        worker_result=lambda future: future.result(),
+        ee_move=lambda *args: commands.append(args),
+        change=lambda phase, _: commands.append(phase),
+        plan=dict(degrees=[180., 170., 190.]),
+        cfg=dict(maximum_observation_age_sec=0.6, grasp_close_degrees=[190., 170.]),
+        reject_grasp_clearance=commands.append,
+    )
+    GrabHarvest.advance_grasp_clearance(node, 10.)
+    if stem is None:
+        assert commands == [("grasp", [180., 190., 170.]), "GRASPING"]
+    else:
+        assert commands == ["stem_in_grasp: peduncle"]
+
+
+@pytest.mark.parametrize(("depth", "age", "expected"), [(.051, 1.98, True), (.067, 1.98, False),
+                                                          (.051, 2.51, False)])
+def test_stopped_entry_can_start_grasp_checks_with_fruit_between_fingers(monkeypatch, depth, age, expected):
+    from vision_pkg.grab import node as grab
+
+    monkeypatch.setattr(grab, "tool_pose", lambda *args: np.eye(4))
+    config = yaml.safe_load((ROOT / "src/vision_pkg/config/vision_grab_harvest.yaml").read_text())
+    geometry = FingerGeometry(config["harvest"])
+    calls = []
+    node = SimpleNamespace(
+        entry_grasp_after_pause=dict(centre_world=[.003, depth, -.004],
+                                     diameter_m=.047, capture_stamp=10. - age),
+        entry_z_verified=True, ee_done=lambda: True,
+        cfg=dict(entry_grasp_after_pause_max_age_sec=2.5), geometry=geometry,
+        robot={"target": {}}, solver=None, ee={"degrees": [225., 172., 188.]},
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000)),
+        get_logger=lambda: SimpleNamespace(info=lambda _: None),
+        finish_entry=lambda: calls.append("grasp checks"),
+    )
+    tracker = dict(stopped=True, measurement_stamp=9.99, joints=[0.] * 3, y_m=.2, z_m=.34)
+    assert grab.GrabHarvest.accept_grasp_after_pause(node, tracker) == expected
+    assert calls == (["grasp checks"] if expected else [])
+
+
+def test_deferred_stationary_anchor_skips_only_nearest_fruit():
+    from vision_pkg.grab.node import GrabHarvest
+    from vision_pkg.grab.worker import PlanningContext
+
+    anchor = [.1215, .6429, .2769]
+    node = GrabHarvest.__new__(GrabHarvest)
+    node.fruit_selection_world = anchor
+    node.replan_target_world = node.selected_world = [.097, .668, .292]
+    node.deferred_fruits_by_view = {}
+    node.cfg = {"maximum_entry_replans": 0, "side_view_on_entry_retry": True}
+    node.reason, node.entry_replans = "occupied_sweep; retracing to entry start", 0
+    node.get_logger = lambda: SimpleNamespace(info=lambda _: None)
+    phases = []
+    node.change = lambda phase, _: phases.append(phase)
+    node.clear_entry_preview = node.new_scene = lambda: None
+    node.set_search_view(0)
+    node.finish_entry_replan_return()
+    assert node.deferred_fruits == [anchor]
+    assert phases == ["SETTLE"] and node.replan_target_world is None
+    frame = SimpleNamespace(metadata={"sweep_diagnostics": {}})
+    ctx = PlanningContext.__new__(PlanningContext)
+    ctx.cfg = {"deferred_fruit_gate_m": .02}
+    fruit = lambda i, p: ({}, dict(detection_index=i, centre_world=p))
+    right = fruit(3, [.1142, .6536, .2791])
+    neighbour = fruit(1, [.137, .648, .279])
+    assert ctx.separate_deferred_fruits(frame, [right, neighbour], node.deferred_fruits) == ([neighbour], [right])
+    node.set_search_view(-20)
+    assert ctx.separate_deferred_fruits(frame, [right, neighbour], node.deferred_fruits) == ([right, neighbour], [])
+    node.set_search_view(0)
+    assert ctx.separate_deferred_fruits(frame, [right, neighbour], node.deferred_fruits) == ([neighbour], [right])
 
 
 def test_bad_depth_never_uses_background(geometry):
@@ -477,7 +690,8 @@ def test_z_stop_publishes_identity_before_sweep_and_keeps_feasible_roll(monkeypa
     ctx.robot = {"target": {}}
     ctx.solver = ctx.geometry = None
     ctx.tomato_obstacles = SimpleNamespace(
-        add=lambda frame: events.append("obstacles"), for_target=lambda reference: None)
+        add=lambda frame: events.append("obstacles"), for_target=lambda reference: None,
+        stems=lambda *args: [])
     centre = np.array([0., 0., .2])
     ctx.match_entry_fruit = lambda *args: (0, {"centre": centre, "diameter": .05}, centre)
     plan = dict(centre_world=centre, gap_m=.055, diameter_m=.05, degrees=[225, 170, 190])
@@ -566,6 +780,43 @@ def test_entry_local_depth_keeps_locked_pose_when_metric_fit_fails(monkeypatch):
     assert match() is None  # A conflicting 3D centre beats the local check.
 
 
+def test_entry_uses_unique_partial_mask_with_matching_surface(geometry):
+    from vision_pkg.grab import worker
+
+    class Intrinsics(tuple):
+        def project(self, point):
+            return np.asarray(point[:2]) * 300 / point[2] + 40
+
+    ctx = worker.PlanningContext.__new__(worker.PlanningContext)
+    ctx.cfg = dict(geometry.cfg, entry_require_mask_and_3d=True, entry_strict_association_gate_m=.035,
+                   entry_target_association_ambiguity_m=.01, entry_replan_shift_m=.01,
+                   entry_replan_z_tolerance_m=.01, entry_partial_surface_enabled=True,
+                   entry_surface_gate_m=.008)
+    ctx.gap_axis_camera = lambda _: None
+    centre, radius = np.array([0., 0., .2]), .03
+    v, u = np.indices((81, 81))
+    rays = np.stack(((u - 40) / 300, (v - 40) / 300, np.ones_like(u)), axis=-1)
+    ray_sq = np.sum(rays**2, axis=2)
+    along = rays @ centre
+    depth = (along - np.sqrt(np.maximum(0, along**2 - ray_sq * (centre @ centre - radius**2)))) / ray_sq
+    mask = (u >= 52) & (u <= 62) & (abs(v - 40) < 16)
+    detection = dict(class_name="tomato", mask=mask)
+    frame = SimpleNamespace(frame_id="tracking_base", stamp=1.1, t_map_camera=np.eye(4),
+                            intr=Intrinsics((300, 300, 40, 40)), depth=depth, ray_grid=lambda: rays,
+                            metadata={"sweep_diagnostics": {}}, detections=[detection])
+    plan, ref = dict(centre_world=centre, diameter_m=.05), dict(sphere_radius_m=radius)
+    def match():
+        return ctx.match_entry_fruit(frame, centre, [180.] * 3, plan, ref, True)
+    result = match()
+    assert result[1]["partial_surface"] and result[1]["diameter"] == .05
+    assert result[2] == pytest.approx(centre)
+    frame.detections.append(detection)
+    assert match() is None
+    frame.detections.pop()
+    frame.depth = depth + .03
+    assert match() is None
+
+
 def test_late_stopped_plan_requires_new_sweep_and_stable_target(monkeypatch):
     from vision_pkg.grab import worker
 
@@ -581,12 +832,13 @@ def test_late_stopped_plan_requires_new_sweep_and_stable_target(monkeypatch):
     monkeypatch.setattr(worker, "continuous_samples", lambda *a: cached["route"])
     def certify(*args, **kw):
         calls.append("xy")
-        if args[0] == "occupied":
+        if args[0].occupied:
             raise ValueError("occupied_sweep")
     monkeypatch.setattr(worker, "certify_waypoints", certify)
     def validate(frame, x, width):
         result = {"centre": [x, 0, .2]}
-        ok = ctx.recheck_entry_candidate(frame, cached, result, tracker, cached["degrees"],
+        view = SimpleNamespace(occupied=frame == "occupied", metadata={})
+        ok = ctx.recheck_entry_candidate(view, cached, result, tracker, cached["degrees"],
                                          width, .005, {}, tracker["y_m"])
         assert ("route" in result) == ok
         return ok
@@ -606,14 +858,14 @@ def test_early_match_is_scoped_and_cannot_authorize_motion():
     node = SimpleNamespace(match_receiver=receiver, entry_job=object(), scene=1,
                            arm_command={"token": "new"}, last_adapt_stamp=9.8, frame=SimpleNamespace(stamp=9.85),
                            entry_job_origin={"checked_through": 2}, index=2,
-                           entry_last_seen_at=None, entry_last_checked_at=None,
+                           entry_last_seen_at=None, entry_last_checked_at=None, entry_route_blocked=False,
                            cfg=dict(maximum_observation_age_sec=.6, entry_replan_shift_m=.005,
                                     entry_replan_z_tolerance_m=.010),
                            plan={"centre_world": [0., 0., .2]},
                            recent_target_visible=lambda *_: True,
                            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10**10)))
-    def send(kind, scene, token, stamp):
-        sender.send((kind, scene, token, stamp, [0., 0., .2]))
+    def send(kind, scene, token, stamp, centre=(0., 0., .2)):
+        sender.send((kind, scene, token, stamp, centre))
         GrabHarvest.receive_entry_matches(node, 20., False)
     try:
         send("match", 0, "new", 9.8)
@@ -631,9 +883,75 @@ def test_early_match_is_scoped_and_cannot_authorize_motion():
         node.index = 2
         send("clear", 1, "new", 9.8)
         assert node.entry_last_checked_at == pytest.approx(19.8)
+        node.entry_last_seen_at = None
+        send("match", 1, "new", 9.8, (.006, 0., .2))
+        assert not node.entry_route_blocked  # An unconfirmed fit cannot cancel a checked path.
+        send("invalidated", 1, "new", 9.8, (.006, 0., .2))
+        assert node.entry_route_blocked
+        assert node.entry_last_seen_at == pytest.approx(19.8)
+        assert node.entry_last_checked_at == pytest.approx(19.8)
     finally:
         receiver.close()
         sender.close()
+
+
+def test_base_hold_rejects_stale_odometry_and_cumulative_motion(monkeypatch):
+    from vision_pkg.grab import supervisor
+
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: 10.0)
+    origin = dict(pose=[0., 0., 0.], frame="odom", stamp=9.)
+    small = dict(origin, pose=[.0001, 0., .00057], stamp=10.,
+                 angular_rad_s=.0114, linear_m_s=.002, stopped=False)
+    node = SimpleNamespace(
+        state="GRABBING", mode="navigation", grab_base_origin=origin,
+        odom=(small, 10.), odom_history=[small],
+        nc=dict(odom_timeout_sec=.5, stop_linear_m_s=.005, stop_angular_rad_s=.01),
+        valid_stamp=lambda *_: True,
+    )
+    assert supervisor.GrabSupervisor.base_stopped(node)
+    node.odom_history.insert(0, dict(small, stamp=9.95))
+    assert not supervisor.GrabSupervisor.base_stopped(node)
+    node.odom_history = [small]
+    node.odom = (dict(small, pose=[.0011, 0., 0.]), 10.)
+    assert not supervisor.GrabSupervisor.base_stopped(node)
+    node.odom = (small, 9.)
+    assert not supervisor.GrabSupervisor.base_stopped(node)
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_grasp_retry_requires_new_registered_observation(visible):
+    from vision_pkg.grab.node import GrabHarvest
+
+    motions = []
+    node = SimpleNamespace(
+        fruit_reference={"sphere_radius_m": .022},
+        frame=SimpleNamespace(stamp=10., metadata={"registered_pose": True}),
+        retry_open_stamp=10., selected_world=[0., 0., .2], started=20.,
+        grasp_retry_waypoint={"z_m": .2}, recent_target_visible=lambda *_, **__: visible,
+        arm_move=lambda *_, **__: motions.append("correct"),
+        start_grasp_retreat=lambda *_, **__: motions.append("retreat"),
+        change=lambda *_: None,
+        get_logger=lambda: SimpleNamespace(info=lambda _: None),
+    )
+    GrabHarvest.reobserve_grasp_retry(node, 20.2)
+    assert not motions
+    node.frame.stamp += .1
+    GrabHarvest.reobserve_grasp_retry(node, 21.1)
+    assert motions == ["correct" if visible else "retreat"]
+
+
+def test_release_yaw_keeps_measured_q2_inside_command_limits():
+    from vision_pkg.grab.node import GrabHarvest
+
+    commands = []
+    node = SimpleNamespace(
+        sim=True, cfg={"release_overall_yaw_deg": 90.},
+        control={"tracker": {"joints": np.radians([12., 127.99, -50.]).tolist(), "z_m": .2}},
+        solver=SimpleNamespace(limits=np.radians([[2., 178.], [-103., 128.], [-128., 128.]])),
+        arm_move=commands.append, change=lambda *_: None,
+    )
+    GrabHarvest.prepare_release(node)
+    assert np.degrees(commands[0]["joints"]) == pytest.approx([12., 127., -49.])
 
 
 def test_rotation_orthogonal():
@@ -644,28 +962,30 @@ def test_rotation_orthogonal():
 @pytest.mark.parametrize(
     ("paths", "chosen", "order"),
     [
-        ([(0.00371, 3.28), (0.00885, 3.27)], 0, [0]),
+        ([(0.025, 3.28), (0.030, 3.27)], 0, [0]),
+        ([(0.00371, 3.28), (0.00885, 3.27)], 0, [0, 1]),
         ([(0.00029, 8), (0.00371, 3.28)], 1, [0, 1]),
         ([(0.005, 1), (0.0045, 6)], 1, [0, 1]),
         ([(None, 8), (0.00371, 3.28)], 1, [0, 1]),
         ([None, None, None, (0.004, 6)], 3, [0, 1, 2, 3]),
     ],
 )
-def test_fruit_selection_reuses_frame_and_bounds_comparisons(monkeypatch, paths, chosen, order):
+def test_fruit_selection_reuses_frame_and_bounds_comparisons(monkeypatch, geometry, paths, chosen, order):
     from vision_pkg.grab import worker
 
     worker_context = worker.PlanningContext.__new__(worker.PlanningContext)
     worker_context.cfg = {"clearance_margin_m": 0.001}
     worker_context.robot = {"target": {}}
-    worker_context.solver = worker_context.geometry = None
-    worker_context.tomato_obstacles = SimpleNamespace(for_target=lambda ref: None)
+    worker_context.solver, worker_context.geometry = None, geometry
+    worker_context.tomato_obstacles = SimpleNamespace(for_target=lambda ref: (None, [], []))
+    monkeypatch.setattr(worker, "tool_pose", lambda *args: np.eye(4))
     frame = SimpleNamespace(metadata={"sweep_diagnostics": {}})
     fruits = [
         dict(centre=np.array([0.1 * i, 0, 0.2]), front=0.17, diameter=0.04,
              depth_support_fraction=1.0 - 0.1 * i)
         for i in range(len(paths))
     ]
-    options = [(fruit, dict(detection_index=i, centre_world=[0, 0, 0.3]))
+    options = [(fruit, dict(detection_index=i, centre_world=fruit["centre"]))
                for i, fruit in enumerate(fruits)]
     seen = []
 
@@ -685,6 +1005,42 @@ def test_fruit_selection_reuses_frame_and_bounds_comparisons(monkeypatch, paths,
     assert result["fruit_index"] == chosen
     assert result["plan"]["evaluated_fruit_count"] == len(order)
     assert seen == order
+
+
+@pytest.mark.parametrize(("crowded", "paths", "chosen"), [
+    (False, [(.010, .130), (.010, .130)], 0),
+    (True, [(.010, .130), (.010, .130)], 1),
+    (True, [(.025, .161), (.018, .146)], 0),
+])
+def test_fruit_selection_balances_path_clearance_distance_and_clutter(monkeypatch, crowded, paths, chosen):
+    from scipy.spatial import cKDTree
+    from vision_pkg.grab import worker
+
+    pose = np.eye(4)
+    pose[:3, 3] = [.10, 0., .30]
+    monkeypatch.setattr(worker, "tool_pose", lambda *args: pose)
+    monkeypatch.setattr(worker, "plan_entry", lambda *args, target_detection_index, **kw: dict(
+        minimum_clearance_m=paths[target_detection_index][0], minimum_joint_margin_deg=6.,
+        entry_travel_m=paths[target_detection_index][1],
+    ))
+    ctx = worker.PlanningContext.__new__(worker.PlanningContext)
+    ctx.cfg, ctx.robot, ctx.solver = {"clearance_margin_m": .001}, {"target": {}}, None
+    ctx.geometry = SimpleNamespace(tip_poses=lambda _: [([-.01, .10, 0.], None), ([.01, .10, 0.], None)])
+    points = [[.126, .161, .301], [.126, .162, .301], [.134, .161, .301]]
+    stem_cloud = cKDTree(points), [{"class_name": "main-stem"}] * 3, []
+    ctx.tomato_obstacles = SimpleNamespace(for_target=lambda ref:
+        stem_cloud if crowded and ref["detection_index"] == 0 else (None, [], []))
+    fruits = [dict(centre=np.asarray(p), diameter=.04, sphere_radius_m=.02,
+                   front=p[2] - .02, depth_support_fraction=1.)
+              for p in ([.10, .16, .30], [.16, .10, .29])]
+    options = [(f, dict(detection_index=i, centre_world=f["centre"])) for i, f in enumerate(fruits)]
+    frame = SimpleNamespace(metadata={"sweep_diagnostics": {}})
+    result = ctx.choose_fruit(frame, dict(joints=[0.] * 3, y_m=0., z_m=.30), options, fruits, fruits, None, False)
+    assert result["fruit_index"] == chosen
+    scores = {s["detection_index"]: s for s in frame.metadata["sweep_diagnostics"]["fruit_selection"]["shortlist"]}
+    assert scores[0]["hand_surface_distance_m"] == pytest.approx(.04)
+    assert scores[1]["hand_surface_distance_m"] == pytest.approx(math.hypot(.06, .01) - .02)
+    assert scores[0]["nearby_stem_voxels"] == (2 if crowded else 0)
 
 
 @pytest.mark.parametrize("ripe, already_tried, views_tried, expected_view", [
@@ -741,8 +1097,55 @@ def test_ripe_shape_rejection_allows_one_checked_view(monkeypatch, ripe, already
         assert len(finished) == 1
 
 
-@pytest.mark.parametrize("blocked", [20, None])
-def test_choose_reachable_view_with_more_visible_space(monkeypatch, blocked):
+@pytest.mark.parametrize(("registered", "picked", "x_m", "depth_m"), [
+    (True, True, 0.0, 1.0),
+    (False, True, 0.0, 1.0),
+    (True, False, 0.0, 1.0),
+    (True, True, 0.3, 1.0),
+    (True, True, 0.0, np.nan),
+])
+def test_empty_truss_after_harvest_requires_a_confirmed_pick_and_visible_region(
+    registered, picked, x_m, depth_m,
+):
+    from vision_pkg.grab import worker
+    from vision_pkg.grab.node import GrabHarvest
+
+    ctx = worker.PlanningContext.__new__(worker.PlanningContext)
+    ctx.cfg = {"maximum_diameter_m": 0.08, "minimum_valid_depth_fraction": 0.3}
+    ctx.robot = {"target": {"camera_to_end_effector": np.eye(4)}}
+    centre = [x_m, 0.0, 0.2]
+    frame = SimpleNamespace(
+        metadata={"registered_pose": registered}, t_map_camera=np.eye(4),
+        detections=[], depth=np.full((480, 640), depth_m), intr=(400.0, 400.0, 320.0, 240.0),
+    )
+    result = ctx.analyse(frame, {}, [centre], [centre] if picked else [])
+    if not (registered and picked and x_m == 0.0 and np.isfinite(depth_m)):
+        assert result["reason"] == "ripeness_or_visibility_unknown"
+        return
+
+    assert result["reason"] == "no_visible_fruit_after_harvest"
+    finished = []
+    node = SimpleNamespace(
+        truss_centres=[], truss_center_world=None, replan_target_world=None,
+        cfg={"no_ripe_confirm_frames": 5}, no_ripe_frames=0, last_no_ripe_stamp=None,
+        begin_exhausted_reset=finished.append, deferred_fruits_by_view={},
+    )
+    for stamp in (1, 2, 2, 3, 4):
+        GrabHarvest.observe_result(node, result, stamp)
+    assert not finished
+    GrabHarvest.observe_result(node, result, 5)
+    assert finished == ["no remaining ripe fruit observed in 5 frames"]
+    requested = []
+    node.deferred_fruits_by_view = {0.0: [centre], 20.0: []}
+    node.reobserve = requested.append
+    GrabHarvest.observe_result(node, result, 6)
+    assert len(finished) == 1
+    assert requested == ["no remaining ripe fruit observed in 6 frames; fruit missed at a previous view"]
+
+
+@pytest.mark.parametrize(("angles", "blocked"), [([20., -20.], 20.), ([20., -20.], None),
+                                                ([35., -12.], None)])
+def test_choose_reachable_view_with_more_visible_space(monkeypatch, angles, blocked):
     from arm_controller_pkg.modules import patrol_view
     from vision_pkg.grab import worker
 
@@ -767,16 +1170,211 @@ def test_choose_reachable_view_with_more_visible_space(monkeypatch, blocked):
     monkeypatch.setattr(patrol_view, "orbit", orbit)
     monkeypatch.setattr(patrol_view, "camera_pose", camera_pose)
     monkeypatch.setattr(worker, "certify_waypoints", lambda *args, **kwargs: None)
-    monkeypatch.setattr(context, "view_openings",
-                        lambda tree, camera, centre, radius: (0.02 if camera[0, 3] < 0 else 0, 0))
+    def view_openings(tree, camera, centre, radius):
+        if angles[0] == 35.:
+            return .004, .010 if camera[0, 3] > 0 else .004
+        return (.02, .004) if camera[0, 3] < 0 else (0., 0.)
+
+    monkeypatch.setattr(context, "view_openings", view_openings)
     result = context.choose_view(
-        frame, [0, 0, 0], 0, 0, [0, 0.2, 0], None, [20.0, -20.0], [180] * 3, None,
+        frame, [0, 0, 0], 0, 0, [0, 0.2, 0], None, angles, [180] * 3, None,
     )
-    assert result["angle_deg"] == -20
+    assert result["angle_deg"] == angles[1]
     diagnostic = frame.metadata["sweep_diagnostics"]["view_selection"]
-    assert diagnostic["selected_angle_deg"] == -20
+    assert diagnostic["selected_angle_deg"] == angles[1]
     if blocked is not None:
         assert diagnostic["evaluated"][0]["rejected"].endswith("joint_limit")
+
+
+def test_view_checks_interior_rail_positions_before_using_parallel_motion(geometry):
+    from scipy.spatial import cKDTree
+    from arm_controller_pkg.modules.joint_path import JointPath
+    from vision_pkg.grab.planner import certify_view_y
+
+    # At the midpoint arm pose, a point lies halfway along the Y stroke.
+    # Either fixed rail endpoint clears, and the rail can also move first.
+    solver = SimpleNamespace(lengths=[.18, 0., .18, 0.],
+                             forward_kinematics=lambda q: [q[0], 0., 0.])
+    path = JointPath([0., 0., 0.], [[.08, 0., 0.]], [(-1., 1.)] * 3)
+    angles = [180., 180., 180.]
+    tip, _ = next(geometry.tip_poses(angles))
+    obstacle = tip + [.04, .025, 0.]
+    source = dict(class_name="main-stem")
+    frame = SimpleNamespace(metadata={"tomato_sweep": (cKDTree([obstacle]), [source], [])})
+    args = (frame, path, 0., .05, 0., solver, geometry, angles,
+            {"camera_reference_yaw_deg": 0.}, dict(clearance_margin_m=.001, j3_to_horn_m=[0., 0., 0.]))
+    with pytest.raises(ValueError, match="Y-assisted view sweep occupied"):
+        certify_view_y(*args, order="parallel")
+    certify_view_y(*args, order="before")
+
+
+def test_failed_front_entry_considers_side_view_once_and_uses_new_camera_view(monkeypatch):
+    from vision_pkg.grab.node import GrabHarvest
+
+    import time
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    tracker = dict(joints=[0., 0., 0.], y_m=.1, z_m=.2)
+    calls = []
+    target = [.1, .5, .2]
+    node = SimpleNamespace(
+        control={"tracker": tracker}, planning_frame=lambda: object(),
+        front_decided=True, front_return_needed=False, front_reference=None, front_camera=None,
+        front_direct_pending=False, alternative_probe_used=True, entry_replans=1,
+        entry_retry_view_pending=True, replan_target_world=target, selected_world=target,
+        ee={"degrees": [180., 170., 190.]}, ee_received=9.9, fruit_reference=None,
+        cfg={"reobserve_angles_deg": [20., -20.], "entry_retry_view_angles_deg": [30., -40.],
+             "side_view_on_entry_retry": True},
+        truss_centres=[], excluded=[], deferred_fruits=[], prefer_front=False,
+        submit=lambda *args: calls.append(args), get_logger=lambda: SimpleNamespace(info=lambda _: None),
+    )
+    GrabHarvest.submit_observation(node)
+    assert node.observation_op == "entry_retry_view"
+    assert calls[-1][0] == "orbit" and calls[-1][5] == target and calls[-1][-1] is True
+    assert calls[-1][7] == [30., -40.]
+    GrabHarvest.submit_observation(node)
+    assert calls[-1][0] == "analyse" and calls[-1][-1] is False
+    node.front_camera = np.eye(4)
+    GrabHarvest.submit_observation(node)
+    assert calls[-1][3] == [target] and calls[-1][-1] is True
+
+
+def test_front_axis_tries_direct_entry_before_orbit():
+    from vision_pkg.grab.node import GrabHarvest
+
+    target = [.1, .5, .2]
+    calls = []
+    node = SimpleNamespace(
+        control={"tracker": {}}, planning_frame=lambda: object(),
+        front_decided=True, front_return_needed=False, front_reference={"members": [target]},
+        front_direct_pending=True, replan_target_world=None, excluded=[], deferred_fruits=[],
+        submit=lambda *args: calls.append(args), observation_capture_stamp=10.,
+        front_log=lambda *args, **kwargs: calls.append((args, kwargs)),
+        observe_result=lambda *args: calls.append(args),
+    )
+    GrabHarvest.submit_observation(node)
+    assert node.observation_op == "front_direct"
+    assert calls[-1][0] == "analyse"
+    assert calls[-1][3] == [target]
+    assert calls[-1][-1] is True
+    result = {"fruit_index": 0, "plan": {
+        "easy_entry": False, "minimum_clearance_m": .002, "entry_travel_m": .10,
+    }}
+    GrabHarvest.consume_observation(node, result)
+    assert calls[-1] == (result, 10.)
+    assert not node.front_direct_pending
+
+
+def test_front_scene_at_side_view_can_plan_for_opposite_fruit(monkeypatch):
+    from vision_pkg.grab import worker
+
+    context = worker.PlanningContext.__new__(worker.PlanningContext)
+    context.cfg = dict(front_truss={}, truss_member_gate_m=.1, entry_strict_association_gate_m=.035,
+                       completed_fruit_gate_m=.01, entry_target_association_ambiguity_m=.006,
+                       deferred_fruit_gate_m=.02)
+    context.gap_axis_camera = lambda _: [1., 0., 0.]
+    left, right = [-.04, 0., .2], [.04, 0., .2]
+    monkeypatch.setattr(worker.front_truss, "locked_indices", lambda *_: {0, 1})
+    monkeypatch.setattr(worker.front_truss, "world_side",
+                        lambda point, *_: "left" if point[0] < 0 else "right")
+    monkeypatch.setattr(worker, "fit_fruit", lambda _, d, *__:
+                        dict(centre=np.asarray(d["xyz"]), diameter=.04))
+    context.choose_fruit = lambda _, tracker, candidates, *args, **kwargs: {
+        "plan": {}, "indices": [reference["detection_index"] for _, reference in candidates],
+    }
+    class Camera(tuple):
+        def project(self, _):
+            return [0., 0.]
+
+    frame = SimpleNamespace(metadata={}, t_map_camera=np.eye(4), stamp=1.,
+                            intr=Camera((300., 300.)))
+    frame.detections = [
+        dict(class_name="tomato", xyz=point, ripeness={"is_ripe": True}) for point in (left, right)
+    ]
+    control, reference = {"tracker": {}}, {"members": [left, right]}
+    assert context.front_scene(frame, control, reference, "left", None, [], [left],
+                               None)["reason"] == "no_entry_path"
+    result = context.front_scene(frame, control, reference, "left", -20., [], [left], None)
+    assert result["indices"] == [1]
+
+
+def test_entry_retry_prefers_an_easy_alternative_once():
+    from vision_pkg.grab.node import GrabHarvest
+
+    target = [.1, .5, .2]
+    calls = []
+    node = SimpleNamespace(
+        control={"tracker": {}}, planning_frame=lambda: object(),
+        front_decided=True, front_return_needed=False, front_reference=None,
+        front_direct_pending=False, front_outbound=None, front_camera=None,
+        entry_replans=1, replan_target_world=target, alternative_probe_used=False,
+        entry_retry_view_pending=True, truss_centres=[target], excluded=[], deferred_fruits=[],
+        submit=lambda *args: calls.append(args), observation_capture_stamp=10.,
+        front_log=lambda *args, **kwargs: None,
+        observe_result=lambda *args: calls.append(args),
+    )
+    GrabHarvest.submit_observation(node)
+    assert node.observation_op == "alternate_fruit"
+    assert calls[-1][-1] == target
+    result = {"fruit_index": 1, "plan": {
+        "easy_entry": True, "minimum_clearance_m": .004, "entry_travel_m": .10,
+    }}
+    GrabHarvest.consume_observation(node, result)
+    assert calls[-1] == (result, 10.)
+    assert node.alternative_probe_used and node.replan_target_world is None
+    assert not node.entry_retry_view_pending and node.entry_replans == 0
+
+
+def test_side_retry_prefers_short_view_and_checks_motion_with_target_present(monkeypatch):
+    from arm_controller_pkg.modules import patrol_view
+    from vision_pkg.grab import worker
+
+    context = worker.PlanningContext.__new__(worker.PlanningContext)
+    context.solver = SimpleNamespace(limits=np.array([(-1, 1)] * 3))
+    context.cfg = {"clearance_margin_m": .001}
+    context.robot = {"target": {}}
+    context.geometry = None
+    obstacle = object()
+    context.tomato_obstacles = SimpleNamespace(
+        for_target=lambda ref=None, **_: (obstacle if ref is None else None, [], [])
+    )
+    frame = SimpleNamespace(metadata={"sweep_diagnostics": {}})
+
+    def verify_sweep(frame, *_, **__):
+        assert frame.metadata["tomato_sweep"][0] is obstacle
+
+    monkeypatch.setattr(patrol_view, "orbit",
+                        lambda *args: [[math.radians(args[-2]), 0., 0.]])
+    monkeypatch.setattr(patrol_view, "camera_pose", lambda *_, **__: np.eye(4))
+    monkeypatch.setattr(worker, "certify_waypoints", verify_sweep)
+    target = {"diameter_m": .04}
+    result = context.choose_view(frame, [0., 0., 0.], 0., 0., [0., .2, 0.], None,
+                                 [20., -12.], [180.] * 3, target, entry_retry=True)
+    assert result["angle_deg"] == -12.
+
+
+def test_side_frame_uses_registered_truss_position_instead_of_old_box(monkeypatch):
+    from vision_pkg.grab import worker
+
+    context = worker.PlanningContext.__new__(worker.PlanningContext)
+    context.cfg = dict(require_ripe=True, truss_member_gate_m=.1, completed_fruit_gate_m=.01)
+    context.gap_axis_camera = lambda _: [1., 0., 0.]
+    near = [0., 0., .2]
+    detections = [
+        dict(class_name="tomato", center=[150, 90], xyz=near, ripeness={"is_ripe": True}),
+        dict(class_name="tomato", center=[10, 10], xyz=[.4, .2, .2], ripeness={"is_ripe": True}),
+    ]
+    monkeypatch.setattr(worker, "fit_fruit", lambda _, d, *__:
+                        dict(centre=np.array(d["xyz"]), diameter=.04))
+    context.choose_fruit = lambda _, tracker, candidates, *args, aligned_entry: {
+        "indices": [reference["detection_index"] for _, reference in candidates],
+        "aligned": aligned_entry,
+    }
+    frame = SimpleNamespace(metadata={}, detections=detections,
+                            t_map_camera=np.eye(4), stamp=1.)
+    control = {"target_group": {"box": [0, 0, 20, 20]}, "tracker": {}}
+    result = context.analyse(frame, control, [near], [], side_view=True)
+    assert result["indices"] == [0]
+    assert result["aligned"]
 
 
 @pytest.mark.parametrize("off_mask_fit", [False, True])

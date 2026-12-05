@@ -297,6 +297,28 @@ class SharedDxlServer:
             self.enabled = True
             self.last_command = time.monotonic()
             return dict(enabled=True, degrees=held_degrees)
+        if op == "set_current":
+            if not self.enabled:
+                raise ValueError("enable EE before changing current")
+            cap = float(message["current_cap_ma"])
+            if not math.isfinite(cap) or not 0 < cap <= 500:
+                raise ValueError("invalid EE current cap")
+            requested_raw = max(1, round(cap / 2.69))
+            applied = []
+            for ident in (3, 4):
+                # Keep each servo below its own hardware Current Limit register.
+                hardware_limit = self.read(ident, 38, 2)
+                if hardware_limit <= 0:
+                    raise RuntimeError(f"EE ID{ident} has invalid hardware current limit={hardware_limit}")
+                goal_raw = min(requested_raw, hardware_limit)
+                self.write(ident, 102, goal_raw, 2)
+                applied.append(goal_raw * 2.69)
+            self.last_command = time.monotonic()
+            return dict(
+                requested_current_ma=cap,
+                applied_current_ma=min(applied),
+                finger_current_ma=applied,
+            )
         if op not in ("move", "home_step", "keepalive") or not self.enabled:
             raise ValueError("enable EE before move")
         if op == "keepalive":

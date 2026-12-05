@@ -136,6 +136,63 @@ def test_grab_staging_drives_all_endpoints_before_any_arrival(monkeypatch):
     assert reported[-1]["done"]
 
 
+@pytest.mark.parametrize("order", ["parallel", "before", "after"])
+def test_grab_view_arm_and_y_follow_certified_order(monkeypatch, order):
+    from std_msgs.msg import String
+    from arm_controller_pkg import arm_controller_grab_tracker as grab
+
+    now = 10.0
+    monkeypatch.setattr(grab.time, "monotonic", lambda: now)
+    calls, states = [], []
+    identity = dict(session="run", cycle=1, request=2, tracker_boot="boot")
+    command = dict(identity, stamp=now, token="view", purpose="view", z_m=.17,
+                   joints=[.02, 0., 0.], joint_path=[[0., 0., 0.], [.02, 0., 0.]],
+                   y_m=.18, view_y_start_m=.20, view_y_order=order)
+    z_state = dict(homed=True, busy=False, fault="NONE")
+    measured_q = [0.] * 3
+    stage_y = .20
+    node = SimpleNamespace(
+        request=(dict(identity, mode="GRAB"), now), mode="GRAB", applied=("run", 1, 2),
+        grab_token=None, grab_done=False, motion=None, grab_error=None, grab_y=.20,
+        hard_stop_requested=False, activation_failed=False, tracking_ready=True,
+        solver=SimpleNamespace(limits=np.array([[-1., 1.]] * 3), forward_kinematics=np.asarray),
+        mc=dict(command_lease_sec=1.0, joint_arrival_rad=.01, stop_window_sec=.5),
+        stage_cfg=dict(goal_max_m=.44, tolerance_pulses=3, brake_pulses=3),
+        y_control=SimpleNamespace(ready=True, poll=lambda _: None, state=dict(direction=0, phase=0)),
+        z_control=SimpleNamespace(state=z_state, cfg=dict(min_position_m=.005, max_position_m=.44),
+                                  backend=SimpleNamespace(tick=lambda _: z_state)),
+        backend=SimpleNamespace(read_joints=lambda: measured_q), stage_position=lambda: stage_y,
+        current_z=lambda: .17, stopped=True, last_command=[0.] * 3, diag={}, owner="run",
+        send_command=lambda q: calls.append("arm"), _hold_planar=lambda *_: calls.append("hold"),
+        _grab_y_pending=lambda *args: calls.append("y") or stage_y != .18,
+        _measure_stop=lambda *args: None, _joint_limit_recovery_tick=lambda _: False,
+        get_parameter=lambda name: SimpleNamespace(value=120. if name == "grab_segment_timeout_sec" else 1.),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=round(now * 1e9))),
+        publish_actual=lambda _: None, grab_pub=SimpleNamespace(publish=lambda s: states.append(json.loads(s.data))),
+        get_logger=lambda: SimpleNamespace(info=lambda _: None), _fault=lambda reason: pytest.fail(reason),
+    )
+    grab.GrabTracker.receive_grab(node, String(data=json.dumps(command)))
+    grab.GrabTracker._control_tick(node)
+    expected = {"parallel": ["y", "arm"], "before": ["y", "hold"], "after": ["arm"]}
+    assert calls == expected[order]
+    assert not states[-1]["done"]
+    if order == "before":
+        stage_y = .18
+        grab.GrabTracker._control_tick(node)
+        assert calls[-2:] == ["y", "arm"]
+    for _ in range(12):
+        now += .1
+        measured_q = node.last_command
+        node.request = (node.request[0], now)
+        node.grab_command = (node.grab_command[0], now)
+        grab.GrabTracker._control_tick(node)
+    if order != "before":
+        assert calls.count("y") > 0 and not states[-1]["done"]
+        stage_y = .18
+        grab.GrabTracker._control_tick(node)
+    assert states[-1]["done"]
+
+
 def test_sim_y_home_rejects_stop_settling_like_real_pico():
     import time
     cfg=validate_config(dict(CFG['y_stage_tracking']))

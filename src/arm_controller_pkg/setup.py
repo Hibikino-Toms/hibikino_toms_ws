@@ -46,6 +46,7 @@ setup(
         'arm_cut_tracker = arm_controller_pkg.arm_controller_cut_tracker:main',
         'arm_xy_circle_demo = arm_controller_pkg.xy_circle_demo:main',
         'arm_joint_monitor = arm_controller_pkg.arm_joint_monitor:main',
+        'ee_grab_tune = arm_controller_pkg.ee_grab_tune:main',
         ],
     },
 )

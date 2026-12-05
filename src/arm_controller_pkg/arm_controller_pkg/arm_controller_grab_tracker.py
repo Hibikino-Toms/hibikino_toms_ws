@@ -79,17 +79,37 @@ class GrabTracker(PatrolTracker):
                 raise ValueError("near-harvest Z target outside limits")
             if "y_m" in d:
                 y = float(d["y_m"])
-                if d.get("purpose") not in PARALLEL_ENDPOINTS or not np.isfinite(y) or not (
+                if d.get("purpose") not in (*PARALLEL_ENDPOINTS, "view") or not np.isfinite(y) or not (
                     0.0 <= y <= self.stage_cfg["goal_max_m"]
                 ):
                     raise ValueError("invalid near-harvest Y target")
                 d["y_m"] = y
+                if d.get("purpose") == "view":
+                    start_y = float(d["view_y_start_m"])
+                    if ("joint_path" not in d or not 0.0 <= start_y <= self.stage_cfg["goal_max_m"]
+                            or d.get("view_y_order") not in ("parallel", "before", "after")
+                            or d.get("pause", False)):
+                        raise ValueError("invalid Y-assisted view path")
+                    d["view_y_start_m"] = start_y
             if not isinstance(d["token"], str):
                 return
-            if "joint_path" in d:
+            if "retrace_legs" in d:
+                legs = d["retrace_legs"]
+                if (d.get("purpose") != "entry_retrace"
+                        or any(name in d for name in ("y_m", "joint_path", "reverse_prefix"))
+                        or d.get("pause", False)
+                        or not isinstance(legs, list) or not 2 <= len(legs) <= 16
+                        or any(not isinstance(leg, list) or len(leg) != 2
+                               or not isinstance(leg[0], list) or not 2 <= len(leg[0]) <= 128
+                               or not isinstance(leg[1], list) or len(leg[1]) != 2
+                               for leg in legs)
+                        or not np.array_equal(legs[-1][0][0], q)):
+                    raise ValueError("invalid combined near-harvest retrace")
+            elif "joint_path" in d:
                 path = d["joint_path"]
                 reverse = d.get("reverse_prefix")
-                if (d.get("purpose") not in CONTINUOUS_PURPOSES or "y_m" in d
+                if (d.get("purpose") not in CONTINUOUS_PURPOSES
+                        or ("y_m" in d and d.get("purpose") != "view")
                         or not isinstance(path, list) or not 2 <= len(path) <= 128
                         or reverse is not None and (
                             d["purpose"] != "entry_retrace" or not isinstance(reverse, list)
@@ -111,6 +131,7 @@ class GrabTracker(PatrolTracker):
         ):
             return super()._control_tick()
         now = time.monotonic()
+        z = None
         try:
             if self.activation_failed or not self.tracking_ready:
                 raise RuntimeError("near-harvest arm is unavailable")
@@ -185,6 +206,11 @@ class GrabTracker(PatrolTracker):
                 target_y = d.get("y_m", self.grab_y)
                 y_tolerance = max(self.stage_cfg["tolerance_pulses"],
                                   self.stage_cfg["brake_pulses"])
+                view_order = d.get("view_y_order") if d.get("purpose") == "view" and "y_m" in d else None
+                if view_order is not None:
+                    lower, upper = sorted((d["view_y_start_m"], target_y))
+                    if not lower - 0.003 <= y <= upper + 0.003:
+                        raise ValueError("Y left the certified view range")
                 segment_timeout = self.get_parameter("grab_segment_timeout_sec").value
                 if d["token"] != self.grab_token:
                     target = np.asarray(d["joints"])
@@ -197,6 +223,8 @@ class GrabTracker(PatrolTracker):
                     )
                     if not planned_segment and (max(abs(target - q)) > 0.35 or abs(d["z_m"] - z) > 0.03):
                         raise ValueError("near-harvest segment exceeds 20deg/30mm")
+                    if view_order is not None and abs(y - d["view_y_start_m"]) > 0.002:
+                        raise ValueError("view Y start differs from measured stage")
                     self.grab_token = d["token"]
                     self.grab_done = False
                     self.grab_path_progress = None
@@ -205,18 +233,23 @@ class GrabTracker(PatrolTracker):
                     self.hold_sent = False
                     self.entry_z_y_stop_fence = None
                     self.entry_z_y_stop_confirmed = False
+                    self.view_first_axis_complete = False
                     self.grab_phase = (
                         "Z_MOVING" if d.get("purpose") == "entry_z"
+                        else "VIEW_Y_MOVING" if view_order is not None
                         else "XYZ_MOVING" if d.get("purpose") in PARALLEL_ENDPOINTS
                         else "XY_MOVING"
                     )
                     velocity = self.get_parameter("max_joint_velocity_rad_s").value
                     acceleration = self.get_parameter("max_joint_acceleration_rad_s2").value
-                    if "joint_path" in d:
-                        start, *waypoints = d["joint_path"]
-                        path = JointPath(start, waypoints, self.solver.limits)
-                        if d.get("reverse_prefix") is not None:
-                            path = path.reverse_prefix(*d["reverse_prefix"])
+                    if "joint_path" in d or "retrace_legs" in d:
+                        if "retrace_legs" in d:
+                            path = JointPath.join_retraces(d["retrace_legs"], self.solver.limits)
+                        else:
+                            start, *waypoints = d["joint_path"]
+                            path = JointPath(start, waypoints, self.solver.limits)
+                            if d.get("reverse_prefix") is not None:
+                                path = path.reverse_prefix(*d["reverse_prefix"])
                         if np.max(np.abs(path.controls[0, 0] - q)) > 0.02:
                             raise ValueError("continuous path start differs from measured joints")
                         is_view = d.get("purpose") == "view"
@@ -226,8 +259,13 @@ class GrabTracker(PatrolTracker):
                         )
                         if is_view:
                             self.get_logger().info(
-                                "View trajectory planned: %.2fs across %d joint segments"
-                                % (self.motion.ends[-1], len(path.intervals))
+                                "View trajectory planned: %.2fs across %d joint segments; Y=%s"
+                                % (self.motion.ends[-1], len(path.intervals), view_order or "held")
+                            )
+                        elif "retrace_legs" in d:
+                            self.get_logger().info(
+                                "Entry retrace planned: %.2fs across %d saved curves"
+                                % (self.motion.ends[-1], len(d["retrace_legs"]))
                             )
                     else:
                         self.motion = JointStartup(
@@ -271,8 +309,8 @@ class GrabTracker(PatrolTracker):
                     self.grab_phase = "WAITING_Y_STOP"
                     self._hold_planar(q, "entry_z_waiting_for_y_stop")
                 elif (d.get("purpose") == "entry_xy" or isinstance(self.motion, JointPathMotion)
-                        ) and (z_unsettled or y_moving):
-                    raise ValueError("continuous XY rejected: Y and Z must be stopped at the staged pose")
+                        ) and (z_unsettled or (y_moving and view_order is None)):
+                    raise ValueError("continuous path requires stopped Z and approved Y motion")
                 elif d.get("purpose") == "entry_z":
                     self._hold_planar(q, "entry_z_waiting_for_measured_stop")
                     if self.z_move_id is None and not self.z_control.state["busy"] and z_unsettled:
@@ -286,9 +324,19 @@ class GrabTracker(PatrolTracker):
                     self.grab_done = bool(not z_unsettled and z_command_confirmed and self.stopped)
                     self.grab_phase = "Z_STOPPED" if self.grab_done else "Z_MOVING"
                 else:
-                    parallel = d.get("purpose") in PARALLEL_ENDPOINTS
-                    y_pending = self._grab_y_pending(target_y, y, y_tolerance, now) if "y_m" in d else False
-                    self.grab_y_motion_active = y_pending
+                    parallel = d.get("purpose") in PARALLEL_ENDPOINTS or view_order in ("parallel", "after")
+                    waiting_for_arm = view_order == "after" and not self.view_first_axis_complete
+                    y_already_stopped = view_order == "before" and self.view_first_axis_complete
+                    if waiting_for_arm or y_already_stopped:
+                        held_y = d["view_y_start_m"] if waiting_for_arm else target_y
+                        if y_moving or abs(y - held_y) > 0.003:
+                            raise ValueError("Y moved during the arm-only leg of the view")
+                        y_pending = waiting_for_arm
+                    else:
+                        y_pending = "y_m" in d and self._grab_y_pending(target_y, y, y_tolerance, now)
+                        if view_order == "before" and not y_pending:
+                            self.view_first_axis_complete = True
+                    self.grab_y_motion_active = y_pending and not waiting_for_arm
                     if z_unsettled and self.z_move_id is None and not self.z_control.state["busy"]:
                         self.z_move_id = self.z_control.backend.move(
                             d["z_m"], self.z_control.cfg["speed_m_s"]
@@ -321,6 +369,8 @@ class GrabTracker(PatrolTracker):
                     if cmd is not None:
                         self.send_command(cmd)
                         self.last_command = list(cmd)
+                    if waiting_for_arm and done and self.stopped:
+                        self.view_first_axis_complete = True
                     self.grab_done = bool(done and z_confirmed and not y_pending and self.stopped)
                     if self.grab_done:
                         self.grab_phase = (
@@ -357,6 +407,7 @@ class GrabTracker(PatrolTracker):
                         stamp=self.get_clock().now().nanoseconds / 1e9,
                         token=self.grab_token,
                         done=self.grab_done,
+                        z_m=z if self.grab_done else None,
                         phase=self.grab_phase,
                         waypoint_index=self.grab_path_progress,
                         waypoint_fraction=self.grab_path_fraction,

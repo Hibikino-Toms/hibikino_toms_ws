@@ -1,6 +1,7 @@
 """Patrol extension. Near harvest owns arm requests only during GRABBING."""
 
 import json
+import math
 import time
 import rclpy
 from std_msgs.msg import String
@@ -13,6 +14,7 @@ class GrabSupervisor(PatrolSupervisor):
         super().__init__()
         self.grab_result = None
         self.grab_seen = None
+        self.grab_base_origin = None
         self.grab_boot = None
         self.grab_health = None
         self.ee_health = None
@@ -86,11 +88,41 @@ class GrabSupervisor(PatrolSupervisor):
             self.ee_home = None
         self.ee_enable_confirmed_stamp = None
 
+    def base_stopped(self):
+        if self.state != "GRABBING" or self.mode != "navigation":
+            return super().base_stopped()
+        origin = self.grab_base_origin
+        if origin is None or self.odom is None:
+            return False
+        sample, received = self.odom
+        timeout = self.nc["odom_timeout_sec"]
+        if (time.monotonic() - received > timeout or not self.valid_stamp(sample["stamp"], timeout)
+                or sample["frame"] != origin["frame"]):
+            return False
+        x, y, yaw = sample["pose"]
+        x0, y0, yaw0 = origin["pose"]
+        if (math.hypot(x - x0, y - y0) > 0.001
+                or abs(math.remainder(yaw - yaw0, 2 * math.pi)) > math.radians(0.15)):
+            return False
+        # The base has already passed the stationary handover. Tolerate a
+        # single small encoder pulse while still detecting drift and stale data.
+        excursions = 0
+        for recent in reversed(self.odom_history):
+            if recent["stamp"] < origin["stamp"] or sample["stamp"] - recent["stamp"] > 0.15:
+                break
+            if (recent["linear_m_s"] > 2 * self.nc["stop_linear_m_s"]
+                    or recent["angular_rad_s"] > 2 * self.nc["stop_angular_rad_s"]):
+                return False
+            if not recent["stopped"]:
+                excursions += 1
+        return excursions <= 1
+
     def transition(self, state, reason, mode=None):
         if self.state == "INITIALIZING" and state != "INITIALIZING":
             self.stop_ee_home()
         super().transition(state, reason, mode)
         if state == "GRABBING":
+            self.grab_base_origin = None if self.odom is None else self.odom[0]
             self.grab_result = None
             self.grab_boot = None if self.grab_health is None else self.grab_health[0]["boot_id"]
         if state == "HOLD" and str(reason).startswith("approach_complete;"):
@@ -225,6 +257,12 @@ class GrabSupervisor(PatrolSupervisor):
             return
         self.cancel_navigation()
         if not self.base_stopped():
+            sample, received = self.odom if self.odom is not None else (None, None)
+            self.get_logger().warning(
+                f"Base hold lost: odom={sample}, "
+                f"receive_age_sec={None if received is None else now - received}, "
+                f"origin={self.grab_base_origin}"
+            )
             self.fault("base_moved_during_grab")
             return
         if not self.fresh(self.tracker) or self.tracker[0].get("fault"):

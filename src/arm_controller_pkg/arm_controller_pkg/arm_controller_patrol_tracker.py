@@ -659,6 +659,7 @@ class PatrolTracker(StageTracker):
         # A concurrent status heartbeat must use the last completed measurement
         # and its original time, rather than report a transient missing pose.
         q=self.last_measured_q
+        y_state = self.y_control.state or {}
         y,z=self.stage_position(),self.current_z()
         payload=dict(boot_id=self.boot_id,stamp=self.get_clock().now().nanoseconds/1e9,
             session=self.owner,cycle=None if self.request is None else self.request[0]['cycle'],
@@ -667,6 +668,8 @@ class PatrolTracker(StageTracker):
             measurement_stamp=self.measurement_stamp,control_busy=self.control_busy,
             fault=getattr(self,'fault_detail',None) if self.activation_failed else None,
             joints=q,y_m=y,z_m=z,
+            y_last_direction=y_state.get('last_direction', 0),
+            y_reversal_remaining_sec=y_state.get('reversal_remaining_sec', 0.0),
             yaw=None if q is None else float(self.solver.forward_kinematics(q)[2]),
             control_reason=self.diag.get('reason'),compute_sec=self.diag.get('compute_sec'),
             ik_status=self.stage_goal_check,view_error=self.view_error,
