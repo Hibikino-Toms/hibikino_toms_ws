@@ -320,13 +320,14 @@ def test_direct_drive_tip_gap(geometry, diameter):
     assert geometry.gap(192, 168, geometry.depth) < diameter
 
 
-def test_opening_accounts_for_narrower_space_inside_fingers():
+def test_curved_finger_opening_uses_fingertip_width():
     cfg = yaml.safe_load((ROOT / "src/vision_pkg/config/vision_grab_harvest.yaml").read_text())["harvest"]
     geometry = FingerGeometry(cfg)
-    assert geometry.gap(177., 183., .03) < .035 + cfg["opening_margin_m"]
+    assert cfg["entry_use_grasp_depth_gap"] is False
     angles, gap = geometry.opening(.035)
     assert gap >= .035 + cfg["opening_margin_m"]
-    assert geometry.tip_kinematics.gap(*angles[1:]) > gap
+    assert gap == pytest.approx(geometry.tip_kinematics.gap(*angles[1:]))
+    assert geometry.gap(angles[1], angles[2], .03) == pytest.approx(gap)
 
 
 def test_roll_direction(geometry):

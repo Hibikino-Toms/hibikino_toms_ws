@@ -48,6 +48,8 @@ class FingerGeometry:
 
     def gap(self, right_deg, left_deg, depth):
         if not self.cfg.get("entry_use_grasp_depth_gap"):
+            # The real fingers are curved, so their opening at the grasp
+            # section is approximated by the calibrated fingertip opening.
             return self.tip_kinematics.gap(right_deg, left_deg)
         span = 2 * self.half_spacing - float(self.cfg["finger_thickness_m"])
         for angle in self.tip_kinematics.opening_angles(right_deg, left_deg):

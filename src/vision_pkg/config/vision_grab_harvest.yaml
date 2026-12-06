@@ -508,7 +508,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   grasp_depth_m: 0.03  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
   grasp_z_offset_m: 0.005  # 推定した果実中心に対する把持高さ補正（上向き5 mm）
   grasp_lateral_offset_m: -0.003  # 果実中心に対する手先の左右補正（手先前方を見て左へ3 mm）
-  entry_use_grasp_depth_gap: true  # 把持深さでの指内側間隔から開き角を決める
+  entry_use_grasp_depth_gap: false  # 湾曲指の開き幅は、把持位置でも指先幅を近似値として使う
   j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
   - 0.0
   - 0.08
