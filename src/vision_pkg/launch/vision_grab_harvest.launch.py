@@ -31,6 +31,12 @@ def build(context):
         if (value("mode") != "navigation" or value("start_navigation").lower() != "false"
                 or value("auto_start").lower() != "false"):
             raise ValueError("Straight patrol requires navigation mode, start_navigation:=false and auto_start:=false")
+    try:
+        import toms_moveit_totg  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "MoveIt trajectory module unavailable. Build toms_moveit_trajectory and source the workspace."
+        ) from exc
     from ee_grab_pkg.transport import validate_angle_range
     from vision_pkg.grab.settings import load
 
@@ -218,6 +224,7 @@ def build(context):
             "record_video",
             "video_output",
             "auto_start",
+            "prepare_on_launch",
             "d435_scout_enabled",
             "start_crawler",
             "start_lidar",
@@ -270,6 +277,7 @@ def generate_launch_description():
         record_video="false",
         video_output="",
         auto_start="false",
+        prepare_on_launch="false",
         reset_y_fault_on_startup="false",
         d435_scout_enabled="true",
         start_crawler="false",

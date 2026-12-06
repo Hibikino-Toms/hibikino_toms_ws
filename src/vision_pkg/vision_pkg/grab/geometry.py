@@ -1,6 +1,7 @@
 """Metric tomato-surface fitting and calibrated two-finger geometry."""
 
 import math
+import cv2
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
@@ -46,8 +47,15 @@ class FingerGeometry:
         self.depth = float(cfg["grasp_depth_m"])
 
     def gap(self, right_deg, left_deg, depth):
-        # The opening is estimated at the fingertips.
-        return self.tip_kinematics.gap(right_deg, left_deg)
+        if not self.cfg.get("entry_use_grasp_depth_gap"):
+            return self.tip_kinematics.gap(right_deg, left_deg)
+        span = 2 * self.half_spacing - float(self.cfg["finger_thickness_m"])
+        for angle in self.tip_kinematics.opening_angles(right_deg, left_deg):
+            outward, forward = self.tip_kinematics.displacement(angle)
+            if forward < depth:
+                return 0.0  # At least one finger no longer reaches the grasp plane.
+            span += outward * (depth / forward)
+        return max(0.0, span)
 
     def opening(self, diameter, depth=None, margin=None):
         grip_depth = self.cfg["grasp_depth_m"] if depth is None else float(depth)
@@ -73,16 +81,41 @@ class FingerGeometry:
         grip_depth = self.cfg["grasp_depth_m"] if depth is None else float(depth)
         return self.gap(float(degrees[1]), float(degrees[2]), grip_depth)
 
-    def can_grasp_at_pose(self, tool, degrees, centre, diameter):
-        """Check that the fruit centre is between the open fingers at a stopped pose."""
+    def grasp_coordinates(self, tool, degrees, centre):
         roll = rotation_y(math.radians(degrees[0] - 180.0))
-        x, y, z = (np.asarray(centre) - tool[:3, 3]) @ (tool[:3, :3] @ roll)
+        local = (np.asarray(centre) - tool[:3, 3]) @ (tool[:3, :3] @ roll)
+        local[1] -= float(self.cfg.get("horn_forward_m", 0.0))
+        return local
+
+    def can_grasp_at_pose(self, tool, degrees, centre, diameter, *,
+                          sphere_radius=None, max_forward_error_m=None):
+        """Check that the fruit centre is between the open fingers at a stopped pose."""
+        x, y, z = self.grasp_coordinates(tool, degrees, centre)
         open_angles = self.tip_kinematics.opening_angles(*degrees[1:])
         reach = min(self.tip_kinematics.displacement(angle)[1] for angle in open_angles)
-        y -= float(self.cfg.get("horn_forward_m", 0.0))
-        return (self.cfg["grasp_depth_m"] - 0.010 <= y <= reach - 0.006
-                and abs(x) <= 0.008 and abs(z) <= 0.010
-                and diameter + 2 * abs(x) <= self.measured_gap(degrees))
+        if abs(x) > 0.008 or abs(z) > 0.010:
+            return False
+        minimum_depth = self.cfg["grasp_depth_m"] - 0.010
+        maximum_depth = reach - 0.006
+        if max_forward_error_m is not None:
+            maximum_depth = min(maximum_depth, self.cfg["grasp_depth_m"] + max_forward_error_m)
+        if minimum_depth <= y <= maximum_depth:
+            return diameter + 2 * abs(x) <= self.measured_gap(degrees, depth=y)
+        if sphere_radius is None or not 0 <= y < minimum_depth:
+            return False
+        # A fruit seated deeper than planned can still span both fingers
+        # farther from the horns. Require a 4 mm band where the fitted fruit
+        # fits the measured opening and both fingers can reach it when closed.
+        for depth in np.linspace(minimum_depth, minimum_depth + 0.004, 3):
+            if depth > reach - 0.006:
+                return False
+            chord_sq = sphere_radius**2 - (depth - y)**2 - z**2
+            width = min(diameter, 2 * math.sqrt(max(0.0, chord_sq)))
+            closing_gap = self.gap(*self.cfg["grasp_close_degrees"], depth)
+            if (width < closing_gap + 2 * abs(x) + 0.002
+                    or width + 2 * abs(x) > self.measured_gap(degrees, depth)):
+                return False
+        return True
 
     def tip_poses(self, degrees):
         """Yield the centre and rotation of each solid fingertip box."""
@@ -139,9 +172,52 @@ class FingerGeometry:
             near |= np.sum(outside**2, axis=1) < margin**2
         return near
 
+    def shaft_clearance(self, tree, tool, degrees, margin):
+        """Distance from observed surfaces to the two horn-to-tip segments."""
+        roll = rotation_y(math.radians(degrees[0] - 180.0))
+        horn_y = float(self.cfg.get("horn_forward_m", 0.0))
+        radius = float(self.cfg["finger_thickness_m"]) / 2
+        closest = None
+        for side, (tip, _) in zip((1., -1.), self.tip_poses(degrees)):
+            horn = roll @ [side * self.half_spacing, horn_y, 0.]
+            start, end = np.array([horn, tip]) @ tool[:3, :3].T + tool[:3, 3]
+            axis = end - start
+            length_sq = float(axis @ axis)
+            indices = tree.query_ball_point((start + end) / 2, math.sqrt(length_sq) / 2 + radius + margin)
+            if not indices:
+                continue
+            points = tree.data[indices]
+            along = np.clip((points - start) @ axis / length_sq, 0., 1.)
+            centres = start + along[:, None] * axis
+            distances = np.linalg.norm(points - centres, axis=1) - radius
+            i = int(np.argmin(distances))
+            if distances[i] <= margin and (closest is None or distances[i] < closest[0]):
+                closest = distances[i], indices[i], int(side < 0), centres[i]
+        return closest
+
 
 class FruitShapeError(ValueError):
     """The depth points do not support a usable 3D fruit centre."""
+
+
+def red_surface_mask(frame, cfg):
+    """Select red body pixels for RGB-D measurements of ripe fruit."""
+    thresholds = cfg.get("ripe_surface_hsv")
+    if thresholds is None or not cfg.get("require_ripe", True):
+        return None
+    rgb = frame.rgb
+    if rgb is None or rgb.shape != (*frame.depth.shape, 3):
+        raise FruitShapeError("aligned RGB required for red fruit surface")
+    hue, saturation, value = cv2.split(cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV))
+    return (((hue <= thresholds["hue_low_max"]) | (hue >= thresholds["hue_high_min"]))
+            & (saturation >= thresholds["min_saturation"])
+            & (value >= thresholds["min_value"]))
+
+
+def surface_detection(detection, red_surface):
+    if red_surface is None or detection.get("mask") is None:
+        return detection
+    return dict(detection, mask=detection["mask"] & red_surface)
 
 
 def fit_fruit(frame, detection, cfg, gap_axis_camera=None, *, include_surface=False):
@@ -334,30 +410,39 @@ class TomatoObstacles:
                 fruits.append((index, class_name, points[indices]))
         self.views.append((frame.stamp, pose, fruits))
         self.views = self.views[-self.cfg["max_views"]:]
-        stems = [(i, name, points) for i, name, points in fruits if name != "tomato"]
-        if stems:
-            self.stem_views.append((frame.stamp, stems))
-            self.stem_views = self.stem_views[-32:]
+        self.add_stem_frame(frame)
 
     def add_stem_frame(self, frame):
         if any(seen == frame.stamp for seen, _ in self.stem_views):
             return
         stems = []
-        for index, detection in enumerate(frame.detections):
-            if not is_stem_detection(detection):
-                continue
-            points = frame.points(mask=detection["mask"], stride=2)
-            if len(points):
-                stems.append((index, detection["class_name"].casefold(), points))
+        detections = [(index, det) for index, det in enumerate(frame.detections)
+                      if is_stem_detection(det)]
+        if not detections:
+            return
+        red = frame.metadata.get("stem_red_surface")
+        if red is None and getattr(frame, "rgb", None) is not None:
+            red = red_surface_mask(frame, self.cfg)
+        for index, detection in detections:
+            name = detection["class_name"].casefold()
+            mask = detection["mask"]
+            parts = [(mask, False)]
+            if name == "peduncle" and red is not None:
+                parts = [(mask & ~red, False), (mask & red, True)]
+            for part, fruit_coloured in parts:
+                points = frame.points(mask=part, stride=2)
+                if len(points):
+                    stems.append((index, name, points, fruit_coloured))
         if stems:
             self.stem_views = sorted([*self.stem_views, (frame.stamp, stems)])[-32:]
 
     def stems(self, stamp, max_age):
         """Do not erase positive stem evidence when a later frame misses it."""
         return [
-            (dict(capture_stamp=seen, detection_index=i, class_name=name), points)
+            (dict(capture_stamp=seen, detection_index=i, class_name=name,
+                  fruit_coloured=fruit_coloured), points)
             for seen, entries in self.stem_views if 0 <= stamp - seen <= max_age
-            for i, name, points in entries
+            for i, name, points, fruit_coloured in entries
         ]
 
     def for_target(self, target=None, *, moved_centre=None, current_stamp=None, surface_radius_m=None):
@@ -406,10 +491,12 @@ class TomatoObstacles:
         return tree, sources, excluded
 
 
-def stem_in_grasp(frame, geometry, tool, degrees, cfg):
+def stem_in_grasp(frame, geometry, tool, degrees, cfg, *, include_neighbours=False,
+                  target_centre=None, target_radius=None):
     """Check the space swept and enclosed by both fingers as they close."""
     stems = frame.metadata.get("grasp_stems", ())
-    if not stems:
+    sweep = frame.metadata.get("tomato_sweep") if include_neighbours else None
+    if not stems and sweep is None:
         return None
     # Work in hand coordinates before roll. Bound the closing fan at each
     # forward distance from the horn instead of sweeping a full-width box.
@@ -424,7 +511,7 @@ def stem_in_grasp(frame, geometry, tool, degrees, cfg):
     pad_x = margin + geometry.tip_half_size[0]
     pad_y = margin + geometry.tip_half_size[1]
     pad_z = margin + geometry.tip_half_size[2]
-    for source, points in reversed(stems):
+    def hits_in_grasp(points):
         local = (points - tool[:3, 3]) @ to_world
         y = local[:, 1] - horn_y
         hits = np.flatnonzero(
@@ -438,9 +525,34 @@ def stem_in_grasp(frame, geometry, tool, degrees, cfg):
             fraction = np.clip(y[hits, None] / np.maximum(distance, 1e-6), 0.0, 1.0)
             outer_edge = geometry.half_spacing + np.maximum(0, fraction * width).max(axis=1)
             hits = hits[side * local[hits, 0] <= outer_edge + pad_x]
+        return hits
+
+    for source, points in reversed(stems):
+        hits = hits_in_grasp(points)
+        if (len(hits) and source.get("fruit_coloured")
+                and target_centre is not None and target_radius is not None):
+            # A peduncle mask can include the target's red skin when the fingers
+            # hide its outline. Keep the branch points and red points off the
+            # confirmed target surface.
+            residual = np.abs(np.linalg.norm(points[hits] - np.asarray(target_centre), axis=1)
+                              - target_radius)
+            hits = hits[residual > cfg.get("entry_surface_gate_m", 0.008)]
         if len(hits):
             return dict(obstacle=source, points=int(len(hits)),
                         tomato_point_m=points[hits[0]].round(5).tolist())
+    if sweep is not None and sweep[0] is not None:
+        tree, sources, _ = sweep
+        mid = tool[:3, 3] + to_world[:, 1] * (horn_y + reach / 2.)
+        half_width = geometry.half_spacing + max(abs(x) for finger in offsets for x, _ in finger)
+        radius = np.linalg.norm([half_width + pad_x, reach / 2. + pad_y, pad_z])
+        neighbours = [i for i in tree.query_ball_point(mid, radius)
+                      if sources[i]["class_name"] == "tomato"]
+        if neighbours:
+            hits = hits_in_grasp(tree.data[neighbours])
+            if len(hits):
+                first = neighbours[hits[0]]
+                return dict(obstacle=sources[first], points=int(len(hits)),
+                            tomato_point_m=tree.data[first].round(5).tolist())
     return None
 
 
@@ -473,6 +585,18 @@ def collision_check(frame, geometry, tool_matrix, degrees, cfg, *, allow_tip_con
     margin = float(cfg["clearance_margin_m"])
     limit = -allowance if allowance else margin
     distance, nearest, finger, tool_point = geometry.nearest_obstacle(tree, poses, signed=bool(allowance))
+    if cfg.get("entry_check_finger_shafts") and context.get("path") in (
+            "entry", "continuous_entry", "entry_ee_sweep", "stopped_xy_revalidation", "entry_staging"):
+        shaft = geometry.shaft_clearance(tree, tool_matrix, degrees, margin)
+        if shaft is not None:
+            distance, nearest, finger, tool_point = shaft
+            part = ("right_finger_shaft", "left_finger_shaft")[finger]
+            record_sweep(frame, "occupied_finger_shaft", part=part,
+                         clearance_mm=round(float(distance - margin) * 1000, 2),
+                         tool_point_m=tool_point.round(5).tolist(),
+                         tomato_point_m=tree.data[nearest].round(5).tolist(),
+                         obstacle=sources[nearest], **context)
+            return False, "occupied_finger_shaft", float(distance - margin)
     clearance = float(distance - margin)
     if distance <= limit:
         part = ("right_fingertip", "left_fingertip")[finger]

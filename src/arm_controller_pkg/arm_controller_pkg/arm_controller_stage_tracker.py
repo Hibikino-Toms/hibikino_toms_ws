@@ -16,7 +16,6 @@ from std_srvs.srv import Trigger
 
 from .arm_controller_xy_tracker import XYTracker
 from .modules.stage_tracking import ConcurrentPixelZ, LateralArmPlanner, YStageCoordinator
-from .modules.yaw_joint_limiter import joint_step
 from y_axis_controller_pkg.backend import validate_config, SerialBackend, SimulatedBackend
 
 
@@ -140,6 +139,9 @@ class StageTracker(XYTracker):
 
     def _hold_planar(self, measured, reason):
         self.y_control.hold(reason)
+        self._hold_arm_joints(measured, reason)
+
+    def _hold_arm_joints(self, measured, reason):
         if not self.hold_sent:
             self.send_command(measured)
             self.last_command = list(measured)
@@ -238,7 +240,7 @@ class StageTracker(XYTracker):
                 if max(abs(np.asarray(self.last_command)-measured)) > self.get_parameter('max_following_error_rad').value:
                     raise RuntimeError('joint following error exceeds configured bound')
                 dt = min(.15,max(.001,start-self.last_tick))
-                command, velocity = joint_step(self.last_command,self.last_velocity,plan['joints'],goal[2],
+                command, velocity = self.tracking_step(self.last_command,self.last_velocity,plan['joints'],goal[2],
                     self.solver.limits,dt,self.get_parameter('max_joint_velocity_rad_s').value,
                     self.get_parameter('max_joint_acceleration_rad_s2').value)
                 command_pose = self.solver.forward_kinematics(command)

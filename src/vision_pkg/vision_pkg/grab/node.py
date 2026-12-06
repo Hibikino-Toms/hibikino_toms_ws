@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from cv_bridge import CvBridge
 from std_msgs.msg import String
@@ -109,6 +110,8 @@ class GrabHarvest(Node):
         self.selected = None
         self.selected_world = None
         self.truss_center_world = None
+        self.truss_side_origin_world = None
+        self.side_retry_anchors = []
         self.fruit_reference = None
         self.fruit_selection_world = None
         self.replan_target_world = None
@@ -176,6 +179,8 @@ class GrabHarvest(Node):
         self.entry_pending = False
         self.entry_stop_stamp = None
         self.entry_z_verified = False
+        self.entry_z_before_grasp_correction = None
+        self.entry_recovery_closing = False
         self.entry_staging = None
         self.entry_legs = []
         self.reset_entry_visibility()
@@ -248,7 +253,7 @@ class GrabHarvest(Node):
         cutoff = stamp - self.cfg["grasp_stem_max_age_sec"]
         recent = [frame for frame in self.recent_stem_frames if cutoff <= frame.stamp < stamp]
         samples = np.linspace(0, len(recent) - 1, min(6, len(recent)), dtype=int)
-        return [worker.pack_stem_frame(recent[i]) for i in samples]
+        return [worker.pack_stem_frame(recent[i], self.cfg) for i in samples]
 
     def worker_result(self, job):
         result, error, diagnostics = job.result()
@@ -448,6 +453,8 @@ class GrabHarvest(Node):
                 self.plan_metadata = {}
                 self.selected_world = None
                 self.truss_center_world = None
+                self.truss_side_origin_world = None
+                self.side_retry_anchors = []
                 self.fruit_reference = None
                 self.fruit_selection_world = None
                 self.replan_target_world = None
@@ -566,7 +573,7 @@ class GrabHarvest(Node):
         path = [list(start), *[point["joints"] for point in route]]
         if any(abs(point["z_m"] - route[-1]["z_m"]) > 1e-6 for point in route):
             raise ValueError("continuous arm path must keep Z fixed")
-        curve = JointPath(start, path[1:], self.solver.limits)
+        curve = JointPath(start, path[1:], self.solver.limits, smooth=True)
         self.arm_move(route[-1], purpose=purpose)
         self.arm_command["joint_path"] = path
         if view is not None and "y_m" in view:
@@ -604,6 +611,9 @@ class GrabHarvest(Node):
         return None
 
     def ee_done(self):
+        return self.ee_feedback_current() and self.ee["done"]
+
+    def ee_feedback_current(self):
         return (
             self.ee_command is not None
             and self.ee is not None
@@ -611,12 +621,23 @@ class GrabHarvest(Node):
             and not self.ee.get("recovering_telemetry", False)
             and time.monotonic() - self.ee_received < 0.5
             and self.ee["token"] == self.ee_command["token"]
-            and self.ee["done"]
         )
+
+    def release_fingers_open(self):
+        if not self.ee_feedback_current() or self.ee.get("degrees") is None:
+            return False
+        return bool(np.allclose(
+            self.ee["degrees"][1:], self.ee_command["degrees"][1:],
+            atol=self.ee_arrival_deg, rtol=0.0,
+        ))
 
     def observe_result(self, result, capture_stamp):
         self.truss_centres = result.get("truss_centres", self.truss_centres)
-        self.truss_center_world = result.get("truss_center_world", self.truss_center_world)
+        centre = result.get("truss_center_world")
+        if centre is not None:
+            self.truss_center_world = centre
+            if self.truss_side_origin_world is None:
+                self.truss_side_origin_world = centre
         self.plan_metadata = result.get("metadata", {})
         self.fruit_reference = result.get("fruit_reference")
         reason = result.get("reason")
@@ -653,13 +674,17 @@ class GrabHarvest(Node):
             elif self.cfg.get("side_view_on_entry_retry", False):
                 # The last harvested fruit is not a valid pivot for another view.
                 self.selected_world = result.get("truss_center_world")
-            self.reobserve(result["reason"], shape_retry=shape_anchor is not None)
+            self.reobserve(result["reason"], shape_retry=shape_anchor is not None,
+                           preferred_world=shape_anchor or result.get("reobserve_world")
+                           or result.get("centre_world"))
             return
         self.plan = result["plan"]
         self.selected = result["fruit_index"]
         self.get_logger().info(
             f"Fruit selection {self.plan['fruit_selection']} detection={self.selected} "
             f"height={self.plan['centre_world'][2] * 1000:.1f} mm "
+            f"grasp_z_offset={self.plan.get('grasp_z_offset_m', 0.0) * 1000:+.1f} mm "
+            f"grasp_lateral_offset={self.plan.get('grasp_lateral_offset_m', 0.0) * 1000:+.1f} mm "
             f"hand_to_surface={self.plan['hand_surface_distance_m'] * 1000:.1f} mm "
             f"entry_rank_cost={self.plan['fruit_selection_cost_m'] * 1000:.1f} mm "
             f"nearby_obstacle_voxels={self.plan['nearby_obstacle_voxels']} "
@@ -669,6 +694,7 @@ class GrabHarvest(Node):
         self.grasp_retries = 0
         self.grasp_retry_waypoint = None
         if self.replan_target_world is None:
+            self.alternative_probe_used = False
             self.fruit_uid = uuid.uuid4().hex
             self.fruit_selection_world = list(self.plan["centre_world"])
         self.selected_world = self.plan["centre_world"]
@@ -748,6 +774,8 @@ class GrabHarvest(Node):
         self.last_adapt_stamp = None
         self.entry_stop_stamp = None
         self.entry_z_verified = False
+        self.entry_z_before_grasp_correction = None
+        self.entry_recovery_closing = False
         self.entry_legs.clear()
         if staging is None:
             self.start_entry_z_stage()
@@ -994,7 +1022,7 @@ class GrabHarvest(Node):
             self.get_logger().info("Grasp retries ended: the selected fruit was not confirmed after reopening")
             self.start_grasp_retreat(False, reason="fruit unconfirmed after reopening; retract before reselection")
 
-    def reobserve(self, reason, *, shape_retry=False):
+    def reobserve(self, reason, *, shape_retry=False, preferred_world=None):
         angles = [angle for angle in self.cfg["reobserve_angles_deg"]
                   if angle not in self.view_angles_tried]
         limit = max(self.cfg["maximum_reobservations"], int(shape_retry))
@@ -1021,12 +1049,21 @@ class GrabHarvest(Node):
              else "near-harvest reobservation requested: ") + reason
         )
         self.observation_tracker = tracker
-        self.sweep_job = self.submit(
-            "orbit", self.planning_frame(), tracker["joints"], tracker["y_m"],
-            tracker["z_m"], centre, self.front_camera, angles, self.ee["degrees"], None,
-        )
+        if preferred_world is None:
+            previous = [anchor for anchors in self.deferred_fruits_by_view.values() for anchor in anchors]
+            preferred_world = previous[-1] if previous else None
+        args = ("orbit", self.planning_frame(), tracker["joints"], tracker["y_m"],
+                tracker["z_m"], centre, self.front_camera, angles, self.ee["degrees"], None)
+        side = GrabHarvest.view_side_reference(self, preferred_world)
+        self.sweep_job = self.submit(*args) if side is None else self.submit(*args, False, False, side)
         self.sweep_token = self.session_token
         self.change("VIEW_PLANNING", "compare reachable views " + str(angles) + "deg")
+
+    def view_side_reference(self, point):
+        origin = self.truss_side_origin_world
+        if point is None or origin is None:
+            return None
+        return dict(point=point, origin=origin, front_pose=self.truss_arrival_pose)
 
     def front_log(self, event, **details):
         self.get_logger().info("FRONT_TRUSS=" + json.dumps(
@@ -1100,8 +1137,8 @@ class GrabHarvest(Node):
                 "analyse", frame, control, self.front_reference["members"], self.excluded,
                 None, self.deferred_fruits, True, False, True,
             )
-        if (self.entry_replans == 1 and self.replan_target_world is not None
-                and not self.alternative_probe_used):
+        if (self.replan_target_world is not None and not self.alternative_probe_used
+                and (self.entry_replans == 1 or self.entry_retry_view_pending)):
             self.observation_op = "alternate_fruit"
             side_view = self.front_outbound is not None or self.front_camera is not None
             centres = self.truss_centres or [self.replan_target_world]
@@ -1125,12 +1162,15 @@ class GrabHarvest(Node):
             if ee is not None and time.monotonic() - self.ee_received <= 0.5:
                 tracker = control["tracker"]
                 self.observation_op = "entry_retry_view"
+                anchor = self.replan_target_world
+                self.side_retry_anchors.append(list(anchor))
                 self.get_logger().info("Compare side views before retrying the same fruit")
-                return self.submit(
-                    "orbit", frame, tracker["joints"], tracker["y_m"], tracker["z_m"],
-                    self.replan_target_world, None, self.cfg["entry_retry_view_angles_deg"],
-                    ee, self.fruit_reference, False, True,
-                )
+                angles = [a for a in self.cfg["entry_retry_view_angles_deg"]
+                          if a not in self.view_angles_tried]
+                args = ("orbit", frame, tracker["joints"], tracker["y_m"], tracker["z_m"],
+                        anchor, self.front_camera, angles, ee, self.fruit_reference, False, True)
+                side = GrabHarvest.view_side_reference(self, anchor)
+                return self.submit(*args) if side is None else self.submit(*args, side)
         self.observation_op = "analyse"
         side_view = self.front_camera is not None and self.cfg.get("side_view_on_entry_retry", False)
         centres = self.truss_centres
@@ -1157,7 +1197,9 @@ class GrabHarvest(Node):
             if "route" in result:
                 self.follow_observation_view(result)
             else:
-                self.get_logger().info("No useful side route; replan from the current view: " + result["reason"])
+                self.get_logger().info("No useful side route: " + result["reason"])
+                self.defer_current_fruit(result["reason"])
+                self.change("SETTLE", "side view unavailable; look for another ripe fruit")
         elif self.observation_op == "front_assess":
             self.front_decided = True
             self.front_history.clear()
@@ -1320,10 +1362,14 @@ class GrabHarvest(Node):
         tracker = self.control["tracker"]
         parallel_stage = self.arm_command["purpose"] == "entry_staging"
         z_stage = self.arm_command["purpose"] == "entry_z" or parallel_stage
+        grasp_z_correcting = z_stage and self.entry_z_before_grasp_correction is not None
         pausing = self.arm_command.get("pause", False)
         progress = self.path_progress()
         if progress is not None:
             self.index = self.entry_path_offset + progress
+        late_entry = (progress is not None
+                      and self.entry_path_offset + (self.motion.get("measured_waypoint_index") or 0)
+                      >= self.cfg["entry_continue_after_segment"])
         done = self.arm_done() and (not pausing or self.motion["phase"] == "XY_PAUSED")
         if ((z_stage or pausing) and not done) or (parallel_stage and not self.ee_done()):
             return
@@ -1342,7 +1388,11 @@ class GrabHarvest(Node):
                     self.entry_stop_stamp = max(
                         self.entry_stop_stamp, self.ee.get("measurement_stamp") or self.ee["stamp"],
                     )
-                self.get_logger().info("Staging stopped; wait for a newer RGB-D frame to check XY entry")
+                self.get_logger().info(
+                    "Grasp Z correction stopped; wait for a newer RGB-D frame to confirm grasp pose"
+                    if grasp_z_correcting else
+                    "Staging stopped; wait for a newer RGB-D frame to check XY entry"
+                )
             elif pausing and (progress or self.motion["waypoint_fraction"] > 1e-5):
                 self.entry_legs.append((self.arm_command["joint_path"],
                                         [progress, self.motion["waypoint_fraction"]],
@@ -1376,6 +1426,11 @@ class GrabHarvest(Node):
             current = same_job and self.entry_observation_current(result, now)
             if same_job and recheck and result.get("path_error"):
                 self.entry_status = result["path_error"]
+            if (current and not recheck
+                    and result["path_status"] == "unmasked_surface_requires_stopped_recheck"):
+                self.entry_status = "locked fruit surface visible; check short final adjustment"
+                self.pause_entry()
+                return
             if same_job and not recheck and (
                     result["opening_error"] or result["route"] is not None or
                     result["path_status"] in ("no_replanned_path", "fruit_height_changed")):
@@ -1398,8 +1453,10 @@ class GrabHarvest(Node):
                 self.fruit_reference = result["fruit_reference"]
                 self.selected = self.fruit_reference["detection_index"]
                 self.entry_status = result.get("path_error") or result["opening_error"] or result["path_status"]
+                if result.get("stopped_grasp") and self.accept_stopped_entry_grasp(result, origin, tracker):
+                    return
                 if recheck:
-                    if self.accept_staged_entry(result, origin, tracker, now):
+                    if not grasp_z_correcting and self.accept_staged_entry(result, origin, tracker, now):
                         return
                 elif result["path_status"] == "unchanged":
                     self.entry_route_blocked = False
@@ -1430,9 +1487,10 @@ class GrabHarvest(Node):
 
         if not recheck and self.entry_last_seen_at is not None and (
                 now - self.entry_last_seen_at >= self.cfg["maximum_observation_age_sec"]):
-            measured_index = (self.motion.get("measured_waypoint_index") or 0) if progress is not None else 0
-            if (self.entry_path_offset + measured_index >= self.cfg["entry_continue_after_segment"]
-                    and not self.entry_route_blocked and self.ee_done()):
+            clearance = self.plan.get("minimum_clearance_m")
+            crowded_path = (self.cfg.get("entry_check_finger_shafts") and clearance is not None
+                            and clearance < self.cfg["fruit_selection"]["fast_clearance_m"])
+            if late_entry and not self.entry_route_blocked and not crowded_path and self.ee_done():
                 self.clear_entry_preview()
                 self.entry_using_saved_route = True
                 self.get_logger().warning(
@@ -1441,13 +1499,15 @@ class GrabHarvest(Node):
                 if done:
                     self.finish_entry()
                 return
-            self.entry_status = "no fresh unambiguous fruit observation"
+            self.entry_status = ("fruit lost on a close approach to another object" if crowded_path
+                                 else "no fresh unambiguous fruit observation")
             self.pause_entry()
             return
 
         if (self.entry_job is None and self.frame is not None
                 and tracker.get("joints") is not None
                 and tracker.get("y_m") is not None and tracker.get("z_m") is not None
+                and (not grasp_z_correcting or (self.ee_done() and tracker.get("stopped")))
                 and now - self.last_processed <= self.cfg["maximum_observation_age_sec"]
                 and self.frame.stamp != self.last_adapt_stamp
                 and (not recheck or self.frame.stamp > self.entry_stop_stamp)):
@@ -1455,8 +1515,18 @@ class GrabHarvest(Node):
                 measured_joints=list(tracker["joints"]), next_waypoint=None,
                 opening_in_progress=not self.ee_done(), resume=pausing,
             )
+            if (self.entry_z_verified and self.ee_done() and tracker.get("stopped")
+                    and self.cfg.get("entry_grasp_after_pause_max_age_sec", 0.0)):
+                if grasp_z_correcting:
+                    segment["stopped_grasp"] = "after_lift"
+                elif pausing or (done and late_entry):
+                    segment["stopped_grasp"] = "check"
+                if segment.get("stopped_grasp") and late_entry:
+                    segment["allow_unmasked"] = True
             origin = dict(token=self.arm_command["token"], joints=list(tracker["joints"]),
                           y_m=tracker["y_m"], z_m=tracker["z_m"])
+            if segment.get("stopped_grasp"):
+                origin["stopped_joints"] = segment["measured_joints"]
             if recheck and self.entry_candidate is not None:
                 old_origin, candidate = self.entry_candidate
                 self.entry_candidate = None
@@ -1481,7 +1551,7 @@ class GrabHarvest(Node):
                     segment["next_waypoint"] = self.route[self.index + 1]
                     segment["next_samples"] = self.entry_samples[index + 1]
                 if self.index >= len(self.route) - 3:
-                    segment["grasp_endpoints"] = self.route[-2:]
+                    segment["grasp_endpoints"] = self.route[-1:]
             self.last_adapt_stamp = self.frame.stamp
             self.entry_job_origin = origin
             self.entry_job = self.submit(
@@ -1515,12 +1585,47 @@ class GrabHarvest(Node):
             return False
         tool = tool_pose(self.solver, tracker["joints"], tracker["y_m"], tracker["z_m"],
                          self.robot["target"], self.cfg)
+        max_forward_error = self.cfg.get("entry_grasp_max_forward_error_m")
         if not self.geometry.can_grasp_at_pose(
-                tool, self.ee["degrees"], reference["centre_world"], reference["diameter_m"]):
+                tool, self.ee["degrees"], reference["centre_world"], reference["diameter_m"],
+                max_forward_error_m=max_forward_error):
             return False
         self.selected_world, self.fruit_reference = reference["centre_world"], reference
+        self.entry_recovery_closing = max_forward_error is not None
         self.entry_using_saved_route = True
         self.get_logger().info("Fruit within measured closing geometry after replan brake; check grasp clearance")
+        self.finish_entry()
+        return True
+
+    def accept_stopped_entry_grasp(self, result, origin, tracker):
+        reference = result["fruit_reference"]
+        if (reference["capture_stamp"] <= self.entry_stop_stamp
+                or not tracker.get("stopped") or not self.ee_done()
+                or not self.entry_start_matches(dict(origin, joints=origin["stopped_joints"]), tracker)):
+            return False
+        lift = result["stopped_grasp"]["lift_m"]
+        if lift > 0:
+            if self.entry_z_before_grasp_correction is not None:
+                return False
+            # Use the worker's checked Z endpoint. Preserve the original height
+            # so a failed recheck can use the already traveled XY path home.
+            self.entry_z_before_grasp_correction = origin["z_m"]
+            self.clear_entry_preview()
+            self.entry_pending = False
+            self.arm_move(dict(joints=list(tracker["joints"]), z_m=origin["z_m"] + lift),
+                          purpose="entry_z")
+            self.reason = f"stopped entry: lift Z {lift * 1000:.1f}mm before rechecking grasp"
+            self.get_logger().info(self.reason)
+            return True
+        tool = tool_pose(self.solver, tracker["joints"], tracker["y_m"], tracker["z_m"],
+                         self.robot["target"], self.cfg)
+        if not self.geometry.can_grasp_at_pose(
+                tool, self.ee["degrees"], reference["centre_world"], reference["diameter_m"],
+                sphere_radius=reference.get("sphere_radius_m"),
+                max_forward_error_m=self.cfg.get("entry_grasp_max_forward_error_m")):
+            return False
+        self.entry_recovery_closing = True
+        self.get_logger().info("Fruit confirmed in measured grasp range at XY stop; check closing clearance")
         self.finish_entry()
         return True
 
@@ -1543,6 +1648,10 @@ class GrabHarvest(Node):
         self.plan.update(waypoints=self.route, centre_world=result.get("route_centre", result["centre"]),
                          degrees=result["degrees"], gap_m=result["gap_m"],
                          diameter_m=result["diameter_m"])
+        clearance = [value for value in (self.plan.get("minimum_clearance_m"),
+                                         result.get("minimum_clearance_m")) if value is not None]
+        if clearance:
+            self.plan["minimum_clearance_m"] = min(clearance)
         self.entry_z_verified = True
         self.entry_pending = False
         age = self.get_clock().now().nanoseconds / 1e9 - result["fruit_reference"]["capture_stamp"]
@@ -1553,6 +1662,10 @@ class GrabHarvest(Node):
         curve = self.arm_follow_path(origin["joints"], self.route[self.index:], "entry_xy")
         self.entry_samples = [curve.segment_samples(i) for i in range(len(curve.intervals))]
         self.reason = f"continuous XY entry: {len(self.route) - self.index} waypoints at measured Z"
+        if result["fruit_reference"].get("unmasked_surface"):
+            self.entry_using_saved_route = True
+            self.entry_recovery_closing = True
+            self.get_logger().info("Short final adjustment certified using the locked red RGB-D surface")
         self.get_logger().info(self.reason)
         return True
 
@@ -1644,13 +1757,25 @@ class GrabHarvest(Node):
         self.clear_entry_preview()
         self.last_adapt_stamp = None
         self.new_scene()
-        if ("stem_in_grasp" in self.reason
+        if self.entry_retry_view_pending:
+            self.change("SETTLE", "returned to entry start; evaluate side views for this fruit")
+        elif ("stem_in_grasp" in self.reason
                 or self.entry_replans >= self.cfg["maximum_entry_replans"]):
             self.defer_current_fruit(self.reason.partition("; retracing")[0])
             self.change("SETTLE", "returned to entry start; look for another ripe fruit")
         else:
             self.entry_replans += 1
             self.change("SETTLE", "at entry start; reobserve and replan the same fruit")
+
+    def can_retry_from_side(self, anchor):
+        if (anchor is None or not self.cfg.get("side_view_on_entry_retry", False)
+                or self.front_reference is not None
+                or len(self.view_angles_tried) >= self.cfg["maximum_reobservations"]
+                or all(a in self.view_angles_tried for a in self.cfg["entry_retry_view_angles_deg"])
+                or not (self.sim or self.cfg["calibration_valid"])):
+            return False
+        gate = self.cfg["deferred_fruit_gate_m"]
+        return all(np.linalg.norm(np.subtract(anchor, tried)) > gate for tried in self.side_retry_anchors)
 
     def begin_entry_replan_return(self, centre_world, reason):
         """Retrace only the joint curves already traveled before observing again."""
@@ -1659,16 +1784,7 @@ class GrabHarvest(Node):
             raise ValueError("shifted fruit has no valid centre for replan")
         self.selected_world = centre.tolist()
         self.replan_target_world = self.fruit_selection_world or centre.tolist()
-        self.entry_retry_view_pending = (
-            self.cfg.get("side_view_on_entry_retry", False)
-            and self.front_reference is None and not self.view_angles_tried
-            and self.entry_replans == 0 and self.cfg["maximum_entry_replans"] > 0
-            and self.cfg["maximum_reobservations"] > 0
-            and bool(self.cfg["entry_retry_view_angles_deg"])
-            and (self.sim or self.cfg["calibration_valid"])
-            and ("occupied_sweep" in reason or "stem_in_grasp" in reason or "fruit observation" in reason
-                 or "same fruit could not be confirmed" in reason)
-        )
+        self.entry_retry_view_pending = self.can_retry_from_side(self.replan_target_world)
 
         if self.entry_start is None:
             raise ValueError("entry route history unavailable for recovery")
@@ -1684,6 +1800,13 @@ class GrabHarvest(Node):
         )
 
     def next_retrace_leg(self):
+        if self.entry_z_before_grasp_correction is not None:
+            original_z = self.entry_z_before_grasp_correction
+            self.entry_z_before_grasp_correction = None
+            tracker = self.control["tracker"]
+            if abs(tracker["z_m"] - original_z) > 0.002:
+                self.arm_move(dict(joints=list(tracker["joints"]), z_m=original_z), purpose="entry_z")
+                return
         if self.entry_legs:
             path, prefix, z_m = self.entry_legs[-1]
             legs = [[path, prefix]]
@@ -1692,7 +1815,7 @@ class GrabHarvest(Node):
                     break
                 candidate = [*legs, [path, prefix]]
                 try:
-                    JointPath.join_retraces(candidate, self.solver.limits)
+                    JointPath.join_retraces(candidate, self.solver.limits, smooth=True)
                 except ValueError:
                     break  # Keep the measured handover between unjoinable curves.
                 legs = candidate
@@ -1744,8 +1867,9 @@ class GrabHarvest(Node):
     def wait_for_grasp_clearance(self, stamp, *, retry=False):
         self.grasp_clearance_after = stamp
         self.grasp_clearance_retry = retry
+        self.grasp_clearance_wait_reason = None
         self.sweep_job = None
-        self.change("GRASP_CLEARANCE", "check fresh stem clearance before closing")
+        self.change("GRASP_CLEARANCE", "check fresh closing clearance")
 
     def advance_grasp_clearance(self, now):
         if self.sweep_job is not None and self.sweep_job.done():
@@ -1754,18 +1878,29 @@ class GrabHarvest(Node):
             self._async_job_kind = None
             self._async_job_started = None
             age = self.get_clock().now().nanoseconds / 1e9 - result["capture_stamp"]
-            if 0 <= age <= self.cfg["maximum_observation_age_sec"]:
+            if 0 <= age <= self.cfg["maximum_observation_age_sec"] and result.get("target_wait"):
+                self.grasp_clearance_wait_reason = result["target_wait"]
+            elif 0 <= age <= self.cfg["maximum_observation_age_sec"]:
                 if result["stem"] is None:
+                    reference = result.get("fruit_reference")
+                    if reference is not None:
+                        self.fruit_reference = reference
+                        self.selected_world = reference["centre_world"]
+                        self.selected = reference["detection_index"]
                     self.ee_move(
                         "grasp", [self.plan["degrees"][0], *self.cfg["grasp_close_degrees"]],
                     )
                     self.change("GRASPING", "individual finger contact")
                     return
-                self.reject_grasp_clearance("stem_in_grasp: " + result["stem"]["obstacle"]["class_name"])
+                obstacle = result["stem"]["obstacle"]["class_name"]
+                reason = "neighbour_in_grasp" if obstacle == "tomato" else "stem_in_grasp"
+                self.reject_grasp_clearance(f"{reason}: {obstacle}")
                 return
             self.grasp_clearance_after = max(self.grasp_clearance_after, result["capture_stamp"])
         if now - self.started >= self.cfg["entry_reobserve_timeout_sec"]:
-            self.reject_grasp_clearance("fresh stem clearance unavailable")
+            self.reject_grasp_clearance(
+                self.grasp_clearance_wait_reason or "fresh closing clearance unavailable"
+            )
             return
         if (self.sweep_job is None and self.frame is not None
                 and self.frame.stamp > self.grasp_clearance_after
@@ -1774,7 +1909,8 @@ class GrabHarvest(Node):
             tracker = self.control["tracker"]
             self.sweep_job = self.submit(
                 "grasp_clearance", self.planning_frame(), tracker["joints"], tracker["y_m"],
-                tracker["z_m"], self.ee["degrees"],
+                tracker["z_m"], self.ee["degrees"], self.fruit_reference,
+                self.entry_recovery_closing,
             )
 
     def reject_grasp_clearance(self, reason):
@@ -1898,6 +2034,10 @@ class GrabHarvest(Node):
                 elif self.ee and self.ee.get("fault"):
                     self.change("FAULT", self.ee["fault"])
                     self.arm_command = None
+                elif (self.ee and self.ee.get("requires_reenable")
+                      and self.ee_command and self.ee_command["op"] in ("move", "grasp")):
+                    self.change("BLOCKED", "EE stopped after telemetry or command lease loss")
+                    self.arm_command = None
                 elif self.motion and self.motion.get("error") and (
                     self.motion.get("session"), self.motion.get("cycle"), self.motion.get("request")
                 ) == self.session_token:
@@ -1911,7 +2051,8 @@ class GrabHarvest(Node):
                 if ee_recovering:
                     if self.phase == "ENTERING":
                         self.entry_status = "waiting for EE telemetry"
-                        if self.arm_command["purpose"] == "entry_xy" and not self.arm_command.get("pause"):
+                        if (self.arm_command and self.arm_command["purpose"] == "entry_xy"
+                                and not self.arm_command.get("pause")):
                             self.pause_entry()
                         else:
                             self.clear_entry_preview()
@@ -2029,7 +2170,9 @@ class GrabHarvest(Node):
                 ):
                     twist_done = (self.update_grasp_twist()
                                   if self.phase in ("RETREATING", "PULLING_Q1") else True)
-                    if self.arm_done() and (self.phase != "PULLING_Q1" or twist_done):
+                    if (self.arm_done()
+                            and (self.phase != "PULLING_Q1" or twist_done)
+                            and (self.phase != "RETURNING_TRUSS_ARRIVAL" or self.ee_done())):
                         self.index += 1
                         if self.index < len(self.route):
                             self.arm_move(self.route[self.index])
@@ -2181,18 +2324,26 @@ class GrabHarvest(Node):
                                 self.front_outbound["y_goal_m"] = result["y_m"]
                             self.front_log("view_candidate", side=self.front_side(), angle_deg=angle,
                                            result="accepted", joint_margin_deg=result["joint_margin_deg"])
-                elif self.phase == "RELEASING" and self.ee_done():
+                elif self.phase == "RELEASING" and self.release_fingers_open():
                     if self.grasp_confidence == "bilateral_load":
                         self.excluded.append(self.selected_world)
                         self.prefer_front = False
                         self.alternative_probe_used = False
+                        self.replan_target_world = None
+                        self.entry_replans = 0
+                        self.view_angles_tried.clear()
+                        self.front_camera = None
                     else:
+                        anchor = self.fruit_selection_world or self.selected_world
+                        retry = self.can_retry_from_side(anchor)
                         self.defer_current_fruit("no bilateral grasp confirmed after retries and release")
+                        if retry:
+                            self.replan_target_world = anchor
+                            self.entry_retry_view_pending = True
+                        # The return is to the saved frontal pose. Keep the
+                        # view history for this failed fruit, but rebuild the camera reference.
+                        self.front_camera = None
                     self.fruit_count += 1
-                    self.replan_target_world = None
-                    self.entry_replans = 0
-                    self.view_angles_tried.clear()
-                    self.front_camera = None
                     if self.front_reference is not None:
                         self.front_step = 0 if self.front_side() == "left" else 2
                         self.front_outbound = None
@@ -2201,7 +2352,10 @@ class GrabHarvest(Node):
                     self.route = [self.return_waypoint]
                     self.index = 0
                     self.arm_move(self.route[0])
-                    self.change("RETURNING_TRUSS_ARRIVAL", "release complete; restore saved truss-arrival pose")
+                    self.change(
+                        "RETURNING_TRUSS_ARRIVAL",
+                        "fingers open over net; restore saved truss-arrival pose while resetting roll",
+                    )
                 limit = float(self.cfg.get(
                     "commissioning_timeout_sec" if self.phase == "CALIBRATION"
                     else "phase_timeout_sec", 180.0
@@ -2446,8 +2600,11 @@ def main(args=None):
     node = GrabHarvest()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RuntimeError:
+        if rclpy.ok():
+            raise
     finally:
         node.stop("shutdown")
         node.pool.shutdown(wait=False, cancel_futures=True)

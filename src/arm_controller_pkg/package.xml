@@ -7,6 +7,7 @@
   <maintainer email="yasukawa_lab@todo.todo">yasukawa_lab</maintainer>
   <license>TODO: License declaration</license>
 
+  <exec_depend>toms_moveit_trajectory</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>std_srvs</exec_depend>

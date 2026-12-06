@@ -47,6 +47,18 @@ def validate(cfg):
             value=float(scout.get(key,float('nan')))
             if not math.isfinite(value):
                 raise ValueError('scout_camera.'+key+' must be finite')
+        if 'coarse_z_speed_m_s' in scout:
+            value=scout['coarse_z_speed_m_s']
+            if type(value) not in (int,float) or not 0.0005<=value<=0.05:
+                raise ValueError('scout_camera.coarse_z_speed_m_s must be within 0.0005..0.05 m/s')
+        if 'd405_acquire_window_sec' in scout:
+            value=scout['d405_acquire_window_sec']
+            if type(value) not in (int,float) or not 0.5<=value<=5.0:
+                raise ValueError('scout_camera.d405_acquire_window_sec must be within 0.5..5s')
+        if 'd405_acquire_min_frames' in scout:
+            value=scout['d405_acquire_min_frames']
+            if type(value) is not int or value<3:
+                raise ValueError('scout_camera.d405_acquire_min_frames must be >= 3')
         translation=scout.get('mount_translation_tracking_m')
         if (not isinstance(translation,list) or len(translation)!=3 or
                 not all(math.isfinite(float(v)) for v in translation)):
@@ -86,6 +98,7 @@ def validate(cfg):
         if cfg[section][key]<=0:
             raise ValueError(section+'.'+key+' must be positive')
     zero_allowed={'exploration_y_m','exploration_z_m','center_weight','confidence_weight',
+                  'settle_exit_confirm_sec',
                   'provisional_penalty','min_ripe_fraction','visited_ttl_sec','failed_ttl_sec'}
     for section in ('patrol','mechanism','navigation','selection','clusters','arrival','memory'):
         for name,value in cfg[section].items():
@@ -97,7 +110,21 @@ def validate(cfg):
         raise ValueError('tracking_min_confidence <= min_confidence <= 1 is required')
     if cfg['mechanism']['command_lease_sec']<2/cfg['patrol']['control_rate_hz']:
         raise ValueError('command lease must allow at least two supervisor ticks')
+    mount_yaw=scout.get('tracking_forward_yaw_in_base_deg',0.0)
+    if (not isinstance(mount_yaw,(int,float)) or isinstance(mount_yaw,bool)
+            or not math.isfinite(mount_yaw) or abs(mount_yaw)>180.0):
+        raise ValueError('scout_camera.tracking_forward_yaw_in_base_deg must be within ±180°')
     nav=cfg['navigation']
+    if type(recovery.get('mission_lease_recovery',False)) is not bool:
+        raise ValueError('recovery.mission_lease_recovery must be boolean')
+    for settings,key in (
+            (recovery,'grab_wait_timeout_sec'),
+            (nav,'grab_hold_displacement_m'),(nav,'grab_hold_yaw_deg'),
+            (nav,'grab_hold_linear_m_s'),(nav,'grab_hold_angular_rad_s')):
+        if key in settings:
+            value=settings[key]
+            if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+                raise ValueError(key+' must be finite and positive')
     if 'straight_patrol' in nav:
         straight=nav['straight_patrol']
         if not isinstance(straight,dict):
@@ -116,6 +143,9 @@ def validate(cfg):
     if cfg['arrival']['exit_multiplier']<=1:
         raise ValueError('arrival.exit_multiplier must exceed one')
     a=cfg['arrival']
+    settle_exit=a.get('settle_exit_confirm_sec',0.)
+    if type(settle_exit) not in (int,float) or not 0<=settle_exit<=patrol['settle_timeout_sec']:
+        raise ValueError('arrival.settle_exit_confirm_sec must be within the settling timeout')
     if not 0<a['z_final_stop_px']<a['z_final_trigger_px']<=a['vertical_px']:
         raise ValueError('final Z stop < trigger <= vertical arrival tolerance is required')
     if type(cfg['selection']['require_ripe']) is not bool:

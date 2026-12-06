@@ -21,7 +21,7 @@ retighten_step_deg: 1.0  # 増し締め角度（度/回）
 retighten_speed_deg_s: 2.0  # 増し締め速度上限（度/秒）
 retighten_max_steps: 2  # 片指・1把持あたりの回数。0で角度保持のみ
 stall_sec: 2.0
-roll_limits_deg: [90.0, 270.0]
+roll_limits_deg: [90.0, 280.0]
 right_limits_deg: [90.0, 190.0]
 left_limits_deg: [170.0, 270.0]
 initial_deg: [180.0, 150.0, 210.0]

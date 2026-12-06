@@ -104,6 +104,23 @@ def test_initial_distance_lock_and_depth_jump():
     assert s.update([319.5,239.5],[0,0,.25],[0,0,1],[0,.23,np.radians(100)],1.1)[0] is not None
 
 
+def test_depth_consensus_at_logged_frame_rate_rejects_duplicate_stamps_and_ages_out():
+    servo = ImageServo(dict(CFG, desired_distance_m=.2, image_approach=dict(
+        enabled=True, depth_confirm_min_frames=3, depth_confirm_window_sec=.65)), 640, 480)
+
+    def observe(stamp, depth):
+        return servo.update_approach(servo.pixel, [0, 0, 1], [0, 0, 1],
+                                     [0, .23, np.radians(100)], stamp, depth)
+
+    assert observe(0, .23)[0] is None
+    assert observe(.19, .231)[0] is None
+    assert observe(.19, .231)[0] is None
+    assert observe(.38, .229)[0] is not None
+    assert observe(.64, None)[0] is None
+    assert not servo.depth_control_ready
+    assert observe(.71, .228)[0] is not None
+
+
 def detection(x,confidence=.9):
     return dict(center=(x,240.),box=(x-10,230,x+10,250),confidence=confidence)
 

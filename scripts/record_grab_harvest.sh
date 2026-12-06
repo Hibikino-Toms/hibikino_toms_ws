@@ -32,7 +32,9 @@ for arg in "$@"; do
       '              Reads patrol.navigation.straight_patrol in vision_grab_harvest.yaml.' \
       '              Override with straight_distance_m:=5.0 straight_speed_m_s:=0.158.' \
       '  --nav2      Use Nav2 patrol with the configured map and waypoints.' \
-      '  With neither option, the default launch mode is stationary.'
+      '  With neither option, use a physically fixed base in stationary mode.' \
+      '  Arm, Y, Z and EE prepare automatically. Send /patrol/start after READY_TO_START.' \
+      '  Override with prepare_on_launch:=false for manual initialization.'
     exit 0
   else
     launch_args+=("$arg")
@@ -209,6 +211,7 @@ ros2 launch vision_pkg vision_grab_harvest.launch.py \
   backend:=can_mixed \
   synthetic_camera:=false \
   auto_start:=false \
+  prepare_on_launch:=true \
   reset_y_fault_on_startup:=true \
   show_window:=true \
   "${motion_defaults[@]}" "${launch_args[@]}" "${motion_args[@]}" 2>&1 | tee "$log_file"

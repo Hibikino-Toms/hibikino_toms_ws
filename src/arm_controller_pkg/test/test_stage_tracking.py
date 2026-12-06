@@ -158,28 +158,46 @@ def test_grab_view_arm_and_y_follow_certified_order(monkeypatch, order):
         solver=SimpleNamespace(limits=np.array([[-1., 1.]] * 3), forward_kinematics=np.asarray),
         mc=dict(command_lease_sec=1.0, joint_arrival_rad=.01, stop_window_sec=.5),
         stage_cfg=dict(goal_max_m=.44, tolerance_pulses=3, brake_pulses=3),
-        y_control=SimpleNamespace(ready=True, poll=lambda _: None, state=dict(direction=0, phase=0)),
+        y_control=SimpleNamespace(ready=True, poll=lambda _: None, state=dict(direction=0, phase=0),
+                                  hold=lambda _: calls.append("y_stop")),
         z_control=SimpleNamespace(state=z_state, cfg=dict(min_position_m=.005, max_position_m=.44),
                                   backend=SimpleNamespace(tick=lambda _: z_state)),
         backend=SimpleNamespace(read_joints=lambda: measured_q), stage_position=lambda: stage_y,
         current_z=lambda: .17, stopped=True, last_command=[0.] * 3, diag={}, owner="run",
-        send_command=lambda q: calls.append("arm"), _hold_planar=lambda *_: calls.append("hold"),
-        _grab_y_pending=lambda *args: calls.append("y") or stage_y != .18,
+        send_command=lambda q: calls.append("arm"),
         _measure_stop=lambda *args: None, _joint_limit_recovery_tick=lambda _: False,
         get_parameter=lambda name: SimpleNamespace(value=120. if name == "grab_segment_timeout_sec" else 1.),
         get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=round(now * 1e9))),
         publish_actual=lambda _: None, grab_pub=SimpleNamespace(publish=lambda s: states.append(json.loads(s.data))),
         get_logger=lambda: SimpleNamespace(info=lambda _: None), _fault=lambda reason: pytest.fail(reason),
     )
+    node._hold_planar = lambda *args: grab.GrabTracker._hold_planar(node, *args)
+    node._hold_arm_joints = lambda *args: grab.GrabTracker._hold_arm_joints(node, *args)
+    node._grab_y_pending = lambda *args: (
+        calls.append("y") or stage_y != .18 or node.y_control.state["phase"] != 0
+    )
     grab.GrabTracker.receive_grab(node, String(data=json.dumps(command)))
     grab.GrabTracker._control_tick(node)
-    expected = {"parallel": ["y", "arm"], "before": ["y", "hold"], "after": ["arm"]}
+    expected = {"parallel": ["y", "arm"], "before": ["y", "arm"], "after": ["arm"]}
     assert calls == expected[order]
     assert not states[-1]["done"]
     if order == "before":
+        # Holding Q1-Q3 must leave Y's reversal wait and firmware stop fence alone.
+        for _ in range(50):
+            now += .1
+            node.request = (node.request[0], now)
+            node.grab_command = (node.grab_command[0], now)
+            grab.GrabTracker._control_tick(node)
+        assert calls[2:] == ["y"] * 50
+        assert states[-1]["phase"] == "VIEW_Y_MOVING"
         stage_y = .18
+        node.y_control.state["phase"] = 4
+        grab.GrabTracker._control_tick(node)
+        assert calls[-1] == "y" and states[-1]["phase"] == "VIEW_Y_MOVING"
+        node.y_control.state["phase"] = 0
         grab.GrabTracker._control_tick(node)
         assert calls[-2:] == ["y", "arm"]
+        assert states[-1]["phase"] == "XY_MOVING"
     for _ in range(12):
         now += .1
         measured_q = node.last_command

@@ -19,10 +19,13 @@ class GrabSupervisor(PatrolSupervisor):
         self.grab_health = None
         self.ee_health = None
         self.ee_home = None
+        self.ee_home_sequence = 0
+        self.ee_prepared_boot = None
         self.ee_enable_confirmed_stamp = None
         self.handover_wait_token = None
         self.handover_wait_started = None
         self.handover_wait_expired = False
+        self.grab_recovery_command = None
         self.ee_command_pub = self.create_publisher(String, "/ee_grab/command", 1)
         self.create_service(Trigger,"/patrol/grab_retry",self.retry_grab)
         self.create_subscription(String, "/grab/state", self.receive_grab, 1)
@@ -38,11 +41,7 @@ class GrabSupervisor(PatrolSupervisor):
                 return
             self.grab_health = (d, time.monotonic())
             if self.state == "GRABBING" and self.grab_boot is not None and d["boot_id"] != self.grab_boot:
-                self.transition(
-                    "HOLD",
-                    "grab process restarted; explicit recovery required",
-                    "HOLD",
-                )
+                self.recover_grab("grab process restarted")
         except (ValueError, KeyError, TypeError):
             return
 
@@ -56,16 +55,16 @@ class GrabSupervisor(PatrolSupervisor):
         except (ValueError, KeyError, TypeError):
             return
 
-    def worker_ready(self):
+    def worker_ready(self, *, allow_fault=False):
         if self.grab_health is None:
             return False
         d, received = self.grab_health
         return (time.monotonic() - received < 0.6
                 and self.valid_stamp(d.get("stamp"), 0.6)
-                and d.get("phase") in (
+                and (d.get("phase") in (
                     "WAIT_HANDOVER", "DONE", "EXHAUSTED", "TRUSS_SKIPPED",
                     "BLOCKED", "RESULT_UNKNOWN", "STOPPED"
-                ))
+                ) or (allow_fault and d.get("phase") == "FAULT")))
 
     def ee_ready(self):
         if self.ee_health is None:
@@ -77,7 +76,9 @@ class GrabSupervisor(PatrolSupervisor):
                 and ee.get("fault") is None)
 
     def grab_ready(self):
-        return self.worker_ready() and self.ee_ready()
+        # An EE fault can leave the worker's previous request terminal. After
+        # EE recovery, a new request may take ownership of that idle worker.
+        return self.ee_ready() and self.worker_ready(allow_fault=True)
 
     def publish_ee_command(self, command):
         self.ee_command_pub.publish(String(data=json.dumps(dict(command, stamp=self.ros_time()))))
@@ -101,26 +102,45 @@ class GrabSupervisor(PatrolSupervisor):
             return False
         x, y, yaw = sample["pose"]
         x0, y0, yaw0 = origin["pose"]
-        if (math.hypot(x - x0, y - y0) > 0.001
-                or abs(math.remainder(yaw - yaw0, 2 * math.pi)) > math.radians(0.15)):
+        if (math.hypot(x - x0, y - y0) > self.nc.get("grab_hold_displacement_m", 0.001)
+                or abs(math.remainder(yaw - yaw0, 2 * math.pi)) >
+                math.radians(self.nc.get("grab_hold_yaw_deg", 0.15))):
             return False
-        # The base has already passed the stationary handover. Tolerate a
-        # single small encoder pulse while still detecting drift and stale data.
-        excursions = 0
+        # Small encoder excursions can alternate sign while the base stays
+        # within the displacement bound. Repeated motion in one direction
+        # still breaks the hold, even before that bound is crossed.
+        translation = yaw_motion = unresolved = 0
+        linear_limit = self.nc.get("grab_hold_linear_m_s", self.nc["stop_linear_m_s"])
+        angular_limit = self.nc.get("grab_hold_angular_rad_s", self.nc["stop_angular_rad_s"])
         for recent in reversed(self.odom_history):
             if recent["stamp"] < origin["stamp"] or sample["stamp"] - recent["stamp"] > 0.15:
                 break
-            if (recent["linear_m_s"] > 2 * self.nc["stop_linear_m_s"]
-                    or recent["angular_rad_s"] > 2 * self.nc["stop_angular_rad_s"]):
+            if (recent["linear_m_s"] > 2 * linear_limit
+                    or recent["angular_rad_s"] > 2 * angular_limit):
                 return False
-            if not recent["stopped"]:
-                excursions += 1
-        return excursions <= 1
+            if recent["linear_m_s"] > linear_limit or recent["angular_rad_s"] > angular_limit:
+                linear = recent.get("longitudinal_m_s", 0.0)
+                angular = recent.get("yaw_rate_rad_s", 0.0)
+                linear_exceeded = abs(linear) > linear_limit
+                yaw_exceeded = abs(angular) > angular_limit
+                if linear_exceeded:
+                    translation += 1 if linear > 0 else -1
+                if yaw_exceeded:
+                    yaw_motion += 1 if angular > 0 else -1
+                if not linear_exceeded and not yaw_exceeded:
+                    unresolved += 1
+        return max(abs(translation), abs(yaw_motion)) + unresolved <= 1
 
-    def transition(self, state, reason, mode=None):
-        if self.state == "INITIALIZING" and state != "INITIALIZING":
+    def transition(self, state, reason, mode=None, *, keep_request=False):
+        if self.state in ("INITIALIZING", "RETURNING") and state != self.state:
             self.stop_ee_home()
-        super().transition(state, reason, mode)
+        if self.grab_recovery_command is not None and state != "RECOVERING":
+            self.publish_ee_command(dict(self.grab_recovery_command, op="stop"))
+            self.grab_recovery_command = None
+        if keep_request:
+            super().transition(state, reason, mode, keep_request=True)
+        else:
+            super().transition(state, reason, mode)
         if state == "GRABBING":
             self.grab_base_origin = None if self.odom is None else self.odom[0]
             self.grab_result = None
@@ -138,20 +158,20 @@ class GrabSupervisor(PatrolSupervisor):
         measurement_stamp = self.tracker[0].get("measurement_stamp")
         if not self.valid_stamp(measurement_stamp, self.pc["status_timeout_sec"]):
             if self.ee_home is not None:
-                self.fault("arm_measurement_stale_during_ee_initialization")
+                self.stop_ee_home()
             return False
         if not arm_ready:
             if self.ee_home is None:
                 return False
             if self.ee_home["op"] == "home":
-                self.fault("arm_stop_lost_during_ee_home")
+                self.stop_ee_home()
                 return False
             # Enabling writes a hold at the measured EE position. A shared bus
             # delay may invalidate the arm stop window. Renew only that hold
             # until we have a new stop window and can authorize EE motion.
         if self.ee_health is None or not self.fresh(self.ee_health):
             if self.ee_home is not None:
-                self.fault("ee_feedback_lost_during_home")
+                self.stop_ee_home()
             return False
         ee = self.ee_health[0]
         if ee.get("fault"):
@@ -160,14 +180,19 @@ class GrabSupervisor(PatrolSupervisor):
         if self.ee_home is not None and self.ee_home["ee_boot"] != ee["boot"]:
             self.fault("ee_restarted_during_home")
             return False
+        if self.ee_home is not None and self.ee_home["op"] == "home" and ee.get("requires_reenable"):
+            self.stop_ee_home()
+            return False
         if not self.ee_ready():
             return False
         if self.ee_home is None:
+            self.ee_home_sequence += 1
             self.ee_home = dict(op="enable", ee_boot=ee["boot"],
-                                token=f"{self.session}:{self.request_id}:ee_enable")
+                                token=f"{self.session}:{self.request_id}:ee_enable:{self.ee_home_sequence}")
             self.get_logger().info("Startup EE enable at measured position")
         elif ee.get("token") == self.ee_home["token"] and ee.get("done") and ee.get("enabled"):
             if self.ee_home["op"] == "home":
+                self.ee_prepared_boot = ee["boot"]
                 self.get_logger().info(f"Startup EE home confirmed at {ee.get('degrees')} deg")
                 return True
             if self.ee_enable_confirmed_stamp is None:
@@ -175,10 +200,103 @@ class GrabSupervisor(PatrolSupervisor):
             stop_window = self.cfg["mechanism"]["stop_window_sec"]
             if arm_ready and measurement_stamp >= self.ee_enable_confirmed_stamp + stop_window:
                 self.ee_home = dict(op="home", ee_boot=ee["boot"],
-                                    token=f"{self.session}:{self.request_id}:ee_home")
+                                    token=f"{self.session}:{self.request_id}:ee_home:{self.ee_home_sequence}")
                 self.get_logger().info(f"Startup EE homing from {ee.get('degrees')} deg")
         self.publish_ee_command(self.ee_home)
         return False
+
+    def finish_return(self, arm_ready):
+        if self.recovery is None or self.recovery["kind"] != "grab_return":
+            return True
+        if self.finish_initialization(arm_ready):
+            self.navigation_event("recovery_complete", kind="grab_return",
+                                  attempt=self.recovery["attempt"])
+            self.recovery = None
+            return True
+        return False
+
+    def recover_grab(self, reason):
+        if not self.rc["enabled"]:
+            self.fault(reason)
+            return
+        self.report("grab_interrupted", reason)
+        self.begin_recovery(reason, "grab_return", "RETURNING", "RETURN")
+
+    def fault(self, reason):
+        if (self.rc["enabled"] and self.state == "GRABBING"
+                and reason in ("straight_odom_stale", "straight_no_progress")):
+            self.recover_grab(reason)
+            return
+        if (self.recovery is not None and self.recovery["kind"] == "grab_return"
+                and self.state == "RETURNING" and reason in (
+                    "tracker_state_stale", "motor_measurement_stale", "wheel_odometry_stale",
+                    "mission_command_lease_expired",
+                    "base_moved_during_owned_mechanism_motion")):
+            self.recovery = None
+            self.recover_grab(reason)
+            return
+        super().fault(reason)
+
+    def step_recovery(self, now):
+        recovery = self.recovery
+        if recovery is None or recovery["kind"] != "grab_return":
+            return super().step_recovery(now)
+        self.cancel_navigation()
+        if now - recovery["started"] >= self.rc.get("grab_wait_timeout_sec", self.rc["wait_timeout_sec"]):
+            self.recovery_required("grab_recovery_timeout: " + recovery["reason"])
+            return
+        self.step_grab_return(recovery)
+
+    def step_grab_return(self, recovery):
+        measured = (self.expected_tracker("HOLD") and self.tracker[0].get("stopped")
+                    and self.valid_stamp(self.tracker[0].get("measurement_stamp"),
+                                         self.pc["status_timeout_sec"]))
+        base_stable = self.base_stopped()
+        if base_stable and self.mode == "navigation":
+            latest = self.odom[0]
+            x, y, yaw = latest["pose"]
+            base_stable = all(
+                math.hypot(x - sample["pose"][0], y - sample["pose"][1]) <= 0.003
+                and abs(math.remainder(yaw - sample["pose"][2], 2 * math.pi)) <= math.radians(0.6)
+                and sample["frame"] == latest["frame"]
+                for sample in self.odom_history
+                if latest["stamp"] - sample["stamp"] <= self.nc["stop_confirm_sec"]
+            )
+        if not (measured and base_stable and self.nav_idle()):
+            if self.grab_recovery_command is not None:
+                self.recovery_required("measured stop lost during EE backoff")
+            return
+        # Wait for the worker to relinquish its old request before commanding EE.
+        if not self.worker_ready(allow_fault=True) or not self.fresh(self.ee_health):
+            return
+        ee = self.ee_health[0]
+        if not ee.get("measurement_valid"):
+            return
+        if ee.get("boot") != self.ee_prepared_boot:
+            self.recovery_required("EE restarted during grab recovery")
+            return
+        if ee.get("fault"):
+            if not ee.get("stall_recovery_available"):
+                self.recovery_required("EE fault requires inspection: " + ee["fault"])
+                return
+            if self.grab_recovery_command is None:
+                self.grab_recovery_command = dict(op="recover_stall", ee_boot=ee["boot"],
+                    token=f"{self.session}:{self.request_id}:ee_backoff")
+                self.get_logger().warning("EE stall recovery: back off affected axes under measured arm and base hold")
+            recovery["phase"] = "unloading_ee"
+            self.publish_ee_command(self.grab_recovery_command)
+            return
+        if self.grab_recovery_command is not None and not (
+                ee.get("token") == self.grab_recovery_command["token"] and ee.get("done")):
+            return
+        if self.straight and self.straight.fault_reason in ("straight_odom_stale", "straight_no_progress"):
+            self.straight.clear_fault()
+        self.remember_selected_target("failed")
+        self.transition("RETURNING", "grab recovery: home arm and stages, then reset EE and resume patrol",
+                        "RETURN")
+
+    def auxiliary_start_ready(self):
+        return self.grab_ready() and self.ee_health[0]["boot"] == self.ee_prepared_boot
 
     def service(self, name, response):
         if name == "start" and not self.worker_ready():
@@ -213,7 +331,7 @@ class GrabSupervisor(PatrolSupervisor):
             pass
 
     def step(self, now):
-        if self.state == "IDLE" and self.pending_start and not self.worker_ready():
+        if self.state == "IDLE" and (self.pending_start or self.pending_prepare) and not self.worker_ready():
             return
         if self.state != "GRABBING":
             super().step(now)
@@ -224,7 +342,6 @@ class GrabSupervisor(PatrolSupervisor):
                 and self.grab_seen != token
                 and self.expected_tracker("HOLD")
                 and self.tracker[0]["stopped"]
-                and not self.handover_wait_expired
                 and self.grab_ready()
             ):
                 self.grab_seen = token
@@ -252,10 +369,18 @@ class GrabSupervisor(PatrolSupervisor):
                         missing + " state did not arrive within 1s; arm remains held",
                     )
                     self.get_logger().warning(
-                        "near-harvest handover timed out after 1s; preserved approach HOLD reason"
+                        "near-harvest handover delayed; retaining HOLD while waiting for fresh feedback"
                     )
+                if now - self.handover_wait_started >= self.rc["wait_timeout_sec"]:
+                    self.recover_grab("EE or harvest worker unavailable at handover")
             return
         self.cancel_navigation()
+        if (len(self.get_publishers_info_by_topic(self.nc["output_velocity_topic"])) > 1
+                or self.straight and (
+                    len(self.get_publishers_info_by_topic("/crawler_pwms")) > 1
+                    or len(self.get_publishers_info_by_topic(self.nc["odom_topic"])) > 1)):
+            self.fault("competing crawler publisher during grab")
+            return
         if not self.base_stopped():
             sample, received = self.odom if self.odom is not None else (None, None)
             self.get_logger().warning(
@@ -263,28 +388,32 @@ class GrabSupervisor(PatrolSupervisor):
                 f"receive_age_sec={None if received is None else now - received}, "
                 f"origin={self.grab_base_origin}"
             )
-            self.fault("base_moved_during_grab")
+            self.recover_grab("base_moved_during_grab")
             return
-        if not self.fresh(self.tracker) or self.tracker[0].get("fault"):
+        if self.tracker is not None and self.tracker[0].get("fault"):
             self.fault("grab_tracker_unavailable")
+            return
+        if not self.fresh(self.tracker):
+            self.recover_grab("grab tracker feedback delayed")
+            return
+        if self.tracker[0].get("expired_mission_request") == [self.session, self.cycle, self.request_id]:
+            self.recover_grab("mission_command_lease_expired")
             return
         if self.grab_result is None:
             if now - self.started > 3:
-                self.transition(
-                    "HOLD", "grab process did not acknowledge; c returns", "HOLD"
-                )
+                self.recover_grab("grab process did not acknowledge")
             return
         d, received = self.grab_result
-        if now - received > 0.8:
-            self.transition(
-                "HOLD", "grab heartbeat lost; explicit restart required", "HOLD"
-            )
+        if now - received > self.pc["status_timeout_sec"]:
+            self.recover_grab("grab heartbeat lost")
+        elif d.get("phase") in ("BLOCKED", "RESULT_UNKNOWN", "FAULT"):
+            self.recover_grab("grab " + d["phase"] + ": " + d.get("reason", ""))
+        elif d.get("phase") == "STOPPED" and d.get("reason") in (
+                "supervisor heartbeat expired", "base not stopped"):
+            self.recover_grab(d["reason"])
         elif d.get("phase") in (
             "DONE",
-            "BLOCKED",
-            "RESULT_UNKNOWN",
             "STOPPED",
-            "FAULT",
         ):
             self.report("grab_" + d["phase"].lower(), d.get("reason", ""))
             self.transition(
@@ -299,7 +428,7 @@ class GrabSupervisor(PatrolSupervisor):
                 "RETURN",
             )
         elif d.get("phase") == "TRUSS_SKIPPED":
-            self.remember_selected_target("approach_checked")
+            self.remember_selected_target("failed")
             self.report("truss_view_search_exhausted", d.get("reason", "no feasible entry"))
             self.transition(
                 "RETURNING",

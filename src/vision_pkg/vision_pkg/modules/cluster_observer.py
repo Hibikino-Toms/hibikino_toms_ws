@@ -25,7 +25,8 @@ def selection_roi_ratio(selection, source):
 
 
 class ClusterObserver:
-    def __init__(self, cfg, width, height, *, detection_window_sec=2.0):
+    def __init__(self, cfg, width, height, *, detection_window_sec=2.0,
+                 prefer_recent_tracks=False):
         self.cfg, self.width, self.height = cfg, width, height
         self.epoch = uuid.uuid4().hex
         self.fruits, self.groups = {}, {}
@@ -34,6 +35,7 @@ class ClusterObserver:
         self.locked = None
         self.last_stamp = 0.
         self.detection_window_sec = float(detection_window_sec)
+        self.prefer_recent_tracks = prefer_recent_tracks
         self.detection_frames = deque()
         self.detection_window_started = None
         self.reason = 'observing'
@@ -67,7 +69,7 @@ class ClusterObserver:
         if not math.isfinite(stamp) or stamp <= self.last_stamp:
             self.reason = 'stale_cluster_frame'
             return [], None
-        self.last_stamp = stamp
+        previous_stamp, self.last_stamp = self.last_stamp, stamp
         raw_count = len(detections)
         accepted, rejected = [], []
         for index, detection in enumerate(detections):
@@ -104,7 +106,14 @@ class ClusterObserver:
             # tracking frame, including the measured Y-stage displacement.
             # Prefer that metric association when available; retain pixel
             # matching as a fallback for missing/noisy depth.
-            pairs.extend(metric_candidates if metric_candidates else pixel_candidates)
+            if self.prefer_recent_tracks:
+                # During patrol the camera is moving. A position left by a
+                # stale track must not compete with a match in the last image.
+                recent_metric = [p for p in metric_candidates if previous[p[2]]['stamp'] == previous_stamp]
+                recent_pixel = [p for p in pixel_candidates if previous[p[2]]['stamp'] == previous_stamp]
+                pairs.extend(recent_metric or recent_pixel or metric_candidates or pixel_candidates)
+            else:
+                pairs.extend(metric_candidates or pixel_candidates)
         used, assigned, ambiguous = set(), {}, set()
         # Close alternatives to either endpoint are ambiguous, not identity swaps.
         ambiguity_px=float(self.cfg.get('association_ambiguity_px',5.0))
@@ -159,6 +168,14 @@ class ClusterObserver:
         for members in components:
             overlaps = [(len(members & set(g['members'])), i) for i, g in old_groups.items()
                         if members & set(g['members'])]
+            if self.prefer_recent_tracks:
+                # A merge needs distinct groups in the preceding image.
+                # Missing historical groups are useful only for ID recovery.
+                recent_groups = [(count, i) for count, i in overlaps if i in self.groups]
+                merged = len(recent_groups) > 1
+                overlaps = recent_groups or overlaps
+            else:
+                merged = len(overlaps) > 1
             best = max(overlaps, default=(0, None))[1]
             if best is None or best in groups:
                 self.next_group += 1
@@ -184,7 +201,7 @@ class ClusterObserver:
                 ripe_fraction=sum(d.get('ripeness',{}).get('status')=='RIPE' for d in items)/len(items),
                 edge_clipped=(box[0] < self.cfg['edge_margin_px'] or box[1] < self.cfg['edge_margin_px']
                     or box[2] > self.width-self.cfg['edge_margin_px'] or box[3] > self.height-self.cfg['edge_margin_px']),
-                merged=len(overlaps)>1, signature=self._signature(items))
+                merged=merged, signature=self._signature(items))
             group['fruit_observations']=[dict(id=i,center=list(map(float,visible[i]['det']['center'])),
                 center_source=visible[i]['det'].get('center_source','bbox'),
                 depth_m=visible[i]['det'].get('depth_m'),

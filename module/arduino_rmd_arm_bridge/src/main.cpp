@@ -14,11 +14,15 @@ constexpr uint8_t kCanCsPin = 10;
 #endif
 constexpr uint8_t kX8Id = 0;
 constexpr uint8_t kX6Id = 1;
+constexpr uint16_t kReplyBase = 0x240;
 constexpr uint16_t kMinVoltage10 = 200;  // 20.0 V
 constexpr uint16_t kMaxVoltage10 = 550;  // 55.0 V
 constexpr int16_t kStoppedDps = 10;
 constexpr uint16_t kMaxSpeedDps = 60;
 constexpr unsigned long kCanReplyTimeoutMs = 100;
+constexpr unsigned long kCanRetryTimeoutMs = 50;
+constexpr uint8_t kCanReadRetries = 2;
+constexpr unsigned long kCanReadBudgetMs = 250;
 constexpr unsigned long kHostTimeoutMs = 500;
 constexpr uint8_t kCanInitAttempts = 10;
 constexpr unsigned long kCanInitRetryMs = 150;
@@ -51,6 +55,10 @@ unsigned long lastHostMs = 0;
 char lineBuffer[kLineBufferSize];
 size_t lineLength = 0;
 bool discardLine = false;
+unsigned long canReadRetries = 0;
+unsigned long canReadRecoveries = 0;
+unsigned long canReadFailures = 0;
+unsigned long canRxOverflows = 0;
 
 uint8_t diagnosticRegister(uint8_t address, uint32_t clockHz = BRIDGE_SPI_HZ) {
   SPI.beginTransaction(SPISettings(clockHz, MSBFIRST, SPI_MODE0));
@@ -119,21 +127,68 @@ bool sendFrame(uint8_t motorId, uint8_t command, uint16_t speedDps = 0,
   return canController.sendMessage(&txFrame) == MCP2515::ERROR_OK;
 }
 
-bool query(uint8_t motorId, uint8_t command, struct can_frame &reply) {
+enum class QueryResult : uint8_t { ok, txError, timeout };
+
+struct ReadWindow {
+  unsigned long started;
+  uint8_t retriesLeft;
+};
+
+void drainCanRx() {
+  // Drive and STOP replies are unsolicited by the state reader. Consume them
+  // between transactions so they cannot fill both MCP2515 receive buffers.
+  for (uint8_t n = 0; n < 4; ++n) {
+    if (canController.readMessage(&rxFrame) != MCP2515::ERROR_OK) break;
+  }
+}
+
+void recordRxOverflow() {
+  constexpr uint8_t kOverflow = MCP2515::EFLG_RX0OVR | MCP2515::EFLG_RX1OVR;
+  if (canController.getErrorFlags() & kOverflow) {
+    ++canRxOverflows;
+    canController.clearRXnOVRFlags();
+  }
+}
+
+MCP2515::ERROR configureReplyFilters() {
+  // Match 0x240 and 0x241. In the library's extended-mask encoding, shifting
+  // the standard mask by 18 sets SID bits and MIDE without masking EID bits.
+  constexpr uint32_t kStandardReplyMask = 0x7FEUL << 18;
+  const MCP2515::MASK masks[] = {MCP2515::MASK0, MCP2515::MASK1};
+  const MCP2515::RXF filters[] = {
+    MCP2515::RXF0, MCP2515::RXF1, MCP2515::RXF2,
+    MCP2515::RXF3, MCP2515::RXF4, MCP2515::RXF5
+  };
+  for (auto mask : masks) {
+    const auto result = canController.setFilterMask(mask, true, kStandardReplyMask);
+    if (result != MCP2515::ERROR_OK) return result;
+  }
+  for (auto filter : filters) {
+    const auto result = canController.setFilter(filter, false, kReplyBase);
+    if (result != MCP2515::ERROR_OK) return result;
+  }
+  return MCP2515::ERROR_OK;
+}
+
+QueryResult queryOnce(uint8_t motorId, uint8_t command, struct can_frame &reply,
+                      unsigned long budgetMs) {
   if (!sendFrame(motorId, command)) {
     Serial.print(F("DIAG,CAN_TX,id=")); Serial.print(motorId);
     Serial.print(F(",cmd=")); Serial.print(command, HEX);
     printCanRegisters();
-    return false;
+    return QueryResult::txError;
   }
-  const uint16_t expectedId = 0x240 + motorId;
+  const uint16_t expectedId = kReplyBase + motorId;
   const unsigned long started = millis();
   uint8_t received = 0;
   uint32_t lastId = 0;
   uint8_t lastCommand = 0;
-  while (millis() - started < kCanReplyTimeoutMs) {
-    while (canController.readMessage(&rxFrame) == MCP2515::ERROR_OK) {
-      ++received; lastId=rxFrame.can_id; lastCommand=rxFrame.data[0];
+  while (millis() - started < budgetMs) {
+    while (millis() - started < budgetMs &&
+           canController.readMessage(&rxFrame) == MCP2515::ERROR_OK) {
+      if (received < UINT8_MAX) ++received;
+      lastId = rxFrame.can_id;
+      lastCommand = rxFrame.data[0];
       if (rxFrame.can_id == expectedId && rxFrame.can_dlc == 8 &&
           rxFrame.data[0] == command) {
         memcpy(&reply, &rxFrame, sizeof(reply));
@@ -142,7 +197,7 @@ bool query(uint8_t motorId, uint8_t command, struct can_frame &reply) {
           Serial.print(F(",cmd=")); Serial.print(command, HEX);
           Serial.print(F(",elapsed_ms=")); Serial.println(millis()-started);
         }
-        return true;
+        return QueryResult::ok;
       }
     }
     delay(1);
@@ -154,16 +209,38 @@ bool query(uint8_t motorId, uint8_t command, struct can_frame &reply) {
   Serial.print(F(",last_id=")); Serial.print(lastId, HEX);
   Serial.print(F(",last_cmd=")); Serial.print(lastCommand, HEX);
   printCanRegisters();
-  return false;
+  return QueryResult::timeout;
 }
 
-bool readMotor(uint8_t motorId) {
+bool query(uint8_t motorId, uint8_t command, struct can_frame &reply, ReadWindow &window) {
+  unsigned long replyTimeout = kCanReplyTimeoutMs;
+  while (true) {
+    const unsigned long elapsed = millis() - window.started;
+    if (elapsed >= kCanReadBudgetMs || (canController.getErrorFlags() & MCP2515::EFLG_TXBO)) {
+      return false;
+    }
+    const QueryResult result = queryOnce(motorId, command, reply,
+                                         min(replyTimeout, kCanReadBudgetMs - elapsed));
+    if (result == QueryResult::ok) return true;
+    if (result != QueryResult::timeout || !window.retriesLeft ||
+        millis() - window.started >= kCanReadBudgetMs) return false;
+    --window.retriesLeft;
+    ++canReadRetries;
+    recordRxOverflow();
+    drainCanRx();
+    Serial.print(F("DIAG,CAN_READ_RETRY,id=")); Serial.print(motorId);
+    Serial.print(F(",cmd=")); Serial.println(command, HEX);
+    replyTimeout = kCanRetryTimeoutMs;
+  }
+}
+
+bool readMotor(uint8_t motorId, ReadWindow &window) {
   struct can_frame status1;
   struct can_frame status2;
   struct can_frame angle;
-  if (!query(motorId, 0x9A, status1) ||
-      !query(motorId, 0x9C, status2) ||
-      !query(motorId, 0x92, angle)) {
+  if (!query(motorId, 0x9A, status1, window) ||
+      !query(motorId, 0x9C, status2, window) ||
+      !query(motorId, 0x92, angle, window)) {
     return false;
   }
   MotorState &state = stateFor(motorId);
@@ -181,7 +258,9 @@ void stopBoth() {
 }
 
 bool preflight() {
-  if (!readMotor(kX8Id) || !readMotor(kX6Id)) return false;
+  drainCanRx();
+  ReadWindow window{millis(), kCanReadRetries};
+  if (!readMotor(kX8Id, window) || !readMotor(kX6Id, window)) return false;
   const MotorState *states[2] = {&x8, &x6};
   const int32_t lows[2] = {x8MinCdeg, x6MinCdeg};
   const int32_t highs[2] = {x8MaxCdeg, x6MaxCdeg};
@@ -261,6 +340,16 @@ void handleLine(const char *line) {
     Serial.println(F("PONG,RMD_ARM_V1"));
     return;
   }
+  if (strcmp(line, "HEALTH") == 0) {
+    if (canReady) recordRxOverflow();
+    Serial.print(F("HEALTH,ready=")); Serial.print(canReady ? 1 : 0);
+    Serial.print(F(",armed=")); Serial.print(armed ? 1 : 0);
+    Serial.print(F(",read_retries=")); Serial.print(canReadRetries);
+    Serial.print(F(",read_recoveries=")); Serial.print(canReadRecoveries);
+    Serial.print(F(",read_failures=")); Serial.print(canReadFailures);
+    Serial.print(F(",rx_overflows=")); Serial.println(canRxOverflows);
+    return;
+  }
   if (strcmp(line, "STOP") == 0) {
     stopBoth();
     armed = false;
@@ -315,21 +404,31 @@ void handleLine(const char *line) {
       return;
     }
     lastHostMs = millis();
-    if (!readMotor(kX8Id) || !readMotor(kX6Id)) {
-      Serial.print(F("ERR,")); Serial.print(sequence);
-      Serial.println(F(",CAN_TIMEOUT"));
+    recordRxOverflow();
+    drainCanRx();
+    ReadWindow window{lastHostMs, kCanReadRetries};
+    if (!readMotor(kX8Id, window) || !readMotor(kX6Id, window)) {
+      ++canReadFailures;
       if (armed) stopBoth();
       armed = false;
+      Serial.print(F("ERR,")); Serial.print(sequence);
+      Serial.println(F(",CAN_TIMEOUT"));
       return;
     }
-    printState(sequence);
     if (armed && (x8.errors != 0 || x6.errors != 0 ||
         x8.voltage10 < kMinVoltage10 || x8.voltage10 > kMaxVoltage10 ||
         x6.voltage10 < kMinVoltage10 || x6.voltage10 > kMaxVoltage10)) {
       stopBoth();
       armed = false;
       Serial.println(F("FAULT,CAN_MOTOR_STATUS"));
+      return;
     }
+    if (window.retriesLeft != kCanReadRetries) {
+      ++canReadRecoveries;
+      Serial.print(F("DIAG,CAN_READ_RECOVERED,count=")); Serial.print(canReadRecoveries);
+      Serial.print(F(",retries=")); Serial.println(kCanReadRetries - window.retriesLeft);
+    }
+    printState(sequence);
     return;
   }
   int32_t x8Target = 0;
@@ -416,7 +515,10 @@ void setup() {
       stage = 2; result = canController.setBitrate(CAN_1000KBPS, MCP_8MHZ);
     }
     if (result == MCP2515::ERROR_OK) {
-      stage = 3; result = canController.setNormalMode();
+      stage = 3; result = configureReplyFilters();
+    }
+    if (result == MCP2515::ERROR_OK) {
+      stage = 4; result = canController.setNormalMode();
     }
     if (result == MCP2515::ERROR_OK &&
         (diagnosticRegister(0x2a) != MCP_8MHz_1000kBPS_CFG1 ||
@@ -424,7 +526,7 @@ void setup() {
          diagnosticRegister(0x28) != MCP_8MHz_1000kBPS_CFG3 ||
          (diagnosticRegister(0x0e) & 0xe0) != 0 ||
          (diagnosticRegister(0x0f) & 0xe0) != 0)) {
-      stage = 4; result = MCP2515::ERROR_FAIL;
+      stage = 5; result = MCP2515::ERROR_FAIL;
     }
     if (result == MCP2515::ERROR_OK) break;
     if (attempt < kCanInitAttempts) {
@@ -454,6 +556,7 @@ void setup() {
 }
 
 void loop() {
+  if (canReady) drainCanRx();
   serviceSerial();
   if (armed && millis() - lastHostMs > kHostTimeoutMs) {
     stopBoth();

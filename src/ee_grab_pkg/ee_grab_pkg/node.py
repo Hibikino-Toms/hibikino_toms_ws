@@ -30,6 +30,13 @@ class Gripper(Node):
         )
         self.cfg.setdefault("grasp_stable_sec", self.cfg["stable_sec"])
         self.cfg.setdefault("grasp_close_speed_deg_s", self.cfg["speed_deg_s"])
+        self.cfg.setdefault("grasp_contact_speed_deg_s", self.cfg["grasp_close_speed_deg_s"])
+        self.cfg.setdefault("maximum_following_error_deg", 10.0)
+        self.cfg.setdefault("stall_backoff_deg", 0.0)
+        self.cfg.setdefault("stall_backoff_speed_deg_s", min(5.0, self.cfg["speed_deg_s"]))
+        self.cfg.setdefault("stall_release_current_ma", self.cfg["contact_current_ma"] / 2)
+        self.cfg.setdefault("stall_release_confirm_sec", 0.5)
+        self.command_lead_deg = self.cfg.get("command_lead_deg")
         # Accept existing standalone configuration files without these settings.
         self.cfg.setdefault(
             "retighten_low_current_ma", min(60.0, self.cfg["contact_current_ma"] / 2)
@@ -44,10 +51,12 @@ class Gripper(Node):
             "command_timeout_sec",
             "move_timeout_sec",
             "arrival_deg",
+            "maximum_following_error_deg",
             "stable_sec",
             "grasp_stable_sec",
             "speed_deg_s",
             "grasp_close_speed_deg_s",
+            "grasp_contact_speed_deg_s",
             "acceleration_deg_s2",
             "contact_current_ma",
             "maximum_current_ma",
@@ -59,11 +68,18 @@ class Gripper(Node):
             "retighten_step_deg",
             "retighten_speed_deg_s",
             "stall_sec",
+            "stall_backoff_speed_deg_s",
+            "stall_release_current_ma",
+            "stall_release_confirm_sec",
         ):
             if not math.isfinite(float(self.cfg[key])) or self.cfg[key] <= 0:
                 raise ValueError("invalid " + key)
         if not self.cfg["contact_current_ma"] < self.cfg["maximum_current_ma"] <= 500:
             raise ValueError("invalid current thresholds")
+        if (not 0 <= self.cfg["stall_backoff_deg"] <= 10
+                or self.cfg["stall_release_current_ma"] >= self.cfg["contact_current_ma"]
+                or self.cfg["stall_backoff_speed_deg_s"] > self.cfg["speed_deg_s"]):
+            raise ValueError("invalid EE stall recovery limits")
         if self.cfg["retighten_low_current_ma"] >= self.cfg["contact_current_ma"]:
             raise ValueError("retighten_low_current_ma must be below contact_current_ma")
         steps = self.cfg["retighten_max_steps"]
@@ -73,6 +89,12 @@ class Gripper(Node):
             raise ValueError("EE velocity exceeds commissioning bound")
         if self.cfg["grasp_close_speed_deg_s"] > self.cfg["speed_deg_s"]:
             raise ValueError("grasp close speed exceeds the EE speed limit")
+        if self.cfg["grasp_contact_speed_deg_s"] > self.cfg["grasp_close_speed_deg_s"]:
+            raise ValueError("grasp contact speed exceeds the close speed")
+        if self.command_lead_deg is not None and not (
+            self.cfg["arrival_deg"] < self.command_lead_deg < self.cfg["maximum_following_error_deg"]
+        ):
+            raise ValueError("command lead must be between arrival tolerance and following error")
         self.limits = np.asarray(
             [
                 validate_angle_range(ident, self.cfg[f"{axis}_limits_deg"])
@@ -90,8 +112,13 @@ class Gripper(Node):
         self.sync_read_lost_at = None
         self.owner = uuid.uuid4().hex
         self.boot_time = self.get_clock().now().nanoseconds / 1e9
+        self.last_stop_stamp = self.boot_time
         self.enabled = False
+        self.transport_may_be_enabled = False
         self.fault = None
+        self.stall_direction = None
+        self.stall_backoff_target = None
+        self.requires_reenable = False
         self.command = None
         self.token = None
         self.done = False
@@ -99,6 +126,7 @@ class Gripper(Node):
         self.velocity = np.zeros(3)
         self.goal = self.position.copy()
         self.grasp_stalled = False
+        self.grasp_rolling = False
         self.reset_finger_hold()
         self.overload_since = None
         self.stable_since = None
@@ -126,11 +154,17 @@ class Gripper(Node):
         self.retighten_steps = [0] * 3
 
     def stop(self, reason):
-        if not self.sim:
+        self.last_stop_stamp = self.get_clock().now().nanoseconds / 1e9
+        if not self.sim and (self.enabled or self.transport_may_be_enabled):
             try:
                 request(self.cfg["socket"], "stop", owner=self.owner)
+                self.transport_may_be_enabled = False
             except (OSError, ValueError, RuntimeError) as exc:
                 self.fault = "stop communication failed: " + str(exc)
+                self.stall_direction = None
+        if self.stall_backoff_target is not None:
+            self.stall_direction = None
+            self.stall_backoff_target = None
         self.enabled = False
         self.done = False
         self.velocity[:] = 0
@@ -148,7 +182,7 @@ class Gripper(Node):
             d = json.loads(msg.data)
             stamp = float(d["stamp"])
             if (
-                not self.boot_time
+                not self.last_stop_stamp
                 < stamp
                 <= self.get_clock().now().nanoseconds / 1e9 + 0.05
             ):
@@ -162,6 +196,28 @@ class Gripper(Node):
                 self.stop("explicit_stop")
                 return
             if d.get("ee_boot") != self.owner:
+                return
+            if d["op"] == "recover_stall":
+                if (self.stall_direction is not None and isinstance(d.get("token"), str)
+                        and (self.stall_backoff_target is None or d["token"] == self.token)):
+                    if self.stall_backoff_target is None:
+                        if not self.measured_valid or not self.valid_goal(self.position):
+                            return
+                        self.token = d["token"]
+                        self.done = False
+                        self.started = time.monotonic()
+                        self.stable_since = None
+                        self.stall_backoff_target = np.clip(
+                            self.position + self.stall_direction * self.cfg["stall_backoff_deg"],
+                            self.limits[:, 0], self.limits[:, 1],
+                        )
+                        affected = self.stall_direction != 0
+                        if np.any(abs(self.position - self.stall_backoff_target)[affected]
+                                  <= self.cfg["arrival_deg"]):
+                            self.stall_direction = self.stall_backoff_target = None
+                            self.fault = "EE backoff has insufficient travel within angle limits"
+                            return
+                    self.command = (d, time.monotonic())
                 return
             if self.fault:
                 return
@@ -195,6 +251,7 @@ class Gripper(Node):
                         # Keep the contact angles and retightening history. Only
                         # restart arrival and progress monitoring for the roll.
                         self.done = False
+                        self.grasp_rolling = True
                         self.stable_since = None
                         self.started = self.progress_time = time.monotonic()
                         self.progress_position = self.position.copy()
@@ -205,6 +262,7 @@ class Gripper(Node):
                 self.started = time.monotonic()
                 self.reset_finger_hold()
                 self.grasp_stalled = False
+                self.grasp_rolling = False
                 self.progress_time = self.started
                 self.progress_position = self.position.copy()
             self.command = (d, time.monotonic())
@@ -260,7 +318,10 @@ class Gripper(Node):
         self.last = now
         try:
             if not self.sim:
-                sample = request(self.cfg["socket"], "sample")
+                try:
+                    sample = request(self.cfg["socket"], "sample")
+                except OSError as exc:
+                    raise CorruptSyncRead("EE telemetry request interrupted: " + str(exc)) from exc
                 if sample["fault"]:
                     raise RuntimeError(sample["fault"])
                 axes = sample["axes"]
@@ -270,15 +331,19 @@ class Gripper(Node):
                         or np.any((self.position < 0) | (self.position >= 360))
                         or self.current.shape != (3,) or not np.isfinite(self.current).all()):
                     raise RuntimeError("invalid EE position/current sample")
-                if self.enabled and np.max(
-                    abs(self.position - self.goal)
-                ) > self.cfg.get("maximum_following_error_deg", 10.0):
-                    raise RuntimeError("gripper following error")
+                if sample.get("watchdog_held") and self.enabled:
+                    self.stop("EE transport watchdog held measured angles")
+                    self.requires_reenable = True
+                following_error = abs(self.position - self.goal)
+                if self.enabled and np.max(following_error) > self.cfg["maximum_following_error_deg"]:
+                    axis = int(np.argmax(following_error))
+                    raise RuntimeError(
+                        f"gripper following error: ID{axis + 2} measured={self.position[axis]:.1f}deg "
+                        f"command={self.goal[axis]:.1f}deg error={following_error[axis]:.1f}deg"
+                    )
                 self.measured_valid = True
                 self.measurement_stamp = self.get_clock().now().nanoseconds / 1e9
                 if self.sync_read_lost_at is not None:
-                    if time.monotonic() - self.sync_read_lost_at > SYNC_READ_RECOVERY_SEC:
-                        raise RuntimeError("EE sync read recovery timed out")
                     if self.overload_since is not None and (
                         np.any(abs(self.current) > self.cfg["maximum_current_ma"])
                         and now - self.overload_since > self.cfg["maximum_current_duration_sec"]
@@ -302,23 +367,35 @@ class Gripper(Node):
             ):
                 if self.command[0]["op"] == "home":
                     raise RuntimeError("EE homing command lease expired")
+                if self.command[0]["op"] == "recover_stall":
+                    raise RuntimeError("EE stall recovery command lease expired")
                 self.stop("command_expired")
-            if self.command:
+                self.requires_reenable = True
+            if self.command and self.command[0]["op"] == "recover_stall":
+                self.back_off_stall(now, dt)
+            elif self.command:
                 d = self.command[0]
                 if d["op"] == "enable" and not self.enabled:
                     if not self.measured_valid:
                         raise RuntimeError("fresh EE position required before enabling")
                     self.goal = self.position.copy()
                     if not self.sim:
+                        profile = {}
+                        if "profile_acceleration_deg_s2" in self.cfg:
+                            profile["profile_acceleration_deg_s2"] = self.cfg["profile_acceleration_deg_s2"]
+                        # The server can enable torque before its reply arrives.
+                        self.transport_may_be_enabled = True
                         hold = request(
                             self.cfg["socket"],
                             "enable",
                             owner=self.owner,
                             current_cap_ma=self.cfg["maximum_current_ma"],
                             speed_deg_s=self.cfg["speed_deg_s"],
+                            **profile,
                         )
                         self.goal = np.asarray(hold["degrees"], float)
                     self.enabled = True
+                    self.requires_reenable = False
                     self.done = True
                     self.reason = "enabled_at_measured_position"
                     # Enabling performs several synchronous U2D2 transactions.
@@ -338,6 +415,12 @@ class Gripper(Node):
                     if d["op"] == "grasp":
                         self.grasp_targets(target, now)
                         speed[1:] = self.cfg["grasp_close_speed_deg_s"]
+                        for finger in (1, 2):
+                            if self.contact_since[finger] is not None:
+                                speed[finger] = self.cfg["grasp_contact_speed_deg_s"]
+                                self.velocity[finger] = np.clip(
+                                    self.velocity[finger], -speed[finger], speed[finger]
+                                )
                         speed[self.contact] = min(
                             self.cfg["grasp_close_speed_deg_s"],
                             self.cfg["retighten_speed_deg_s"],
@@ -351,10 +434,15 @@ class Gripper(Node):
                         -self.cfg["acceleration_deg_s2"] * dt,
                         self.cfg["acceleration_deg_s2"] * dt,
                     )
-                    step = self.velocity * dt
-                    self.goal += np.sign(target - self.goal) * np.minimum(
-                        abs(step), abs(target - self.goal)
-                    )
+                    delta = target - self.goal
+                    direction = np.sign(delta)
+                    step = np.minimum(abs(self.velocity) * dt, abs(delta))
+                    if self.command_lead_deg is not None:
+                        # Let a lagging axis catch up without backing off a loaded
+                        # finger or increasing the following-error stop threshold.
+                        room = self.command_lead_deg - direction * (self.goal - self.position)
+                        step = np.minimum(step, np.maximum(room, 0.0))
+                    self.goal += direction * step
                     if self.sim:
                         self.position = self.goal.copy()
                         if d["op"] == "grasp":
@@ -387,7 +475,7 @@ class Gripper(Node):
                     self.stable_since = (self.stable_since or now) if arrived else None
                     stable_duration = (
                         self.cfg["grasp_stable_sec"]
-                        if d["op"] == "grasp" else self.cfg["stable_sec"]
+                        if d["op"] == "grasp" and not self.grasp_rolling else self.cfg["stable_sec"]
                     )
                     self.done = bool(
                         self.stable_since
@@ -418,10 +506,8 @@ class Gripper(Node):
                             & (abs(self.position - self.progress_position) < 0.2)
                             & ~self.contact
                         )
-                        if stalled[0]:
-                            raise RuntimeError("gripper roll stalled")
                         if np.any(stalled):
-                            if d["op"] == "grasp":
+                            if d["op"] == "grasp" and not stalled[0]:
                                 # A stalled close with no measured load is a
                                 # bounded retry outcome, not a successful grip.
                                 # Current caps and persistent-overcurrent
@@ -430,7 +516,12 @@ class Gripper(Node):
                                 self.done = True
                                 self.reason = "grasp_no_contact_stalled"
                             else:
-                                raise RuntimeError("gripper stalled")
+                                if (self.cfg["stall_backoff_deg"] > 0
+                                        and np.all(abs(self.current) <= self.cfg["maximum_current_ma"])):
+                                    self.stall_direction = np.where(
+                                        stalled, -np.sign(target - self.position), 0.0
+                                    )
+                                raise RuntimeError("gripper roll stalled" if stalled[0] else "gripper stalled")
                         self.progress_position = self.position.copy()
                         self.progress_time = now
                 if self.enabled and not self.sim:
@@ -455,6 +546,8 @@ class Gripper(Node):
                 raise RuntimeError("persistent gripper overcurrent")
             if self.sync_read_lost_at is not None:
                 self.sync_read_lost_at = None
+                if not self.enabled and self.command is None and not self.fault:
+                    self.reason = "waiting_for_explicit_enable"
                 self.get_logger().info("EE telemetry recovered; fresh position, current and hardware status confirmed")
         except CorruptSyncRead as exc:
             if self.sync_read_lost_at is None:
@@ -465,8 +558,16 @@ class Gripper(Node):
             self.contact_since = [None] * 3
             self.slip_since = [None] * 3
             self.reason = "waiting for fresh EE position/current after corrupt sync read"
-            if time.monotonic() - self.sync_read_lost_at >= SYNC_READ_RECOVERY_SEC:
-                self.handle_fault(exc)
+            if not (self.enabled or self.transport_may_be_enabled or self.command is not None):
+                # Arm activation creates the socket. Before any enable request
+                # there is no EE command to cancel and the driver can wait.
+                self.reason = "waiting_for_ee_feedback_before_enable"
+            elif time.monotonic() - self.sync_read_lost_at >= SYNC_READ_RECOVERY_SEC:
+                if self.stall_backoff_target is not None:
+                    self.handle_fault(exc)
+                else:
+                    self.stop("EE telemetry interrupted; held pending fresh feedback")
+                    self.requires_reenable = True
         except (OSError, ValueError, RuntimeError) as exc:
             self.handle_fault(exc)
         self.pub.publish(
@@ -479,6 +580,8 @@ class Gripper(Node):
                         token=self.token,
                         done=self.done,
                         fault=self.fault,
+                        stall_recovery_available=self.stall_direction is not None,
+                        requires_reenable=self.requires_reenable,
                         recovering_telemetry=self.sync_read_lost_at is not None and self.fault is None,
                         measurement_valid=self.measured_valid,
                         measurement_stamp=self.measurement_stamp,
@@ -498,10 +601,44 @@ class Gripper(Node):
             )
         )
 
+    def back_off_stall(self, now, dt):
+        if now - self.started > 8.0:
+            raise RuntimeError("EE stall backoff did not unload in 8s")
+        if not self.enabled:
+            self.transport_may_be_enabled = True
+            hold = request(self.cfg["socket"], "enable", owner=self.owner,
+                           current_cap_ma=self.cfg["maximum_current_ma"],
+                           speed_deg_s=self.cfg["stall_backoff_speed_deg_s"])
+            self.goal = np.asarray(hold["degrees"], float)
+            if not self.valid_goal(self.goal):
+                raise RuntimeError("EE position outside limits during backoff")
+            stationary = self.stall_direction == 0
+            self.stall_backoff_target[stationary] = self.goal[stationary]
+            self.enabled = True
+        target = self.stall_backoff_target
+        arrived = np.all(abs(self.position - target) <= self.cfg["arrival_deg"])
+        unloaded = np.all(abs(self.current) <= self.cfg["stall_release_current_ma"])
+        self.stable_since = (self.stable_since or now) if arrived and unloaded else None
+        self.reason = "backing off EE stall"
+        self.goal += np.clip(target - self.goal,
+                             -self.cfg["stall_backoff_speed_deg_s"] * dt,
+                             self.cfg["stall_backoff_speed_deg_s"] * dt)
+        request(self.cfg["socket"], "move", owner=self.owner, degrees=self.goal.tolist())
+        if (self.stable_since is not None
+                and now - self.stable_since >= self.cfg["stall_release_confirm_sec"]):
+            self.stop("EE stall unloaded and held")
+            # A failed hold overwrites fault and must remain latched.
+            if self.fault in ("gripper stalled", "gripper roll stalled"):
+                self.fault = None
+                self.done = True
+                self.get_logger().info("EE stall unloaded; measured position held")
+
     def handle_fault(self, exc):
         self.sync_read_lost_at = None
         self.measured_valid = False
         self.reason = str(exc)
+        if self.reason not in ("gripper stalled", "gripper roll stalled"):
+            self.stall_direction = None
         if self.enabled or self.command is not None:
             self.fault = str(exc)
             self.stop(self.fault)

@@ -29,6 +29,8 @@ class _RmdSerialBridge:
         self._closed = False
         self.startup_diagnostics = []
         self.last_diagnostics = []
+        self.read_recoveries = 0
+        self.last_read_recovery_unix = None
         try:
             self._await_ready()
         except BaseException:
@@ -76,6 +78,11 @@ class _RmdSerialBridge:
                 seen.append(line)
                 if line.startswith("DIAG,"):
                     self.last_diagnostics = (self.last_diagnostics + [line])[-8:]
+                    if line.startswith("DIAG,CAN_READ_RECOVERED,count="):
+                        count = line.split(",", 3)[2].removeprefix("count=")
+                        if count.isascii() and count.isdecimal():
+                            self.read_recoveries = int(count)
+                            self.last_read_recovery_unix = time.time()
                 if line.startswith("FAULT,"):
                     self._fault = line
                     raise RuntimeError(f"Arduino bridge reported {line}")
@@ -484,7 +491,11 @@ class CanMixedMotorBackend:
 
     def _read_rmd(self):
         state = self.bridge.read()
-        self.last_state = dict(state, read_time_unix=time.time())
+        self.last_state = dict(
+            state, read_time_unix=time.time(),
+            can_read_recoveries=getattr(self.bridge, "read_recoveries", 0),
+            can_last_read_recovery_unix=getattr(self.bridge, "last_read_recovery_unix", None),
+        )
         for name in ("x8_errors", "x6_errors"):
             if state[name] != 0:
                 raise RuntimeError(f"RMD motor error {name}={state[name]:#06x}")

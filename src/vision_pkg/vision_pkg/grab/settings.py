@@ -21,9 +21,19 @@ FRUIT_SELECTION_DEFAULTS = {
 def load(path):
     path = Path(path)
     cfg = yaml.safe_load(path.read_text())
+    red = cfg.get("ripe_surface_hsv")
+    if red is not None:
+        bounds = {"hue_low_max": (0, 178), "hue_high_min": (1, 179),
+                  "min_saturation": (1, 255), "min_value": (1, 255)}
+        if (not isinstance(red, dict)
+                or any(type(red.get(k)) is not int or not low <= red[k] <= high
+                       for k, (low, high) in bounds.items())
+                or red["hue_low_max"] >= red["hue_high_min"]):
+            raise ValueError("invalid ripe_surface_hsv thresholds")
     cfg.setdefault("entry_replan_shift_m", 0.005)
     cfg.setdefault("entry_replan_z_tolerance_m", 0.010)
     cfg.setdefault("entry_partial_surface_enabled", False)
+    cfg.setdefault("entry_unmasked_surface_enabled", False)
     cfg["entry_tip_contact_allowance_m"] = float(cfg.get("entry_tip_contact_allowance_m", 0.0))
     maximum_age = float(cfg["maximum_observation_age_sec"])
     cfg["entry_sweep_max_age_sec"] = float(cfg.get("entry_sweep_max_age_sec", maximum_age))
@@ -45,6 +55,15 @@ def load(path):
     cfg["deferred_fruit_gate_m"] = float(cfg.get("deferred_fruit_gate_m", 0.020))
     if not 0.0 <= cfg["entry_grasp_after_pause_max_age_sec"] <= 3.0:
         raise ValueError("entry_grasp_after_pause_max_age_sec must be between 0 and 3 sec")
+    cfg["entry_grasp_z_correction_max_m"] = float(cfg.get("entry_grasp_z_correction_max_m", 0.0))
+    if not 0.0 <= cfg["entry_grasp_z_correction_max_m"] <= 0.020:
+        raise ValueError("entry_grasp_z_correction_max_m must be between 0 and 20 mm")
+    max_forward_error = cfg.get("entry_grasp_max_forward_error_m")
+    if max_forward_error is not None:
+        max_forward_error = float(max_forward_error)
+        if not 0.0 <= max_forward_error <= 0.020:
+            raise ValueError("entry_grasp_max_forward_error_m must be between 0 and 20 mm")
+        cfg["entry_grasp_max_forward_error_m"] = max_forward_error
     if not 0.0 < cfg["deferred_fruit_gate_m"] <= 0.04:
         raise ValueError("deferred_fruit_gate_m must be within (0, 0.04] m")
     cfg.setdefault("grasp_no_contact_retries", 4)
@@ -120,6 +139,7 @@ def load(path):
         "result_unknown_retry",
         "entry_require_mask_and_3d",
         "entry_partial_surface_enabled",
+        "entry_unmasked_surface_enabled",
         "reobserve_on_fruit_shape_error",
     ):
         if type(cfg[key]) is not bool:
@@ -177,6 +197,9 @@ def load(path):
     cfg["grasp_z_offset_m"] = float(cfg.get("grasp_z_offset_m", 0.0))
     if not math.isfinite(cfg["grasp_z_offset_m"]):
         raise ValueError("invalid grasp_z_offset_m")
+    cfg["grasp_lateral_offset_m"] = float(cfg.get("grasp_lateral_offset_m", 0.0))
+    if not -0.015 <= cfg["grasp_lateral_offset_m"] <= 0.015:
+        raise ValueError("grasp_lateral_offset_m must be within ±15 mm")
     if not 0 < cfg["minimum_diameter_m"] < cfg["maximum_diameter_m"] <= 0.1:
         raise ValueError("invalid fruit diameter range")
     if not 0 <= cfg["cushion_thickness_m"] <= 0.015:
@@ -235,6 +258,8 @@ def load(path):
     cfg.setdefault("reobserve_angles_deg", [20.0, -20.0])
     for key, default, lo, hi in (
         ("view_stage_max_shift_m", 0.0, 0.0, 0.15),
+        ("view_stage_ik_fallback_shift_m", 0.0, 0.0, 0.15),
+        ("view_side_deadband_m", 0.006, 0.0, 0.05),
         ("view_stage_step_m", 0.020, 0.010, 0.050),
         ("view_stage_speed_m_s", 0.040, 0.005, 0.15),
     ):

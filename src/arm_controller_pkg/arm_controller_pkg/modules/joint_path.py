@@ -11,7 +11,7 @@ RETRACE_JOIN_TOLERANCE_RAD = 0.003
 class JointPath:
     """Cubic segments with shared tangents and a stationary start and end."""
 
-    def __init__(self, start, waypoints, limits):
+    def __init__(self, start, waypoints, limits, *, smooth=False):
         points = np.asarray([start, *waypoints], dtype=float)
         limits = np.asarray(limits)
         if (len(points) < 2 or points.shape[1:] != (3,)
@@ -21,6 +21,11 @@ class JointPath:
         # Give short segments a nonzero parameter interval and avoid a single
         # tiny segment setting the speed of the entire route.
         self.intervals = np.sqrt(np.maximum(np.max(np.abs(np.diff(points, axis=0)), axis=1), 0.003))
+        self.smooth = smooth
+        if smooth:
+            # Arc-length-like parameterization avoids artificial curvature at the
+            # departure and arrival. The trajectory clock stops at both ends.
+            self.intervals = np.maximum(np.linalg.norm(np.diff(points, axis=0), axis=1), 1e-6)
         slopes = np.diff(points, axis=0) / self.intervals[:, None]
         tangents = np.zeros_like(points)
         for i in range(1, len(points) - 1):
@@ -36,9 +41,11 @@ class JointPath:
             nonzero = np.abs(offset) > 1e-12
             room = np.minimum(points[i] - limits[:, 0], limits[:, 1] - points[i])
             if nonzero.any():
-                scale = min(1., 0.25 * span / np.max(np.abs(offset)),
+                scale = min(1., (0.5 if smooth else 0.25) * span / np.max(np.abs(offset)),
                             np.min(room[nonzero] / np.abs(offset[nonzero])))
                 tangents[i] = scale * tangent
+        if smooth:
+            tangents[0], tangents[-1] = slopes[0], slopes[-1]
         handles = self.intervals[:, None] * tangents[:-1] / 3
         outgoing = points[:-1] + handles
         incoming = points[1:] - self.intervals[:, None] * tangents[1:] / 3
@@ -75,11 +82,11 @@ class JointPath:
         return path
 
     @classmethod
-    def join_retraces(cls, legs, limits):
+    def join_retraces(cls, legs, limits, *, smooth=False):
         """Join reversed curves with only small connectors at their original joins."""
         curves, intervals, stops = [], [], []
         for points, prefix in legs:
-            path = cls(points[0], points[1:], limits).reverse_prefix(*prefix)
+            path = cls(points[0], points[1:], limits, smooth=smooth).reverse_prefix(*prefix)
             start = path.controls[0, 0]
             if curves:
                 end = curves[-1][-1]
@@ -210,6 +217,15 @@ class JointPathMotion:
         advance = ramp_time * (self.rate + new_rate) / 2 + (dt - ramp_time) * new_rate
         self.elapsed = min(self.ends[-1], self.elapsed + advance)
         self.rate = new_rate
+        q = self._sample_elapsed()
+        terminal = self.index == len(self.path.intervals) or self.pausing and self.rate == 0.
+        if terminal and self.stopped_at is None:
+            self.stopped_at = now
+        at_target = terminal and np.max(np.abs(q - measured)) <= self.tolerance
+        self.settled = self.settled + 1 if at_target else 0
+        return q.tolist(), self.settled >= 3
+
+    def _sample_elapsed(self):
         self.index = int(np.searchsorted(self.ends, self.elapsed, side="right"))
         if self.index == len(self.ends):
             self.fraction = 0.
@@ -232,9 +248,4 @@ class JointPathMotion:
                 travel = dt * (start_speed + 0.5 * (end_speed - start_speed) * dt / duration)
                 self.fraction = sub / len(local_ends) + travel / self.path.intervals[self.index]
             q = self.path.sample(self.index, self.fraction)
-        terminal = self.index == len(self.ends) or self.pausing and self.rate == 0.
-        if terminal and self.stopped_at is None:
-            self.stopped_at = now
-        at_target = terminal and np.max(np.abs(q - measured)) <= self.tolerance
-        self.settled = self.settled + 1 if at_target else 0
-        return q.tolist(), self.settled >= 3
+        return q

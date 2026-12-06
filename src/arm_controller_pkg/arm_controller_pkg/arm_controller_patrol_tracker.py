@@ -18,7 +18,6 @@ from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from std_msgs.msg import String, Float64MultiArray
 
 from .arm_controller_stage_tracker import StageTracker
-from .modules.joint_startup import JointStartup
 from .modules.stage_tracking import LateralArmPlanner, ConcurrentPixelZ, YStopFence
 from .modules.patrol_view import camera_pose, orbit, scout_coarse_goal
 
@@ -37,6 +36,7 @@ class PatrolTracker(StageTracker):
         self.z_control.cfg['observation_timeout_sec']=max(self.z_control.cfg['observation_timeout_sec'],
             recovery.get('observation_max_age_sec',0.4))
         self.motion_issue=None
+        self.expired_mission_token=None
         self.paused_z_budget=None
         self.boot_id=uuid.uuid4().hex
         self.camera_tf=TransformBroadcaster(self)
@@ -93,7 +93,7 @@ class PatrolTracker(StageTracker):
             raise ValueError('exploration_z_m outside Z operating bounds')
         # Use the requested exploration joint posture for both inherited startup
         # segments; homing still precedes these measured motions.
-        self.startup_motion=JointStartup([q.tolist()],self.solver.limits,
+        self.startup_motion=self.waypoint_motion([q.tolist()],self.solver.limits,
             self.get_parameter('max_joint_velocity_rad_s').value,
             self.get_parameter('max_joint_acceleration_rad_s2').value,
             self.mc['minimum_return_duration_sec'], self.mc['return_timeout_sec'],
@@ -179,7 +179,11 @@ class PatrolTracker(StageTracker):
 
     def _enter(self,command):
         previous_mode=self.mode
-        self.return_z_home=(command['mode']=='RETURN' and previous_mode=='GRAB'
+        self.expired_mission_token=None
+        if previous_mode=='GRAB' or command['mode']=='GRAB':
+            self.z_home_after_grab=(command['session'],command['cycle'])
+        self.return_z_home=(command['mode']=='RETURN'
+            and getattr(self,'z_home_after_grab',None)==(command['session'],command['cycle'])
             and bool(self.mc.get('home_z_on_grab_return',False)))
         self.return_z_home_id=None
         self.return_z_home_started=None
@@ -199,6 +203,8 @@ class PatrolTracker(StageTracker):
         self.coarse_goal=None
         self.coarse_error=None
         self.coarse_z_move_id=None
+        if self.motion_issue=='mission_command_lease_expired':
+            self.motion_issue=None
         if self.mode in ('RETURN','EXPLORE','VIEW','COARSE'):
             self.motion_issue=None
             self.paused_z_budget=None
@@ -318,10 +324,12 @@ class PatrolTracker(StageTracker):
         state=self.z_control.state or {}
         if (self.coarse_z_move_id is None and self.stage_goal_check == 'feasible'
                 and state.get('homed') and not state.get('busy')):
+            speed=float(self.mission_cfg['scout_camera'].get(
+                'coarse_z_speed_m_s',self.z_control.cfg['speed_m_s']))
             self.coarse_z_move_id=self.z_control.backend.move(
-                self.coarse_goal['z_m'],self.z_control.cfg['speed_m_s'])
+                self.coarse_goal['z_m'],speed)
             self.get_logger().info(f"D405 coarse height command id={self.coarse_z_move_id} "
-                f"target={self.coarse_goal['z_m']:.3f}m")
+                f"target={self.coarse_goal['z_m']:.3f}m speed={speed:.3f}m/s")
         if q is not None and y is not None and z is not None:
             self._measure_stop(q,y,z,time.monotonic())
             actual=self.diag.get('world_actual_pose')
@@ -361,7 +369,7 @@ class PatrolTracker(StageTracker):
             self.y_control.started=time.monotonic()
 
     def _return_motion(self):
-        return JointStartup([np.radians(self.mc['exploration_joints_deg']).tolist()],self.solver.limits,
+        return self.waypoint_motion([np.radians(self.mc['exploration_joints_deg']).tolist()],self.solver.limits,
             self.get_parameter('max_joint_velocity_rad_s').value,
             self.get_parameter('max_joint_acceleration_rad_s2').value,
             self.mc['minimum_return_duration_sec'],self.mc['return_timeout_sec'],self.mc['joint_arrival_rad'])
@@ -403,6 +411,38 @@ class PatrolTracker(StageTracker):
             y_phase=self.y_control.state['phase'],y_direction=self.y_control.state['direction'],
             z_busy=bool(self.z_control.state['busy']))
 
+    def hold_expired_mission(self, request, now):
+        command, received = request
+        token = (command['session'], command['cycle'], command['request'])
+        if token != self.expired_mission_token and now-received<=self.mc['command_lease_sec']:
+            return False
+        if not self.backend_active or self.activation_failed:
+            return True
+        if not self.mission_cfg.get('recovery', {}).get('mission_lease_recovery', False):
+            self._fault('mission_command_lease_expired; restart required')
+            return True
+        if not self.tracking_ready or self.return_z_home or self.return_y_home:
+            self._fault('mission_command_lease_expired during origin initialization')
+            return True
+        try:
+            if token != self.expired_mission_token:
+                self.expired_mission_token=token
+                self.motion_issue='mission_command_lease_expired'
+                self.motion=None
+                self.arrived=False
+                self.hold_sent=False
+                self.z_control.backend.stop()
+                self.samples.clear()
+            self.y_control.poll(now)
+            self.z_control.state=self.z_control.backend.tick(now)
+            q=self.backend.read_joints()
+            self._hold_planar(q,self.motion_issue)
+            self._measure_stop(q,self.stage_position(),self.current_z(),time.monotonic())
+            self.diag['measured_joints']=list(q)
+        except Exception as exc:
+            self._fault('mission lease hold failed: '+str(exc))
+        return True
+
     def _control_tick(self):
         if not hasattr(self,'boot_id'):
             return
@@ -411,9 +451,7 @@ class PatrolTracker(StageTracker):
         if request is None:
             self.diag['reason']='mission_start_required'
             return
-        if now-request[1]>self.mc['command_lease_sec']:
-            if self.backend_active and not self.activation_failed:
-                self._fault('mission_command_lease_expired; restart required')
+        if self.hold_expired_mission(request,now):
             return
         if self.activation_failed:
             super()._control_tick()
@@ -523,6 +561,7 @@ class PatrolTracker(StageTracker):
                         return
                 else:
                     self.return_z_home=False
+                    self.z_home_after_grab=None
                     self.return_z_home_id=None
                     self.return_z_home_started=None
                     if not self.parallel_return_axes:
@@ -545,7 +584,7 @@ class PatrolTracker(StageTracker):
                         view=command['hook_view']
                         waypoints=orbit(self.solver,q,y,z,self.config['target'],view['centre_m'],
                             view['front_camera'],view['angle_deg'],hc)
-                        self.motion=JointStartup(waypoints,self.solver.limits,
+                        self.motion=self.waypoint_motion(waypoints,self.solver.limits,
                             min(hc['view_velocity_rad_s'],self.get_parameter('max_joint_velocity_rad_s').value),
                             min(hc['view_acceleration_rad_s2'],self.get_parameter('max_joint_acceleration_rad_s2').value),
                             hc['view_segment_min_sec'],hc['view_timeout_sec'],self.mc['joint_arrival_rad'])
@@ -674,6 +713,7 @@ class PatrolTracker(StageTracker):
             control_reason=self.diag.get('reason'),compute_sec=self.diag.get('compute_sec'),
             ik_status=self.stage_goal_check,view_error=self.view_error,
             motion_issue=self.motion_issue,
+            expired_mission_request=self.expired_mission_token,
             homed_y=self.y_control.state is not None and self.y_control.state['homed'],
             homed_z=self.z_control.state is not None and self.z_control.state['homed'])
         payload['exploration_ready']=bool(q is not None and y is not None and self.tracking_ready and self.stopped

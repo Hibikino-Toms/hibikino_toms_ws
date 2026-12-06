@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from vision_pkg.modules.cluster_observer import ClusterObserver
-from harvest_task_pkg.patrol_core import ArrivalGate, TargetMemory, choose_group
+from harvest_task_pkg.patrol_core import ArrivalGate, TargetMemory, choose_group, match_scout_position
 from harvest_task_pkg.patrol_settings import validate
 
 ROOT=Path(__file__).resolve().parents[3]
@@ -137,6 +137,20 @@ def test_configuration_invalid_input():
         c['selection'][key]=value
         with pytest.raises(ValueError):
             validate(c)
+
+
+def test_scout_memory_matches_side_facing_truss_after_base_moves():
+    from types import SimpleNamespace
+    from harvest_task_pkg.patrol_supervisor import PatrolSupervisor
+
+    node = SimpleNamespace(scout_cfg={'tracking_forward_yaw_in_base_deg':90.0})
+    to_odom = PatrolSupervisor.tracking_point_to_odom
+    memory = TargetMemory(CFG['memory'])
+    before = to_odom(node,[.146,.526,.265],[.835,-.003,-.013])
+    same = to_odom(node,[.002,.515,.262],[.985,-.004,.006])
+    neighbour = to_odom(node,[.377,.535,.254],[.985,-.004,.006])
+    memory.remember_metric(before,4,'D435',10.,'approach_checked')
+    assert memory.matched_metric_groups({5:same,7:neighbour},'D435',26.,.10) == {5}
 
 
 def test_d405_and_d435_select_with_their_own_roi():
@@ -418,8 +432,10 @@ def test_expired_supervisor_lease_stops_without_opening_or_rearming_ports():
     from arm_controller_pkg.arm_controller_patrol_tracker import PatrolTracker
     p=PatrolTracker.__new__(PatrolTracker)
     p.boot_id='boot'
-    p.request=({},time.monotonic()-2)
+    p.request=(dict(session='s',cycle=1,request=1),time.monotonic()-2)
     p.mc=CFG['mechanism']
+    p.mission_cfg=CFG
+    p.expired_mission_token=None
     p.backend_active=True
     p.activation_failed=False
     faults=[]
@@ -438,6 +454,7 @@ def test_status_during_slow_serial_read_preserves_measurement_and_original_stamp
         mode='EXPLORE',tracking_ready=True,arrived=False,stopped=True,activation_failed=False,
         measurement_stamp=1.,last_measured_q=[0.,0.,0.],control_busy=True,
         diag=dict(reason='startup'),stage_goal_check=None,view_error=None,motion_issue=None,
+        expired_mission_token=None,
         stop_diagnostics=dict(ready=True),
         get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=int(2e9))),
         stage_position=lambda:0.,current_z=lambda:.005,
@@ -463,3 +480,23 @@ def test_group_id_and_lock_survive_short_detection_gap():
     assert observer.reason=='locked'
     groups,selected=observer.update([fruit(500)],1.3)
     assert selected is None and observer.reason=='locked_group_lost'
+
+
+def test_stopped_scout_can_match_rediscovered_id_at_previous_position():
+    target = [1.34, -.07, .21]
+    group = ({'id': 17}, [1.32, -.11, .21])
+    distractor = ({'id': 19}, [1.36, -.24, .22])
+    assert match_scout_position([distractor, group], target, .07, .02) == group
+    similar = ({'id': 18}, [1.36, -.11, .21])
+    assert match_scout_position([similar, group], target, .07, .02) is None
+
+
+def test_scout_history_does_not_treat_old_fragment_as_a_merge():
+    observer=ClusterObserver(CFG['clusters'],640,480,prefer_recent_tracks=True)
+    groups,_=observer.update([fruit(285),fruit(328)],1.)
+    group=groups[0]
+    observer.group_history[2]=dict(group,id=2,members=[group['members'][1]])
+    groups,_=observer.update([fruit(281),fruit(324)],1.2)
+    assert groups[0]['id']==group['id']
+    assert not groups[0]['merged']
+    assert groups[0]['detection_hit_frames']==2

@@ -79,7 +79,8 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
     if centre.shape != (3,) or front.shape != (4, 4) or not np.isfinite(centre).all() or not np.isfinite(front).all():
         raise ValueError('invalid hook orbit reference')
     camera_height = cfg.get('camera_height_above_j3_m')
-    current = camera_pose(solver, q, y, z, target, camera_height)
+    start_y = float(cfg.get('view_start_y_m', y))
+    current = camera_pose(solver, q, start_y, z, target, camera_height)
     radius = np.linalg.norm(front[:2, 3]-centre[:2])
     if not cfg['minimum_view_distance_m'] <= radius <= cfg['maximum_view_distance_m']:
         raise ValueError('hook orbit radius outside configured observation range')
@@ -89,7 +90,8 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
     delta = solver.wrap(end_angle-start_angle)
     if abs(delta) > math.radians(45) + 1e-9:
         raise ValueError('hook orbit exceeds 45 degree bounded sweep')
-    steps = max(1, math.ceil(abs(delta)/math.radians(2)))
+    steps = max(1, math.ceil(abs(delta)/math.radians(2)), math.ceil(abs(y-start_y)/.012))
+    start_radius = np.linalg.norm(current[:2, 3]-centre[:2]) if start_y != y else radius
     points = []
     seed = np.array(q)
     # No orientation snap at the start: gradually turn toward the fruit.
@@ -97,7 +99,9 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
     for i in range(1, steps+1):
         u = i/steps
         a = start_angle+u*delta
-        xy = centre[:2]+radius*np.array([math.cos(a), math.sin(a)])
+        rail = start_y + u * (y - start_y)
+        r = start_radius + u * (radius - start_radius)
+        xy = centre[:2]+r*np.array([math.cos(a), math.sin(a)])
         forward_angle = a+math.pi
         reference_forward = math.atan2(target['camera_to_end_effector'][1][2],
                                       target['camera_to_end_effector'][0][2])
@@ -110,7 +114,7 @@ def orbit(solver, q, y, z, target, centre, front_camera, angle_deg, cfg):
             optical_x = np.asarray(target['camera_to_end_effector'], dtype=float)[:2, 0]
             xy -= float(target.get('camera_depth_origin_x_m', 0.0)) * (r @ optical_x)
         goal = [xy[0]+solver.lengths[3]*math.cos(yaw),
-                xy[1]-y+solver.lengths[3]*math.sin(yaw), yaw]
+                xy[1]-rail+solver.lengths[3]*math.sin(yaw), yaw]
         solution = solver.solve_tracking(goal, seed)
         if not solution.success:
             raise ValueError('hook_view_unreachable: '+solution.reason)

@@ -28,7 +28,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                continuous=False, aligned_entry=False):
     centre = fruit["centre"] @ frame.t_map_camera[:3, :3].T + frame.t_map_camera[:3, 3]
     grasp_z_offset = cfg.get("grasp_z_offset_m", 0.0)
-    aim = centre + np.array([0.0, 0.0, grasp_z_offset])
+    grasp_lateral_offset = cfg.get("grasp_lateral_offset_m", 0.0)
     opening, gap = geometry.opening(fruit["diameter"])
     # Interpolate in tracking_base, where the registered fruit already lies.
     # The planar solver uses the moving arm base, so subtract Y only at IK.
@@ -99,6 +99,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
     for yaw_offset, yaw in yaw_candidates:
         rotation = tool_rotation(yaw, target["camera_reference_yaw_deg"])
         forward = rotation[:, 1]
+        aim = centre + rotation @ [grasp_lateral_offset, 0.0, grasp_z_offset]
         for roll in rolls:
             # Rotation travel is the first score component for a replacement.
             # A more distant roll cannot beat a certified nearer one.
@@ -143,12 +144,15 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                 rejected.append("entry_distance_outside_bounds")
                 continue
             step_m = cfg["waypoint_step_m"]
-            if aligned_entry:
+            final_alignment = aligned_entry and travel > 0
+            if aligned_entry and not final_alignment and not (
+                    allow_correction and fixed_yaw is not None and distance <= 2 * step_m
+                    and abs(solver.wrap(yaw - origin[2])) <= math.radians(1.0)):
+                rejected.append("aligned_entry_no_forward_distance")
+                continue
+            if final_alignment:
                 # Align at a pose behind the grasp goal, then advance with fixed yaw.
                 straight_length = min(travel, cfg["front_truss"]["straight_length_m"])
-                if straight_length <= 0:
-                    rejected.append("aligned_entry_no_forward_distance")
-                    continue
                 start = end - straight_length * forward[:2]
                 yaw_change = solver.wrap(yaw - origin[2])
                 staging_steps = max(
@@ -200,13 +204,16 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                 if not clear:
                     reason = why
                     break
-                if i >= steps - 1:
-                    stem = stem_in_grasp(frame, geometry, tool, degrees, cfg)
-                    if stem:
-                        reason = "stem_in_grasp"
+                if i == steps:
+                    obstruction = stem_in_grasp(frame, geometry, tool, degrees, cfg,
+                                                include_neighbours=cfg.get("entry_check_finger_shafts", False),
+                                                target_centre=centre, target_radius=fruit.get("sphere_radius_m"))
+                    if obstruction:
+                        reason = ("neighbour_in_grasp" if obstruction["obstacle"]["class_name"] == "tomato"
+                                  else "stem_in_grasp")
                         record_sweep(frame, reason, path="entry_grasp_zone", waypoint_index=i,
                                      target_detection_index=target_detection_index,
-                                     servo_deg=degrees, **stem)
+                                     servo_deg=degrees, **obstruction)
                         break
                 if margin is not None and (clearance is None or margin < clearance):
                     clearance = margin
@@ -225,7 +232,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                         allow_tip_contact=True,
                         target_detection_index=target_detection_index,
                     )
-                    if aligned_entry:
+                    if final_alignment:
                         lateral = np.array([-forward[1], forward[0]])
                         for sample in samples:
                             if sample["segment_index"] < staging_steps:
@@ -254,6 +261,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                                    for a, b in zip(goals, goals[1:])) + abs(height - z),
                 grasp_depth_m=geometry.depth,
                 grasp_z_offset_m=grasp_z_offset,
+                grasp_lateral_offset_m=grasp_lateral_offset,
                 entry_yaw_rad=float(yaw),
                 aligned_entry=aligned_entry,
                 rejected=rejected,
@@ -309,7 +317,7 @@ def certify_waypoints(frame, waypoints, y, solver, geometry, degrees, target, cf
 
 def continuous_samples(start, waypoints, limits):
     """Sample the same joint curves the tracker will execute at fixed Z."""
-    path = JointPath(start, [point["joints"] for point in waypoints], limits)
+    path = JointPath(start, [point["joints"] for point in waypoints], limits, smooth=True)
     return [
         dict(joints=joints, z_m=point["z_m"], segment_index=i)
         for i, point in enumerate(waypoints)

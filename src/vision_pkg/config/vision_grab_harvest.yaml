@@ -17,8 +17,8 @@ software_limits:  # 関節・Dynamixelの角度制限をまとめて指定
       max_deg: 130.0  # 角度の上限（度）
   dynamixel_limits_deg:  # ID2〜ID4のサーボ角ソフトリミット
     id2:  # Dynamixel ID2の角度制限
-      min_deg: 90.0  # 角度の下限（度）
-      max_deg: 270.0  # 角度の上限（度）
+      min_deg: 80.0  # 角度の下限（度）
+      max_deg: 280.0  # 上限（度）。候補最大270度の先に10度の余裕を確保
     id3:  # Dynamixel ID3の角度制限
       min_deg: 90.0  # 角度の下限（度）
       max_deg: 200.0  # 角度の上限（度）
@@ -49,13 +49,17 @@ patrol:  # 巡回・房選択・接近前処理の設定
     mount_yaw_deg: 0.0  # カメラの水平向き
     mount_pitch_down_deg: 0.0  # カメラの下向き傾斜
     moves_with_y_stage: true  # Yステージ移動に連動するか
+    tracking_forward_yaw_in_base_deg: 90.0  # 台車進行方向から見たアームの前方角。房のオドメトリ照合に使用
     d405_standoff_xy_m: 0.25  # D405を房から離す水平距離===================================================================================================
     d405_height_above_target_m: 0.05  # D405光学中心の目標高さ
     d405_acquire_timeout_sec: 20.0  # D405が房を認識するまでの上限時間
+    d405_acquire_window_sec: 1.0  # 粗位置合わせ後、D405で房を確認する観測窓
+    d405_acquire_min_frames: 4  # 粗位置合わせ後のD405観測窓に必要な枚数
     coarse_timeout_sec: 90.0  # 粗位置合わせの上限時間
+    coarse_z_speed_m_s: 0.05  # 粗位置合わせ専用のZ速度（m/s、Picoの上限50mm/s）
   patrol:  # 巡回監督ノードの周期・待機設定
     control_rate_hz: 10.0  # 制御ループの周期
-    status_timeout_sec: 0.8  # 機構状態通知の有効時間
+    status_timeout_sec: 1.2  # 機構状態通知の有効時間（指令のリースとは別）
     camera_timeout_sec: 1.0  # カメラ画像の受信待ち上限
     approach_timeout_sec: 90.0  # 房への接近上限時間
     settle_timeout_sec: 12.0  # 姿勢安定待ちの上限時間
@@ -64,12 +68,14 @@ patrol:  # 巡回・房選択・接近前処理の設定
     exploration_correction_max_attempts: 3  # 探索姿勢を補正する最大回数
   recovery:  # 対象消失・通信遅延時の再取得設定
     enabled: true  # 機能を有効にするか
-    wait_timeout_sec: 20.0  # 状態回復を待つ上限時間
+    mission_lease_recovery: true  # 指令の途切れで保持し、新しい要求を受けて復帰する
+    wait_timeout_sec: 45.0  # 状態回復を待つ上限時間
+    grab_wait_timeout_sec: 45.0  # 収穫中断後の停止・EE負荷解除を待つ上限時間
     stable_sec: 0.6  # 安定状態の確認時間
     fresh_samples: 3  # 新しい観測サンプル数
     target_reacquire_sec: 8.0  # 対象を再取得する上限時間
     retry_delay_sec: 1.0  # 再試行までの待ち時間
-    max_attempts: 3  # 再試行の最大回数
+    max_attempts: 5  # 同じ不調が続いたときの再試行上限
     observation_max_age_sec: 0.4  # 観測データの最大許容経過時間
     pose_sync_tolerance_sec: 0.15  # 画像とアーム姿勢の時刻許容差
     unreachable_confirm_sec: 1.0  # 到達不能と確定するまでの時間
@@ -81,7 +87,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
     exploration_y_m: 0.0  # 探索時のYステージ位置
     exploration_z_m: 0.005  # 探索時のZ軸位置
     command_lease_sec: 0.6  # 指令を有効とする時間
-    minimum_return_duration_sec: 3.0  # 復帰動作の最短時間
+    minimum_return_duration_sec: 0.5  # 復帰軌道の最短時間。速度・加速度制限は別に適用
     return_timeout_sec: 90.0  # 復帰動作の上限時間
     initialization_timeout_sec: 180.0  # 起動時初期化の上限時間
     joint_arrival_rad: 0.017453292519943295  # 関節の到達許容誤差
@@ -98,8 +104,12 @@ patrol:  # 巡回・房選択・接近前処理の設定
     odom_topic: /odom  # オドメトリのトピック
     odom_timeout_sec: 0.5  # オドメトリの有効時間
     velocity_timeout_sec: 0.3  # 速度指令の有効時間
-    stop_linear_m_s: 0.005  # 停止とみなす並進速度
-    stop_angular_rad_s: 0.01  # 停止とみなす旋回速度
+    stop_linear_m_s: 0.010  # 台車の停止確認に使う並進速度（m/s）
+    stop_angular_rad_s: 0.020  # 台車の停止確認に使う旋回速度（rad/s）
+    grab_hold_displacement_m: 0.010  # 収穫開始位置からの許容ずれ（10 mm）
+    grab_hold_yaw_deg: 3.0  # 収穫開始時の向きからの許容ずれ（度）
+    grab_hold_linear_m_s: 0.020  # 収穫中に継続すれば中断する並進速度。2倍超は即時中断
+    grab_hold_angular_rad_s: 0.050  # 収穫中に継続すれば中断する角速度。2倍超は即時中断
     stop_confirm_sec: 0.5  # 停止状態の継続確認時間
     stop_timeout_sec: 12.0  # 停止確認の上限時間
     server_wait_timeout_sec: 30.0  # Nav2サーバー接続の上限時間
@@ -110,16 +120,16 @@ patrol:  # 巡回・房選択・接近前処理の設定
       speed_m_s: 0.16  # 前進・後退の速度指令（m/s）。前進はPWM 18、LiDAR実測で約0.069 m/s
       min_forward_command_m_s: 0.14  # 前進の減速時にも維持する速度指令の下限（PWM 15）
       min_reverse_command_m_s: 0.14  # 後退の減速時にも維持する速度指令の絶対値（暫定値）
-    waypoints:  # 巡回する地図上の目標地点
-    - x: 1.593 # 地図上のX座標（m）
-      y: 0.976 # 地図上のY座標（m）
-      yaw: 0.024  # 地図上での目標向き（rad）
-    - x: -0.546  # 地図上のX座標（m）
-      y: 0.615 # 地図上のY座標（m）
-      yaw: 0.024  # 地図上での目標向き（rad）
+    waypoints:  # 巡回する地図上の目標地点=========================================================================================================
+    - x: 2.573 # 地図上のX座標（m）
+      y: -0.07 # 地図上のY座標（m）
+      yaw: 0.0  # 地図上での目標向き（rad）
+    - x: 0.2  # 地図上のX座標（m）
+      y: -0.07 # 地図上のY座標（m）
+      yaw: 0.0  # 地図上での目標向き（rad）
   selection:  # 房候補の採択条件
     rate_hz: 1.0  # ノードの更新周期
-    d435_roi_ratio: [0.40, 0.15, 0.60, 0.95]  # D435の房探索で採択する範囲（左、上、右、下の比率）
+    d435_roi_ratio: [0.30, 0.15, 0.65, 0.95]  # D435の採択範囲（左、上、右、下の比率）。画面端は別条件で除外
     d405_roi_ratio: [0.15, 0.15, 0.85, 0.85]  # D405で房を採択する範囲（左、上、右、下の比率）
     detection_window_sec: 2.0  # 検出安定性を集計する時間窓
     detection_min_frames: 6  # 安定判定に必要な検出フレーム数
@@ -155,6 +165,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
     distance_m: 0.01  # 目標距離の到達許容誤差
     yaw_rad: 0.035  # 向きの到達許容誤差
     confirm_sec: 0.6  # 到達状態を継続確認する時間
+    settle_exit_confirm_sec: 0.35  # 停止確認中は誤差がこの時間続いた場合だけ追従に戻す
     exit_multiplier: 1.5  # 到達後に判定を解除するヒステリシス倍率
   memory:  # 処理済み房・失敗房を記憶する条件
     visited_ttl_sec: 90.0  # 接近済み対象を記憶する時間
@@ -418,9 +429,9 @@ tracking:  # カメラ・アーム追従ノードの設定
       depth_switch_max_m: 0.35  # 深度制御へ切り替える距離上限
       depth_confirm_frames: 3  # 深度切替に必要な連続フレーム数
       depth_confirm_spread_m: 0.03  # 深度切替時の許容ばらつき
-      depth_confirm_window_sec: 0.5  # 深度切替判定の集計時間窓
+      depth_confirm_window_sec: 0.65  # 実測5〜6fpsでも安定した深度を集められる時間窓
       depth_confirm_band_m: 0.02  # 深度一致とみなす距離幅
-      depth_confirm_min_frames: 4  # 深度確定に必要な有効フレーム数
+      depth_confirm_min_frames: 3  # 同じ房で深度確定に必要な別フレーム数
       depth_confirm_min_support: 0.85  # 深度帯の最小支持率
       depth_switch_hysteresis_m: 0.03  # 深度切替のヒステリシス幅
       depth_control_max_speed_m_s: 0.04  # 深度制御時の速度上限
@@ -461,6 +472,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   entry_confirmed_loss_sec: 1.0  # XY停止後も連続して照合できない場合に引き返すまでの観測時間
   parallel_entry_staging_m: 0.025  # Z・指と同時に動かす進入初期のXY距離上限（m）。0で順次動作
   entry_continue_after_segment: 6  # この数のXY区間に実測到達後、果実を見失ったら確認済み経路で続行
+  entry_unmasked_surface_enabled: true  # 進入終盤の実測停止時だけ、赤いRGB-D表面から直前の対象を照合
   entry_result_valid_sec: 15.0  # 進入計画結果を再利用できる時間
   retreat_initial_pull_m: 0.05  # 引き戻しの最初の距離
   retreat_distance_m: 0.05  # 進入方向と逆へ引く距離
@@ -494,19 +506,22 @@ harvest:  # 近接把持・収穫シーケンスの設定
   - 198.0
   - 162.0
   grasp_depth_m: 0.03  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
-  grasp_z_offset_m: 0.0  # 果実中心に対する把持高さ補正
+  grasp_z_offset_m: 0.005  # 推定した果実中心に対する把持高さ補正（上向き5 mm）
+  grasp_lateral_offset_m: -0.003  # 果実中心に対する手先の左右補正（手先前方を見て左へ3 mm）
+  entry_use_grasp_depth_gap: true  # 把持深さでの指内側間隔から開き角を決める
   j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
   - 0.0
   - 0.08
   - -0.113
   camera_depth_origin_x_m: -0.009  # 深度原点の左右補正
-  opening_margin_m: 0.015  # 果径に加える指の開き余裕
+  opening_margin_m: 0.005  # 果径に加える指の開き余裕
   minimum_diameter_m: 0.025  # 扱う果実直径の下限
   maximum_diameter_m: 0.08  # 扱う果実直径の上限
   maximum_sphere_fit_error_m: 0.003  # 球近似を許す最大誤差
   position_uncertainty_m: 0.003  # 位置推定の不確かさ
   clearance_margin_m: 0.001  # 障害物との必要余裕
-  entry_tip_contact_allowance_m: 0.001  # 進入時に許す指先モデルへの浅い接触。茎を挟む判定には使わない
+  entry_tip_contact_allowance_m: 0.0  # 0なら進入時も隣果・茎に対して必要隙間を確保する
+  entry_check_finger_shafts: false  # ホーンから指先までの掃引と、閉じる範囲内の隣果の追加判定を切り替える
   fruit_selection:  # 同じRGB-D観測から収穫順を決める設定
     maximum_comparisons: 3  # 経路が成立したときに比較する上位候補の上限
     fast_clearance_m: 0.003  # この隙間を下回る候補は接触に近いため、順位をさらに下げる
@@ -517,6 +532,11 @@ harvest:  # 近接把持・収穫シーケンスの設定
     obstacle_neighbourhood_m: 0.025  # 果実の推定表面からこの距離までの隣果・茎を候補比較に使う
   minimum_valid_depth_fraction: 0.3  # 果径推定に必要な有効深度割合
   minimum_surface_points: 80  # 果径推定に必要な深度点数
+  ripe_surface_hsv:  # 熟果の中心・果径に使う赤い表面。OpenCVのHSV尺度
+    hue_low_max: 10  # 赤の低い側の色相上限
+    hue_high_min: 170  # 赤の高い側の色相下限
+    min_saturation: 65  # 白い指先などを除く最小彩度
+    min_value: 56  # 暗い画素を除く最小明度
   maximum_depth_spread_m: 0.05  # 果径推定で許す深度範囲
   waypoint_step_m: 0.01  # 進入経路の補間間隔
   maximum_entry_m: 0.25  # 進入距離上限
@@ -525,35 +545,35 @@ harvest:  # 近接把持・収穫シーケンスの設定
   entry_replan_z_tolerance_m: 0.010  # XY進入中に現在の高さで続けられる果実中心の上下ずれ
   entry_obstacle_max_age_sec: 3.0  # 進入判定に使う障害物点群の最大観測経過時間
   grasp_stem_max_age_sec: 10.0  # 茎の検出が途切れたときに直前の登録点を保持する時間
-  grasp_stem_margin_m: 0.005  # 指を閉じる範囲の茎検査に加える余裕（m）
+  grasp_stem_margin_m: 0.001  # 指を閉じる範囲の茎検査に加える余裕（m）。指先寸法とは別
   replan_target_gate_m: 0.02  # 再計画で同じ果実とみなす距離
   maximum_entry_replans: 0  # 進入中断から戻った後、同じ視点では別の熟果を選ぶ
   deferred_fruit_gate_m: 0.02  # 見送った果実を停止観測時の3D位置と対応付ける距離上限
   roll_candidates_deg:  # 評価するロール角候補
-  - 180.0
-  - 150.0
-  - 210.0
+  # - 90.0
   - 135.0
+  - 180.0
   - 225.0
+  # - 270.0
   yaw_offsets_deg:  # 評価するyaw角補正候補
   - 0.0
-  - -10.0
-  - 10.0
   - -20.0
   - 20.0
+  - -40.0
+  - 40.0
   reobserve_angles_deg:  # 正面視点から房の周囲へ移動する相対yaw角。進入yaw候補とは別設定
   - 20.0
   - -20.0
-  - 12.0  # 20度側の関節余裕が足りない場合の浅い候補
-  - -12.0
-  - 35.0
-  - -35.0
-  view_stage_max_shift_m: 0.06  # 回り込み1回に使うYステージの変位上限。0で腕だけ
+  - 40.0
+  - -40.0
+  view_stage_max_shift_m: 0.12  # 回り込み1回に使うYステージの変位上限。0で腕だけ
+  view_stage_ik_fallback_shift_m: 0.12  # 通常のY候補でIKが通らない視点を探すときの最大Y移動量
+  view_side_deadband_m: 0.006  # 房の中心から左右6 mm以内なら再観測の方向を限定しない
   view_stage_step_m: 0.02  # Y位置候補の刻み
   view_stage_speed_m_s: 0.04  # 経路の所要時間比較に使うYの実測相当速度。駆動速度の指令値ではない
   maximum_reobservations: 3  # 経路が成立する別視点での再観測回数上限
   side_view_on_entry_retry: true  # 最初の進入中断後、同じ果実へ再進入する前に左右の視点を比較する
-  entry_retry_view_angles_deg: [12.0, -12.0, 20.0, -20.0, 30.0, -30.0]  # 進入再試行時の回り込み角度。実験時は±40度まで指定可能
+  entry_retry_view_angles_deg: [20.0, -20.0, 40.0, -40.0]  # 進入再試行時の回り込み角度。実験時は±40度まで指定可能
   reobserve_on_fruit_shape_error: true  # 熟果の球近似が崩れたときだけ、経路を確認して別視点から1回再観測
   front_truss:  # 正面房軸モード。角度は度、距離はm
     enabled: true  # 房軸を確認できた場合に左右を順番に収穫
@@ -575,7 +595,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   release_overall_yaw_deg: 90.0  # 放果時の手先全体yaw目標
   release_calibration_valid: true  # 放果姿勢の校正を有効にするか
   result_unknown_retry: false  # 結果不明時に再試行するか
-  maximum_entries_per_truss: 10  # 1房あたりの進入回数上限
+  maximum_entries_per_truss: 6  # 1房あたりの進入回数上限
   no_ripe_confirm_frames: 5  # 熟果なし確定に必要な別フレーム数
   entry_target_association_gate_m: 0.12  # 進入中に対象果とみなす3D距離
   entry_target_association_ambiguity_m: 0.01  # 進入中の対象対応付け保留幅
@@ -585,6 +605,8 @@ harvest:  # 近接把持・収穫シーケンスの設定
   entry_partial_surface_enabled: true  # 球近似が失敗しても、保存した果実表面と新しいマスク・深度が一意に一致すれば進入を維持
   entry_sweep_max_age_sec: 1.0  # 対象の確認が続いている間の進入経路確認の更新期限
   entry_grasp_after_pause_max_age_sec: 2.5  # 果実の移動で制動した直後、把持位置を照合する観測の最大経過時間。0で無効
+  entry_grasp_z_correction_max_m: 0.015  # 進入停止後、その場で把持するためのZ上昇上限。1回のみ、0で無効
+  entry_grasp_max_forward_error_m: 0.010  # 予定把持深さに対し、果実中心が指先側に離れていても閉じられる最大距離
   entry_geometry_refresh_sec: 0.3  # 進入中に球近似と果径を再計測する間隔。局所深度の照合は各観測で実施
   target_visibility_depth_gate_m: 0.12  # 対象果の視認継続を許す深度幅
   completed_fruit_gate_m: 0.01  # 収穫済み果実を除外する距離
@@ -599,13 +621,16 @@ ee:  # 2本指エンドエフェクタの設定
   socket: /tmp/toms_grab_dxl.sock  # 共有Dynamixel制御プロセスとの通信ソケット
   rate_hz: 10.0  # ノードの更新周期
   command_timeout_sec: 0.6  # 指令の有効時間
-  move_timeout_sec: 120.0  # Z移動の上限時間
+  move_timeout_sec: 120.0  # EEの移動完了を待つ上限時間
   arrival_deg: 1.0  # EEと収穫ノードが共通で使うサーボの到達許容差（度）
   stable_sec: 0.3  # 安定状態の確認時間
   grasp_stable_sec: 1.0  # 把持状態の保持確認時間
-  speed_deg_s: 12.0  # ロールと、指の開閉位置合わせ・放果の角速度上限（度/秒）
-  grasp_close_speed_deg_s: 8.0  # 電流で接触を検出するまでの指の閉じ速度上限（度/秒）
-  acceleration_deg_s2: 35.0  # サーボの角加速度指令（度/秒²）
+  speed_deg_s: 20.0  # ロールと指開き・放果の角速度上限（度/秒）
+  grasp_close_speed_deg_s: 18.0  # 接触前の指の閉じ速度上限（度/秒）
+  grasp_contact_speed_deg_s: 8.0  # 電流が接触しきい値に達してから接触確定までの閉じ速度上限（度/秒）
+  acceleration_deg_s2: 60.0  # サーボの角加速度指令（度/秒²）
+  command_lead_deg: 6.0  # 各軸の指令を実測より先行させる角度の上限（度）
+  profile_acceleration_deg_s2: 170.0  # Dynamixel内蔵の速度ベースプロファイルの加速度上限（度/秒²）
   force_calibration_valid: true  # 電流による接触判定校正を有効にするか
   contact_current_ma: 150.0  # 把持接触とみなす電流
   maximum_current_ma: 350.0  # 許容電流の上限
@@ -617,9 +642,13 @@ ee:  # 2本指エンドエフェクタの設定
   retighten_step_deg: 1.0  # 緩んだ指だけに足す閉じ角度（度/回）
   retighten_speed_deg_s: 2.0  # 増し締めの速度上限（度/秒）
   retighten_max_steps: 2  # 片指・1把持あたりの最大回数。0で角度保持のみ
-  stall_sec: 2.0  # ストール判定までの時間
+  stall_sec: 3.0  # ストール判定までの時間
+  stall_backoff_deg: 4.0  # ストールした軸を逆方向に戻す角度（0は自動解除なし）
+  stall_backoff_speed_deg_s: 5.0  # 負荷を解除する逆方向の速度
+  stall_release_current_ma: 100.0  # 負荷解除を確認する電流の上限（各軸の絶対値）
+  stall_release_confirm_sec: 0.5  # 低電流と到達を確認する継続時間
   initial_deg:  # EE起動時のID2・ID3・ID4角度
   - 180.0
   - 150.0
   - 210.0
-  maximum_following_error_deg: 10.0  # 指令角と実測角に許す最大差
+  maximum_following_error_deg: 12.0  # 指令角と実測角に許す最大差

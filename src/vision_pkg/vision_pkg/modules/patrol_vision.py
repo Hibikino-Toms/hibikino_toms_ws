@@ -51,13 +51,15 @@ class PatrolVision:
         node.actual_max_age=max(node.actual_max_age,age)
         self.node=node
         self.boot_id=uuid.uuid4().hex
-        self.observer = ClusterObserver(
-            self.cfg['clusters'], node.width, node.height,
-            detection_window_sec=self.cfg['selection'].get('detection_window_sec', 2.0),
-        )
         self.scout_cfg=self.cfg.get('scout_camera',{})
         self.scout_enabled=bool(self.scout_cfg.get('enabled',False)) and bool(
             node.get_parameter('d435_scout_enabled').value)
+        detection_window=self.cfg['selection'].get('detection_window_sec',2.0)
+        self.observer = ClusterObserver(
+            self.cfg['clusters'], node.width, node.height,
+            detection_window_sec=self.scout_cfg.get('d405_acquire_window_sec',detection_window)
+                if self.scout_enabled else detection_window,
+        )
         self.scout_pipeline=None
         self.scout_observer=None
         self.scout_intrinsics=None
@@ -129,7 +131,8 @@ class PatrolVision:
         self.scout_depth_scale=profile.get_device().first_depth_sensor().get_depth_scale()
         self.scout_observer=ClusterObserver(self.cfg['clusters'],
             int(self.scout_cfg['width']),int(self.scout_cfg['height']),
-            detection_window_sec=self.cfg['selection'].get('detection_window_sec',2.0))
+            detection_window_sec=self.cfg['selection'].get('detection_window_sec',2.0),
+            prefer_recent_tracks=True)
         self.node.get_logger().info(f"D435 scout opened serial={wanted}, "
             f"{self.scout_intrinsics.width}x{self.scout_intrinsics.height}@{self.scout_cfg['fps']}fps; "
             'shares the realtime YOLO model with D405')
@@ -147,8 +150,10 @@ class PatrolVision:
             return False
         state=self.phase[0]
         phase=state.get('state')
-        return phase in ('PATROL','STOPPING_BASE','COARSE_ALIGNMENT','STOPPING_FOR_POSTURE') or (
-            phase=='RECOVERING' and state.get('target_source')=='d435')
+        if phase=='RECOVERING':
+            phase=(state.get('recovery') or {}).get('resume_state')
+        return phase in ('PATROL','STOPPING_BASE','COARSE_ALIGNMENT','STOPPING_FOR_POSTURE',
+                         'PREPARING_SEARCH','READY_TO_START')
 
     def _scout_transform(self,point_camera):
         pitch=math.radians(float(self.scout_cfg['mount_pitch_down_deg']))
@@ -214,12 +219,12 @@ class PatrolVision:
                 if world is not None and np.isfinite(world).all():
                     detection['point_tracking_m']=world.tolist()
                     metric_count+=1
-            groups,_=self.scout_observer.update(detections,stamp,use_depth=False)
+            groups,tracked=self.scout_observer.update(detections,stamp,use_depth=False)
             self.scout_selected=None
             selected_id=(None if self.current is None or
                 self.current.get('target_source')!='d435' else self.current.get('target_id'))
-            if selected_id is not None:
-                self.scout_selected=next((g for g in groups if g['id']==selected_id),None)
+            if tracked is not None and tracked['id']==selected_id:
+                self.scout_selected=tracked
             y_fresh=(not self.scout_cfg.get('moves_with_y_stage',False) or
                 self.node.y_stage_sample is not None and time.monotonic()-self.node.y_stage_sample[2]<=.5)
             for group in groups:
@@ -242,7 +247,7 @@ class PatrolVision:
             self.scout_scene_pub.publish(String(data=json.dumps(payload,allow_nan=False)))
             self.node.diag['d435_scout']=dict(stamp=stamp,groups=len(groups),metric_detections=metric_count,
                 selected_id=payload['selected_id'],valid=payload['valid'])
-            if self.node.show_window:
+            if self.node.show_window or self.node.record_video:
                 # Match the exact normalized ROI used by patrol selection so
                 # the operator can see which image region is eligible.
                 draw_scout_roi(image, self.scout_roi, groups)
@@ -328,11 +333,13 @@ class PatrolVision:
                 self.observer.unlock()
                 if self.scout_observer is None or d.get('target_id') is None:
                     return False
-                if self.scout_observer.locked is None:
+                if (self.scout_observer.locked is None
+                        or self.scout_observer.locked['id']!=d['target_id']):
                     if not self.scout_observer.lock(int(d['target_id'])):
+                        # Keep publishing fresh raw groups for stopped-base
+                        # reassociation even if this request's image ID expired.
+                        self.current=d
                         return False
-                elif self.scout_observer.locked['id']!=d['target_id']:
-                    return False
             elif source=='d405':
                 if self.scout_observer is not None:
                     self.scout_observer.unlock()

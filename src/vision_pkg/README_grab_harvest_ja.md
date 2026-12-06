@@ -40,7 +40,7 @@ D435とD405の検出IDは照合しません。粗位置合わせ後、D405の独
 
 房探索から300 mmの粗位置合わせが完了するまではD435で推論します。粗位置合わせ完了後はD405に切り替え、`vision_xy_tracking.yaml` の `target.desired_distance_m`（現在200 mm）まで追従し、収穫用の観測を続けます。CUDA使用時は各カメラの推論にFP16を適用します。探索に戻ると、記憶したD435の房位置ごとに、照合半径内で最も近い房を1つ除外してから、残りの候補を評価します。
 
-実機カメラを使い、自動開始せずに起動する例:
+固定した台車で、実機カメラを使って探索開始を待つ例です。
 
 ```bash
 cd ~/hibikino_toms_ws
@@ -49,24 +49,29 @@ cd ~/hibikino_toms_ws
 ./scripts/record_grab_harvest.sh --record-video d435_scout_enabled:=true
 ```
 
-この起動スクリプトは `backend:=can_mixed synthetic_camera:=false auto_start:=false show_window:=true` を設定します。カメラ表示は1つのウィンドウにまとめ、D435探索中はD435、その後はD405を表示します。把持計画中は、手先の指先障害物サンプルを紫点で重ねます。`--record-video`を付けると、同じ表示フレームをMP4へ記録します。固定ベースの試験では別端末から停止確認サービスを呼び、キー操作を起動して`s`を押します。
+スクリプト起動後にアーム・Y・Z・EEを初期化し、探索姿勢と入力の準備がそろうと `READY_TO_START` を表示します。固定台車モードは物理的に固定した台車で使います。`--nav2` では実測停止、巡回経路、Nav2、地図上の自己位置がそろうまで準備待ちです。自己位置はRVizの **2D Pose Estimate** で設定できます。
+
+`READY_TO_START` を確認してから、別端末で既存の開始サービスを送ります。
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/hibikino_toms_ws/install/setup.bash
-ros2 service call /patrol/confirm_stationary std_srvs/srv/Trigger '{}'
-ros2 run harvest_task_pkg patrol_keys
+ros2 service call /patrol/start std_srvs/srv/Trigger '{}'
 ```
 
-操作クライアントで`f`を押すと `/patrol/confirm_stationary` を呼びます。固定・停止を確認してから`f`、続けて`s`を押してください。`f`は操作者による固定確認を登録するだけで、台車を停止・リセットする指令ではありません。完全な移動ありの試験では、Navigation/LiDAR/クローラを使用する前にその起動オプションと安全範囲を別途確認してください。
+キー操作では `patrol_keys` の `s` でも開始できます。準備中の開始要求は予約されません。待機理由は `/patrol/state` の `preparation_blockers` に出ます。`prepare_on_launch:=false` で従来の手動初期化を使う場合は、固定台車モードで先に `/patrol/confirm_stationary` を送ります。
+
+カメラ画面はD435探索中はD435、その後はD405に切り替わります。把持計画時は指先の干渉確認点を紫で重ねます。`--record-video` を付けると表示フレームをMP4へ記録します。
 
 ## 起動と操作
+
+二指収穫の起動には MoveIt 2 Humble の軌道処理が必要です。新規環境ではビルド前に `sudo apt install ros-humble-moveit-core pybind11-dev python3-dev` を実行します。MoveIt 2 が探索姿勢・房追従・視点移動・退避・放果姿勢・復帰の関節軌道を時間付けします。最終進入も同じ軌道処理で時間付けします。進入経路の形状、画像補正、把持前の実測停止確認を収穫ノードが管理します。Q1〜Q3の通信・実測到達・停止はアーム制御ノードが担当します。
 
 ```bash
 cd ~/hibikino_toms_ws
 source ~/yolo26_env/bin/activate
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select ee_grab_pkg arm_controller_pkg vision_pkg harvest_task_pkg my_nav_package
+colcon build --symlink-install --packages-select toms_moveit_trajectory ee_grab_pkg arm_controller_pkg vision_pkg harvest_task_pkg my_nav_package
 source install/setup.bash
 # 模擬環境で起動。sを入力するまで各機構は開始待ち。
 ros2 launch vision_pkg vision_grab_harvest.launch.py
@@ -93,7 +98,7 @@ ros2 run harvest_task_pkg patrol_keys
 
 統合 YAML の `patrol.navigation.straight_patrol` にある `distance_m`（片道距離）と `speed_m_s`（速度指令）を使います。前進指令 0.158 m/s での実機速度は約 0.069 m/s（LiDAR計測）でした。減速時の指令の下限は、前進が `min_forward_command_m_s`、後退が `min_reverse_command_m_s` です。距離をその起動だけ変える場合は `straight_distance_m:=3.0` を指定します。
 
-`patrol_keys` の `s`、または `/patrol/start` で開始します。起動時の向きを保ち、片道の設定距離まで前進したら停止を確認し、起点まで後退します。房に接近する間は停止し、探索姿勢に戻ると中断した区間を再開します。Nav2 で巡回する場合は `--nav2` を使います。
+`READY_TO_START` を確認してから、`patrol_keys` の `s` または `/patrol/start` で開始します。起動時の向きを保ち、片道の設定距離まで前進したら停止を確認し、起点まで後退します。房に接近する間は停止し、探索姿勢に戻ると中断した区間を再開します。Nav2 で巡回する場合は `--nav2` を使います。
 
 角度は `/livox/imu` を優先し、IMU が受信できない間は `/odom` の角度を使います。LiDAR を起動せずに使うには `start_lidar:=false` を追加します。オドメトリの途絶、または進行方向の移動量が約2秒間増えない場合は停止し、`r` で解除した後に `s` で再開します。距離はクローラのオドメトリで測定します。往復区間は前後ともに障害物のない場所を使ってください。
 
@@ -139,17 +144,17 @@ ros2 run ee_grab_pkg ee_grab --ros-args -p backend:=shared
 2. 同じ房の枠内の熟果を、果実マスクで有効な深度点の割合と隣果の推定表面間隔で絞ります。同じRGB-Dフレームのマスクから手前面、中心、直径、残差を求めます。無効深度と背景の混入は保留理由になります。
 3. 新しい直動指モデルから、現在のロール角に沿ったロバストな3Dマスク径＋`opening_margin_m`（現在5 mm）になる左右角を求めます。把持高さは推定果実中心（赤道付近、既定オフセット0 mm）です。旧フック用CAD/STLや本体外形は要求しません。
 
-把持指令後、左右指の電流が両方 `contact_current_ma` を `contact_confirm_sec` 以上超えた場合だけ負荷検出ありとして扱います。把持確認は `grasp_stable_sec`（1秒）継続します。閉じ位置まで達しても負荷が検出されない場合は、初回を含む最大5回（`grasp_no_contact_retries: 4`）まで開き直して再試行します。房中心から50 mm以内ならZを上へ10 mm、離れていればYステージを止めたままX/Zの合成方向へ10 mm補正します。再試行後も負荷がなければソフトウェア角度上限まで閉じた結果を「把持未確認」と記録し、退避と放果シーケンスを続けます。過電流・通信異常は再試行対象にせず停止します。
+統合YAMLでは、無負荷で指を閉じる速度を最大18°/秒とし、電流が接触しきい値に達した指は接触判定中に8°/秒へ落とします。Dynamixel内蔵プロファイルの加速度は `ee.profile_acceleration_deg_s2`、指令を実測角より先行させる最大角は `ee.command_lead_deg` で調整します。把持指令後、左右指の電流が両方 `contact_current_ma` を `contact_confirm_sec` 以上超えた場合だけ負荷検出ありとして扱います。把持確認は `grasp_stable_sec`（1秒）継続します。閉じ位置まで達しても負荷が検出されない場合は、初回を含む最大5回（`grasp_no_contact_retries: 4`）まで開き直して再試行します。房中心から50 mm以内ならZを上へ10 mm、離れていればYステージを止めたままX/Zの合成方向へ10 mm補正します。再試行後も負荷がなければソフトウェア角度上限まで閉じた結果を「把持未確認」と記録し、退避と放果シーケンスを続けます。過電流・通信異常は再試行対象にせず停止します。
 
 EEは指ごとに接触時の指令角を保存し、アームの引き戻し・放果姿勢への旋回中も10 Hzで保持します。両指が接触した後、片指の電流絶対値が60 mA未満で、接触時の実測角より1°以上開いた状態が0.3秒続くと、その指だけ1°増し締めします。速度上限は2°/秒、1把持につき各指2回までで、把持指令の閉じ角が上限です。これらの試験初期値は統合YAMLの `ee.retighten_*` で調整できます。`/ee_grab/state` の `finger_contact_deg`、`finger_hold_target_deg`、`finger_retighten_steps` は順に接触時の実測角・保持目標角・増し締め回数で、各配列の順は右指、左指です。
 
-両指の接触確認後は、指とアームの位置を保持したままID2を `grasp_twist_deg`（60°）だけ回します。`grasp_twist_before_pull_deg` の既定設定 `null` では、ロールの実測到達と安定を確認してからアームとYの引き戻しを始めます。ここに角度を指定すると、実測でその角度までひねった時点から残りのひねりと引き戻しを並行します。優先方向の可動域が足りない場合は反対方向も確認し、可動範囲内の角度を使います。放果はロールの到達とアームの退避完了を確認してから行います。`/grab/state` の `retreat.twist` で目標・実測ロール角を確認できます。
+両指の接触確認後は、指とアームの位置を保持したままID2を `grasp_twist_deg`（60°）だけ回します。`grasp_twist_before_pull_deg` の既定設定 `null` では、最大20°/秒でロールを回し、実測到達後に通常の到達安定時間 `ee.stable_sec`（0.3秒）を確認してからアームとYの引き戻しを始めます。ここに角度を指定すると、実測でその角度までひねった時点から残りのひねりと引き戻しを並行します。優先方向の可動域が足りない場合は反対方向も確認し、可動範囲内の角度を使います。放果はロールの到達とアームの退避完了を確認してから行います。`/grab/state` の `retreat.twist` で目標・実測ロール角を確認できます。
 
 統合設定では `grasp_calyx_lift_m: 0.0` を使い、ロール到達後は把持した高さで引き戻します。
 
 進入の初動は、登録済みの果実と茎に対して指先の通過範囲に余裕があれば、アーム・Y・Z・指の開きとロールを同時に指令します。各軸の速度差を考慮し、それぞれが任意の順で到達しても通過範囲が干渉しない候補を使います。アームとYを合わせた初動のXY移動は `parallel_entry_staging_m`（25 mm）以内です。同時動作の候補がなければ、EEを開いてからZを単独で高さ合わせします。初動の完了後は実測停止後の新しいRGB-Dで残りのXY経路を再確認して進入します。
 
-把持処理後は点群による干渉判定を行わず、実際の進入方向を逆に `retreat_distance_m`（50 mm）だけ一つの目標姿勢へ引き戻す際に、アームとYを並行して指令します。続いてアームでQ1方向へ `retreat_q1_distance_m` を上限に引きます。到達できない場合は到達できる距離に短縮します。退避後、手先全体のYawを探索姿勢と同じ90度にしてEEを開き、房到達後の引き継ぎで保存した停止姿勢へアーム・Y・Zを並行して戻します。引き戻しの時間上限は `retreat_timeout_sec`（既定360秒）です。逆運動学、関節可動域、モーター保護、通信監視は維持します。
+把持処理後は点群による干渉判定を行わず、実際の進入方向を逆に `retreat_distance_m`（50 mm）だけ一つの目標姿勢へ引き戻す際に、アームとYを並行して指令します。続いてアームでQ1方向へ `retreat_q1_distance_m` を上限に引きます。到達できない場合は到達できる距離に短縮します。退避後、手先全体のYawを探索姿勢と同じ90度にしてから、指開きとロール復帰を始めます。両指が実測で開いたら、ロールの復帰を待つ間にアーム・Y・Zを房到達時の姿勢へ戻します。両方の完了を確認してから次の観測に進みます。引き戻しの時間上限は `retreat_timeout_sec`（既定360秒）です。逆運動学、関節可動域、モーター保護、通信監視は維持します。
 4. ヨー候補とロール候補について、IK、角度限界、両指先の経路を調べます。干渉判定用の点群は、房への接近を終えて静止した後の観測から登録します。把持対象だけを除外し、別の画像では登録した3D表面との一意な対応を要求します。深度欠損や画面外の領域は未知として通行可能です。進入経路はYステージ込みの `tracking_base` で補間し、IKの入力だけアーム基準に戻します。
 5. 手先に近く遮蔽の少ない熟果から進入経路を計画します。干渉とIKを確認できた候補は、両指先端の中央から果実表面までの距離、進入経路の長さ、経路全体の指先の隙間、関節余裕を合わせて比較します。果実表面の近傍にある隣果・茎の点は8 mmの区画にまとめ、周囲の密集度として評価に加えます。指先の隙間が `preferred_clearance_m`（25 mm）を超えた場合は、さらに広いことによる加点を打ち切ります。しきい値は `harvest.fruit_selection` で設定し、内訳は `SWEEP_DIAG` の `fruit_selection` で確認できます。
    `harvest.maximum_entry_replans` を1以上に設定して同じ果実の再試行を有効にした場合は、`harvest.side_view_on_entry_retry` により `harvest.entry_retry_view_angles_deg` の視点も比較できます。

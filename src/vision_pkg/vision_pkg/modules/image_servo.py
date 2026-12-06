@@ -297,10 +297,10 @@ class ImageServo:
         if self.close_depth_seen:
             if self.close_last_stamp is not None and stamp-self.close_last_stamp > self.depth_confirm_window_sec:
                 self.close_depths.clear()
-            self.close_last_stamp = stamp
             confirmable = valid_depth and depth <= f['depth_switch_max_m']+f['depth_switch_hysteresis_m']
-            if confirmable:
+            if confirmable and (self.close_last_stamp is None or stamp > self.close_last_stamp):
                 self.close_depths.append((float(stamp), float(depth)))
+                self.close_last_stamp = stamp
             while self.close_depths and stamp-self.close_depths[0][0] > self.depth_confirm_window_sec:
                 self.close_depths.popleft()
             values = [sample[1] for sample in self.close_depths]
@@ -315,11 +315,15 @@ class ImageServo:
             consensus = (float(np.median(best))
                 if len(best) >= self.depth_confirm_min_frames and support >= self.depth_confirm_min_support
                 else None)
-            if consensus is None:
-                self.approach_mode = 'DEPTH_CONFIRMING' if not self.depth_control_ready else 'DEPTH_HOLD'
-                return withheld('confirming_near_depth' if not self.depth_control_ready else 'near_depth_unstable_hold')
-            if not self.depth_control_ready:
-                self.depth_control_ready = True
+            # A brief miss may leave evidence in the window, but can't drive
+            # blind motion merely because older samples still have consensus.
+            recent = self.close_last_stamp is not None and 0 <= stamp-self.close_last_stamp <= .24
+            if consensus is None or not recent:
+                previously_confirmed = self.previous_depth is not None
+                self.depth_control_ready = False
+                self.approach_mode = 'DEPTH_HOLD' if previously_confirmed else 'DEPTH_CONFIRMING'
+                return withheld('near_depth_unstable_hold' if previously_confirmed else 'confirming_near_depth')
+            if self.previous_depth is None:
                 self.previous_depth = consensus
                 self.hold()
             self.approach_mode = 'DEPTH_CONTROL'
@@ -328,8 +332,10 @@ class ImageServo:
             goal, details = self.update(pixel, point, desired_ray, pose, stamp,
                                          speed_limit=f['depth_control_max_speed_m_s'],
                                          horizon_sec=f['goal_horizon_sec'])
-            details.update(approach_mode=self.approach_mode, depth_control_ready=True,
-                           depth_confirm_count=len(self.close_depths), blind_travel_m=self.blind_travel)
+            self.depth_control_ready = goal is not None
+            details.update(approach_mode=self.approach_mode, depth_control_ready=self.depth_control_ready,
+                           depth_confirm_count=len(best), depth_window_count=len(values),
+                           depth_confirm_support=support, blind_travel_m=self.blind_travel)
             return goal, details
 
         self.approach_mode = 'IMAGE_APPROACH'
@@ -459,21 +465,18 @@ def robust_depth_diagnostics(depth_image, mask, pixel, scale, cfg):
     if depth_image is None:
         return dict(depth_m=None, reason='no_depth_image', mask_pixels=0,
                     valid_pixels=0, spread_m=None, p10_m=None, p90_m=None)
-    raw = depth_image.astype(float)
     mask_pixels = None
     if mask is not None:
-        sample_region = np.asarray(mask, dtype=bool)
-        mask_pixels = int(np.count_nonzero(sample_region))
-        patch = raw*scale
+        samples = depth_image[np.asarray(mask, dtype=bool)]
+        mask_pixels = samples.size
     else:
         u, v = np.rint(pixel).astype(int)
         r = int(cfg['depth_patch_radius_px'])
         y0, y1 = max(0, v-r), min(depth_image.shape[0], v+r+1)
         x0, x1 = max(0, u-r), min(depth_image.shape[1], u+r+1)
-        patch = raw[y0:y1, x0:x1]*scale
-        sample_region = np.ones(patch.shape, dtype=bool)
+        samples = depth_image[y0:y1, x0:x1].ravel()
+    patch = samples.astype(float)*scale
     valid = (patch >= cfg['min_depth_m']) & (patch <= cfg['max_depth_m']) & np.isfinite(patch)
-    valid &= sample_region
     values = patch[valid]
     result = dict(depth_m=None, reason=None,
                   mask_pixels=mask_pixels,

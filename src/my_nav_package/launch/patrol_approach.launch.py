@@ -88,6 +88,8 @@ def build(context):
         startup_mode='configured',harvest_cycle_enabled=False,require_ee_ready=False,z_tracking_enabled=True,
         defer_hardware_open=True,
         frame_id=robot['y_stage_tracking']['world_frame_id'],goal_topic='/patrol/unused_pose_goal')
+    prepare=boolean('prepare_on_launch')
+    fixed_base=prepare and mode=='stationary' and not boolean('start_crawler') and not boolean('start_navigation')
     actions=[LogInfo(msg=f'Patrol config: {config}; tracking: {tracking}; mode={mode}; backend={backend}'),
         Node(package='arm_controller_pkg',executable='arm_grab_tracker' if grab else 'arm_patrol_tracker',output='screen',parameters=[track]),
         Node(package='vision_pkg',executable='vision_service_realtime',output='screen',parameters=[dict(
@@ -100,8 +102,12 @@ def build(context):
             publish_hook_observations=grab or hook or boolean('publish_hook_observations'))]),
         Node(package='vision_pkg' if grab else 'harvest_task_pkg',executable='grab_patrol_supervisor' if grab else 'patrol_supervisor',output='screen',parameters=[dict(
             config_file=str(config),mode=mode,backend=backend,keyboard=False,auto_start=boolean('auto_start'),
+            prepare_on_launch=prepare,stationary_confirmed_on_launch=fixed_base,
             d435_scout_enabled=d435_scout,
             hook_observation_enabled=hook,**straight_parameters)])]
+    if fixed_base:
+        actions.insert(0,LogInfo(msg='Fixed-base mode: prepare arm, Y, Z and EE with the base physically secured. '
+            'Exploration waits for /patrol/start.'))
     if grab:
         ee_config_path = Path(value('grab_ee_config') or (
             Path(get_package_share_directory('ee_grab_pkg')) / 'config/grab.yaml'
@@ -162,7 +168,7 @@ def generate_launch_description():
     defaults=dict(grab_enabled='false',grab_config=str(vision/'config/grab_harvest.yaml'),
         grab_ee_config='',config_file=str(task/'config/patrol_approach.yaml'),
         tracking_config=str(vision/'config/vision_xy_tracking.yaml'),mode='stationary',backend='sim',
-        synthetic_camera='true',show_window='false',auto_start='false',start_crawler='true',
+        synthetic_camera='true',show_window='false',auto_start='false',prepare_on_launch='false',start_crawler='true',
         record_video='false',video_output='',
         publish_hook_observations='false',d435_scout_enabled='true',
         hook_observation_enabled='true',hook_config=str(vision/'config/hook_observation.yaml'),

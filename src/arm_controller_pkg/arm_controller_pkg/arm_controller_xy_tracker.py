@@ -34,6 +34,9 @@ def load_config(path):
 
 
 class XYTracker(Node):
+    waypoint_motion = JointStartup
+    tracking_step = staticmethod(joint_step)
+
     def __init__(self):
         super().__init__("arm_xy_tracker")
         self.declare_parameter("config_file", "")
@@ -135,7 +138,7 @@ class XYTracker(Node):
                         f"commanded_deg={np.degrees(bounded).round(2).tolist()}"
                     )
                 waypoints.append(bounded.tolist())
-            self.startup_motion = JointStartup(
+            self.startup_motion = self.waypoint_motion(
                 waypoints, self.solver.limits,
                 float(self.get_parameter("max_joint_velocity_rad_s").value),
                 float(self.get_parameter("max_joint_acceleration_rad_s2").value),
@@ -829,7 +832,7 @@ class XYTracker(Node):
                         a_limit = float(self.get_parameter("max_joint_acceleration_rad_s2").value)
                         if max(abs(np.asarray(self.last_command)-measured)) > float(self.get_parameter("max_following_error_rad").value):
                             raise RuntimeError("joint following error exceeds configured bound")
-                        command, velocity = joint_step(self.last_command, self.last_velocity,
+                        command, velocity = self.tracking_step(self.last_command, self.last_velocity,
                             result.joints, goal[2], self.solver.limits, dt, v_limit, a_limit)
                         command_pose = self.solver.forward_kinematics(command)
                         self.diag.update(reason="tracking", ik_reason=result.reason, ik_iterations=result.iterations,

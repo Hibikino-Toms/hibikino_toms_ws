@@ -214,6 +214,8 @@ class RealtimeTomatoDetector(Node):
             raise ValueError("video_output must use the .mp4 extension")
         self.video_writer = None
         self.video_frame_count = 0
+        self.video_started_at = None
+        self.video_last_frame = None
         self.pipeline = None
         self.window_created = False
         self.diag = {}
@@ -884,7 +886,7 @@ class RealtimeTomatoDetector(Node):
             self.diag.update(reason=reason, hold_scope='observation_only')
             return
         self.servo.hold()
-        if reason not in ('confirming_near_depth', 'locking_initial_distance'):
+        if reason not in ('confirming_near_depth', 'near_depth_unstable_hold', 'locking_initial_distance'):
             self.servo.reject_approach_observation()
         if self.servo.distance is None and reason != 'locking_initial_distance':
             self.servo.depths.clear()
@@ -984,9 +986,7 @@ class RealtimeTomatoDetector(Node):
                 self.mission.process_scout()
                 preview = self.mission.scout_preview
                 if preview is not None:
-                    self._show_window(
-                        preview.copy(), capture_stamp=self.mission.scout_last_capture
-                    )
+                    self._show_window(preview.copy())
                 else:
                     self._show_status('Waiting for D435 scout observations')
                 return
@@ -1303,7 +1303,7 @@ class RealtimeTomatoDetector(Node):
                         .55, (0, 220, 255), 1)
         self._show_window(image)
 
-    def _show_window(self, image, capture_stamp=None):
+    def _show_window(self, image):
         if not self.show_window and not self.record_video:
             return
         # A mutually-exclusive ROS callback group prevents overlap, but a
@@ -1321,7 +1321,7 @@ class RealtimeTomatoDetector(Node):
         if getattr(self,'mission',None) is not None:
             self.mission.draw(image)
         if self.record_video:
-            self._write_video_frame(image, capture_stamp)
+            self._write_video_frame(image)
         if not self.show_window:
             return
         cv2.imshow(self.window_name, image)
@@ -1459,7 +1459,7 @@ class RealtimeTomatoDetector(Node):
                         .42, (255, 0, 255), 1)
         # Show exactly one fully annotated image per successful cycle. A raw
         # preview here and another imshow after inference causes flickering.
-        self._show_window(image, capture_stamp=capture_stamp)
+        self._show_window(image)
 
     def grab_tool_points_callback(self, msg):
         try:
@@ -1492,7 +1492,8 @@ class RealtimeTomatoDetector(Node):
                 cv2.circle(image, (u, v), 2, (255, 0, 255), -1)
         return True
 
-    def _write_video_frame(self, image, capture_stamp=None):
+    def _write_video_frame(self, image):
+        now = time.monotonic()
         if self.video_writer is None:
             from datetime import datetime
             from pathlib import Path
@@ -1515,8 +1516,21 @@ class RealtimeTomatoDetector(Node):
             self.get_logger().info(
                 f"Camera view recording started: {self.video_output} at {self.video_fps:g} fps"
             )
-        self.video_writer.write(image)
-        self.video_frame_count += 1
+            self.video_started_at = now
+        self._fill_video_until(now)
+        slot = int((now - self.video_started_at) * self.video_fps)
+        if self.video_frame_count == slot:
+            self.video_writer.write(image)
+            self.video_frame_count += 1
+        self.video_last_frame = image.copy()
+
+    def _fill_video_until(self, now):
+        # The MP4 uses fixed FPS, while displayed frames arrive at different
+        # rates during inference, mode changes and camera stalls.
+        until = int((now - self.video_started_at) * self.video_fps)
+        while self.video_last_frame is not None and self.video_frame_count < until:
+            self.video_writer.write(self.video_last_frame)
+            self.video_frame_count += 1
 
     def destroy_node(self):
         try:
@@ -1525,10 +1539,11 @@ class RealtimeTomatoDetector(Node):
             self._stop_camera()
         finally:
             if self.video_writer is not None:
+                self._fill_video_until(time.monotonic())
                 self.video_writer.release()
                 self.get_logger().info(
                     f"Camera view recording saved: {self.video_output}; "
-                    f"frames={self.video_frame_count}"
+                    f"frames={self.video_frame_count}, duration={self.video_frame_count / self.video_fps:.2f}s"
                 )
                 self.video_writer = None
             if self.window_created:

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>toms_moveit_trajectory</name>
+  <version>0.1.0</version>
+  <description>MoveIt 2 time-optimal trajectories for the harvesting arm.</description>
+  <maintainer email="yasukawa_lab@todo.todo">yasukawa_lab</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>moveit_core</depend>
+  <build_depend>pybind11-dev</build_depend>
+  <build_depend>python3-dev</build_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -106,6 +106,19 @@ class TargetMemory:
         return False
 
 
+def match_scout_position(groups_and_points, target_point, radius_m, ambiguity_m):
+    """Return a unique, spatially consistent, still-visible D435 group."""
+    matches = sorted(
+        (float(np.linalg.norm(np.subtract(point, target_point))), i)
+        for i, (_, point) in enumerate(groups_and_points)
+    )
+    if not matches or matches[0][0] > radius_m:
+        return None
+    if len(matches) > 1 and matches[1][0] - matches[0][0] < ambiguity_m:
+        return None
+    return groups_and_points[matches[0][1]]
+
+
 def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *,
                  require_metric=False, source='d405'):
     eligible=[]

@@ -7,13 +7,19 @@ DEFAULTS = dict(enabled=True, wait_timeout_sec=20.0, stable_sec=0.6,
 
 
 def recovery_kind(reason):
-    if reason in ('camera_scene_stale','wheel_odometry_stale','motor_measurement_stale'):
+    if reason in ('camera_scene_stale','d435_scout_stale','wheel_odometry_stale',
+                  'motor_measurement_stale','tracker_state_stale','mission_command_lease_expired'):
         return 'observation'
     if reason in ('target_lost_during_base_stop','target_lost_or_group_ambiguous'):
         return 'target'
-    if (reason in ('unreachable_arm_or_stage_goal','approach_timeout')
+    if (reason in ('unreachable_arm_or_stage_goal','approach_timeout',
+                  'd435_target_metric_missing_after_stop','d435_coarse_pose_unreachable',
+                  'd405_coarse_alignment_timeout','base_moved_during_d405_acquisition',
+                  'base_moved_during_approach','base_moved_during_hold')
             or reason.startswith(('vision_approach_fault: ','nonfatal_motion_limit: '))):
         return 'abandon_target'
+    if reason in ('straight_odom_stale','straight_no_progress'):
+        return 'straight_travel'
     if reason=='mechanism_failed_to_settle':
         return 'realign'
     if reason in ('hook_observer_heartbeat_stale','hook_observer_state_stale'):

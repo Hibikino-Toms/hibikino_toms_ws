@@ -58,6 +58,8 @@ def signed(value, bits):
 
 
 class SharedDxlServer:
+    watchdog_held = False
+
     def __init__(self, q3, path):
         self.q3 = q3
         self.path = path
@@ -159,7 +161,7 @@ class SharedDxlServer:
             self._last_sample is not None
             and time.monotonic() - self._sample_time < 0.02
         ):
-            return dict(self._last_sample, fault=self.fault)
+            return dict(self._last_sample, fault=self.fault, watchdog_held=self.watchdog_held)
         self._last_sample = None
         if not hasattr(self, "models"):
             models = {}
@@ -187,6 +189,7 @@ class SharedDxlServer:
             else:
                 self._last_sample = dict(
                     axes=axes, fault=self.fault, sync_read_retries=attempt,
+                    watchdog_held=self.watchdog_held,
                     read_retry_reason=retry_reason,
                 )
                 self._sample_time = time.monotonic()
@@ -267,6 +270,14 @@ class SharedDxlServer:
             speed = float(message.get("speed_deg_s", 3.0))
             if not math.isfinite(speed) or not 0 < speed <= 20:
                 raise ValueError("invalid EE speed")
+            acceleration = message.get("profile_acceleration_deg_s2")
+            profile_acceleration = 2
+            if acceleration is not None:
+                acceleration = float(acceleration)
+                if not math.isfinite(acceleration) or not 0 < acceleration <= 200:
+                    raise ValueError("invalid EE profile acceleration")
+                # Register 108 uses 214.577 rev/min² per unit in velocity-based mode.
+                profile_acceleration = max(1, round(acceleration / 21.4577))
             held_degrees = []
             for ident in (2, 3, 4):
                 desired = 3 if ident == 2 else 5
@@ -274,6 +285,8 @@ class SharedDxlServer:
                     raise RuntimeError(
                         "EE mode change requires explicit torque OFF preparation"
                     )
+                if acceleration is not None and self.read(ident, 10, 1) & 0x04:
+                    raise RuntimeError(f"EE ID{ident} needs a velocity-based profile")
             for ident in (2, 3, 4):
                 desired = 3 if ident == 2 else 5
                 if self.read(ident, 11, 1) != desired:
@@ -287,7 +300,7 @@ class SharedDxlServer:
                 # software trajectory below its requested speed.
                 profile_velocity = max(1, math.ceil(speed / (0.229 * 6)))
                 self.write(ident, 112, profile_velocity, 4)
-                self.write(ident, 108, 2, 4)
+                self.write(ident, 108, profile_acceleration, 4)
                 present = self.read(ident, 132, 4)
                 if not 0 <= present < 4096:
                     raise RuntimeError(f"EE ID{ident} position {present} outside encoder range")
@@ -295,6 +308,7 @@ class SharedDxlServer:
                 held_degrees.append(present * 360 / 4096)
                 self.write(ident, 64, 1, 1)
             self.enabled = True
+            self.watchdog_held = False
             self.last_command = time.monotonic()
             return dict(enabled=True, degrees=held_degrees)
         if op == "set_current":
@@ -373,9 +387,7 @@ class SharedDxlServer:
                     with self.q3.io_lock:
                         if self.enabled and time.monotonic() - self.last_command > 0.6:
                             self.hold()
-                            self.fault = (
-                                "EE command lease expired; explicit restart required"
-                            )
+                            self.watchdog_held = True
                 except Exception as exc:
                     self.fault = "EE watchdog hold failed: " + str(exc)
 

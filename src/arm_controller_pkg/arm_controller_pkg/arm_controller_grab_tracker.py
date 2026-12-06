@@ -7,7 +7,7 @@ import rclpy
 from std_msgs.msg import String
 from .arm_controller_patrol_tracker import PatrolTracker
 from .modules.joint_path import JointPath, JointPathMotion
-from .modules.joint_startup import JointStartup
+from .modules.moveit_motion import MoveItWaypointMotion, MoveItCurveMotion, moveit_tracking_step
 from .modules.stage_tracking import YStopFence
 
 GRAB_Y_DRIFT_TOLERANCE_M = 0.010
@@ -20,6 +20,8 @@ class _JointLimitRecoveryTick(Exception):
 
 
 class GrabTracker(PatrolTracker):
+    waypoint_motion = MoveItWaypointMotion
+    tracking_step = staticmethod(moveit_tracking_step)
     parallel_return_axes = True
 
     def camera_tf_height(self):
@@ -27,7 +29,10 @@ class GrabTracker(PatrolTracker):
         return None
 
     def __init__(self):
+        # Load the compiled planner before opening any motor port.
+        from toms_moveit_totg import Trajectory  # noqa: F401
         super().__init__()
+        self.get_logger().info("MoveIt 2 TOTG enabled for transit and truss tracking")
         self.declare_parameter("grab_segment_timeout_sec", 120.0)
         self.grab_command = None
         self.grab_token = None
@@ -135,8 +140,8 @@ class GrabTracker(PatrolTracker):
         try:
             if self.activation_failed or not self.tracking_ready:
                 raise RuntimeError("near-harvest arm is unavailable")
-            if now - self.request[1] > self.mc["command_lease_sec"]:
-                raise RuntimeError("near-harvest mission lease expired")
+            if self.hold_expired_mission(self.request, now):
+                return
             if self.applied != (
                 self.request[0]["session"],
                 self.request[0]["cycle"],
@@ -186,7 +191,7 @@ class GrabTracker(PatrolTracker):
                     or any(command[0].get(k) != active.get(k)
                            for k in ("session", "cycle", "request", "tracker_boot"))):
                 self.y_control.hold("grab_wait_fresh_goal")
-                if isinstance(self.motion, JointPathMotion):
+                if isinstance(self.motion, (JointPathMotion, MoveItWaypointMotion)):
                     if not self.grab_done:
                         self.grab_error = self.grab_error or "continuous path interrupted; fresh handover required"
                     self.motion = None
@@ -244,19 +249,22 @@ class GrabTracker(PatrolTracker):
                     acceleration = self.get_parameter("max_joint_acceleration_rad_s2").value
                     if "joint_path" in d or "retrace_legs" in d:
                         if "retrace_legs" in d:
-                            path = JointPath.join_retraces(d["retrace_legs"], self.solver.limits)
+                            path = JointPath.join_retraces(d["retrace_legs"], self.solver.limits, smooth=True)
                         else:
                             start, *waypoints = d["joint_path"]
-                            path = JointPath(start, waypoints, self.solver.limits)
+                            path = JointPath(start, waypoints, self.solver.limits, smooth=True)
                             if d.get("reverse_prefix") is not None:
                                 path = path.reverse_prefix(*d["reverse_prefix"])
                         if np.max(np.abs(path.controls[0, 0] - q)) > 0.02:
                             raise ValueError("continuous path start differs from measured joints")
                         is_view = d.get("purpose") == "view"
-                        self.motion = JointPathMotion(
-                            path, velocity, acceleration, segment_timeout, self.mc["joint_arrival_rad"],
-                            view_timing=True,
-                        )
+                        args = (path, velocity, acceleration, segment_timeout, self.mc["joint_arrival_rad"])
+                        self.motion = MoveItCurveMotion(*args, split_for_speed=d.get("purpose") != "entry_xy")
+                        if d.get("purpose") == "entry_xy":
+                            self.get_logger().info(
+                                "MoveIt entry trajectory planned: %.2fs across %d joint segments"
+                                % (self.motion.ends[-1], len(path.intervals))
+                            )
                         if is_view:
                             self.get_logger().info(
                                 "View trajectory planned: %.2fs across %d joint segments; Y=%s"
@@ -268,7 +276,7 @@ class GrabTracker(PatrolTracker):
                                 % (self.motion.ends[-1], len(d["retrace_legs"]))
                             )
                     else:
-                        self.motion = JointStartup(
+                        self.motion = self.waypoint_motion(
                             [target.tolist()], self.solver.limits, velocity, acceleration,
                             0.5, segment_timeout, self.mc["joint_arrival_rad"],
                         )
@@ -336,6 +344,8 @@ class GrabTracker(PatrolTracker):
                         y_pending = "y_m" in d and self._grab_y_pending(target_y, y, y_tolerance, now)
                         if view_order == "before" and not y_pending:
                             self.view_first_axis_complete = True
+                            self.grab_phase = "XY_MOVING"
+                            self.get_logger().info("View Y stopped at target; start arm trajectory")
                     self.grab_y_motion_active = y_pending and not waiting_for_arm
                     if z_unsettled and self.z_move_id is None and not self.z_control.state["busy"]:
                         self.z_move_id = self.z_control.backend.move(
@@ -345,7 +355,12 @@ class GrabTracker(PatrolTracker):
                         not z_unsettled and
                         (self.z_move_id is None or self.z_control.state["command_id"] == self.z_move_id)
                     )
-                    if not parallel and (y_pending or not z_confirmed):
+                    if not parallel and y_pending:
+                        # The Y endpoint owns its command and stop fence here.
+                        self._hold_arm_joints(q, "grab_wait_y_endpoint")
+                        self.grab_done = False
+                        cmd, done = None, False
+                    elif not parallel and not z_confirmed:
                         self._hold_planar(q, "grab_z_alignment")
                         self.grab_done = False
                         cmd, done = None, False
@@ -369,6 +384,7 @@ class GrabTracker(PatrolTracker):
                     if cmd is not None:
                         self.send_command(cmd)
                         self.last_command = list(cmd)
+                        self.hold_sent = False
                     if waiting_for_arm and done and self.stopped:
                         self.view_first_axis_complete = True
                     self.grab_done = bool(done and z_confirmed and not y_pending and self.stopped)
@@ -380,7 +396,7 @@ class GrabTracker(PatrolTracker):
                     elif isinstance(self.motion, JointPathMotion) and self.motion.pausing:
                         self.grab_phase = "XY_BRAKING"
                 if not self.grab_done and now - self.move_started > segment_timeout:
-                    raise RuntimeError("near-harvest segment timeout")
+                    raise ValueError("near-harvest segment timeout")
             self.diag.update(
                 measured_joints=q.tolist(),
                 reason="near_harvest",
