@@ -5,7 +5,9 @@ import time
 import numpy as np
 import rclpy
 from std_msgs.msg import String
+from y_axis_controller_pkg.startup_reset import YDriveProbe
 from .arm_controller_patrol_tracker import PatrolTracker
+from .modules.can_mixed_backend import DynamixelFeedbackLost
 from .modules.joint_path import JointPath, JointPathMotion
 from .modules.moveit_motion import MoveItWaypointMotion, MoveItCurveMotion, moveit_tracking_step
 from .modules.stage_tracking import YStopFence
@@ -47,6 +49,10 @@ class GrabTracker(PatrolTracker):
         self.grab_measured_progress = None
         self.entry_z_y_stop_fence = None
         self.entry_z_y_stop_confirmed = False
+        self.dxl_interruption = None
+        self.dxl_missing_since = None
+        self.y_interruption = None
+        self.y_recovery_ready = False
         self.grab_pub = self.create_publisher(String, "/grab/motion_state", 1)
         self.create_subscription(
             String, "/grab/motion", self.receive_grab, 1, callback_group=self.goal_group
@@ -129,6 +135,12 @@ class GrabTracker(PatrolTracker):
             self.grab_error = str(exc)
 
     def _control_tick(self):
+        if getattr(self, "y_interruption", None) is not None:
+            self._recover_y_stage(time.monotonic())
+            return
+        if getattr(self, "dxl_interruption", None) is not None:
+            self._recover_dxl_hold(time.monotonic())
+            return
         if (
             not hasattr(self, "grab_command")
             or not self.request
@@ -403,6 +415,10 @@ class GrabTracker(PatrolTracker):
                 actual_pose=self.solver.forward_kinematics(q).tolist(),
             )
             self.publish_actual(self.solver.forward_kinematics(q))
+        except DynamixelFeedbackLost as exc:
+            self.grab_done = False
+            self.grab_error = str(exc)
+            self._fault(exc)
         except _JointLimitRecoveryTick:
             pass
         except ValueError as exc:
@@ -436,6 +452,187 @@ class GrabTracker(PatrolTracker):
                 )
             )
         )
+
+    def _interrupt_for_dxl_loss(self, reason):
+        self.arrived = self.stopped = False
+        self.motion = self.grab_command = None
+        self.hold_sent = False
+        self.samples.clear()
+        self.motion_issue = "dxl_feedback_interrupted"
+        self.grab_phase = "FEEDBACK_INTERRUPTED"
+        try:
+            self.y_control.hold(self.motion_issue)
+            self.y_control.backend.send("YSTOP")
+            self.z_control.backend.stop()
+        except Exception as exc:
+            self._fault("Could not stop linear axes after Q3 feedback loss: " + str(exc))
+            return
+        self.dxl_interruption = (self.applied, time.monotonic())
+        self.dxl_missing_since = self.dxl_interruption[1]
+        self.diag.update(reason=self.motion_issue, detail=reason)
+        self.get_logger().warning("Motion cancelled after Q3 feedback loss: " + reason)
+
+    def _fault(self, reason):
+        if (isinstance(reason, DynamixelFeedbackLost) and self.tracking_ready
+                and self.applied is not None and not self.hard_stop_requested
+                and not self.return_y_home and not self.return_z_home
+                and self.mission_cfg.get("recovery", {}).get("enabled", True)):
+            self._interrupt_for_dxl_loss(str(reason))
+            return
+        y = getattr(self.y_control, "state", None) or {}
+        if (getattr(self, "y_interruption", None) is None and self.tracking_ready
+                and self.applied is not None and not self.hard_stop_requested
+                and self.mission_cfg.get("recovery", {}).get("enabled", True)
+                and y.get("fault") == "NO_SPEED_PULSES"
+                and str(reason).endswith("Y stage firmware fault: NO_SPEED_PULSES")):
+            try:
+                self.y_control.hold("y_no_speed_pulses")
+                self.y_control.backend.send("YDISARM")
+                self.z_control.backend.stop()
+                self.hold_sent = False
+                self._hold_arm_joints(self.backend.read_joints(), "y_no_speed_pulses")
+                self.arrived = self.stopped = self.grab_done = False
+                self.motion = self.grab_command = None
+                self.samples.clear()
+                self.motion_issue = "y_no_speed_pulses"
+                self.y_interruption = dict(token=self.applied, probe=None, hold_position=None)
+                self.get_logger().warning("Y SPEED pulses lost; held pending explicit Y recovery")
+                return
+            except Exception as exc:
+                reason = f"Failed to hold after Y SPEED pulse loss: {exc}"
+        super()._fault(reason)
+
+    def _recover_y_stage(self, now):
+        recovery = self.y_interruption
+        old_token = recovery["token"]
+        try:
+            command, received = self.request
+            token = (command["session"], command["cycle"], command["request"])
+            lease_live = now - received <= self.mc["command_lease_sec"]
+            if (self.hard_stop_requested or command["mode"] == "STOP"
+                    or token[:2] != old_token[:2]
+                    or recovery["probe"] is not None and (
+                        not lease_live or not command.get("recover_y") or command["mode"] != "HOLD"
+                        or token != recovery["authorized_token"])):
+                raise RuntimeError("Y recovery authorization revoked")
+            y = self.y_control.state = self.y_control.backend.tick(now)
+            z = self.z_control.state = self.z_control.backend.tick(now)
+            q = self.backend.read_joints()
+            if not y or not z or not z["homed"]:
+                raise RuntimeError("Fresh Y and referenced Z feedback is needed for Y recovery")
+            if y["fault"] not in ("NONE", "NO_SPEED_PULSES"):
+                raise RuntimeError("Unexpected Y firmware fault during recovery: " + y["fault"])
+            self.diag.update(reason=self.motion_issue, measured_joints=list(q))
+            if command["mode"] != "HOLD" or token[2] <= old_token[2] or not lease_live:
+                self.y_recovery_ready = False
+                self.samples.clear()
+                return
+            if self.applied != token:
+                if recovery["probe"] is not None:
+                    raise RuntimeError("Y recovery request changed during motion")
+                self._enter(command)
+                return
+            self._hold_arm_joints(q, self.motion_issue)
+            if recovery["probe"] is None:
+                self._measure_stop(q, y["pulses"] * self.stage_cfg["m_per_pulse"],
+                                   z["position_m"], time.monotonic())
+                self.y_recovery_ready = bool(self.stopped and not y["enabled"]
+                                             and y["fault"] == "NO_SPEED_PULSES")
+                if self.y_recovery_ready and command.get("recover_y"):
+                    recovery.update(probe=YDriveProbe(self.y_control.backend, self.y_control.sequence(), now),
+                                    hold_position=np.r_[q, z["position_m"]], authorized_token=token)
+                    self.stopped = self.y_recovery_ready = False
+                return
+            self.stopped = False
+            if (z["busy"] or abs(z["position_m"] - recovery["hold_position"][3]) > self.mc["stop_linear_span_m"]
+                    or np.max(abs(q - recovery["hold_position"][:3])) > self.mc["stop_joint_span_rad"]):
+                raise RuntimeError("Arm or Z moved during Y recovery")
+            if not recovery.get("home_deadline"):
+                self.y_control.reason = recovery["probe"].state
+                if recovery["probe"].step(y, now):
+                    self.y_control.phase = "STARTUP"
+                    self.y_control.automatic_home = True
+                    self.y_control.started = None
+                    self.y_control.home_attempted = self.y_control.release_attempted = False
+                    recovery["home_deadline"] = now + self.mc["return_timeout_sec"]
+                return
+            if now >= recovery["home_deadline"] or y["fault"] != "NONE":
+                raise RuntimeError("Y homing after recovery failed: " + y["fault"])
+            if self.y_control.startup(now):
+                self.y_interruption = None
+                self.samples.clear()
+                self.diag["reason"] = "y_home_restored"
+                self.motion_issue = None
+                self.get_logger().info("Y drive probe passed and Y origin verified")
+        except Exception as exc:
+            self.y_recovery_ready = False
+            super()._fault(str(exc))
+            self.y_interruption = None
+
+    def _recover_dxl_hold(self, now):
+        old_token, started = self.dxl_interruption
+        recovery = self.mission_cfg.get("recovery", {})
+        deadline = started + recovery.get("grab_wait_timeout_sec", recovery.get("wait_timeout_sec", 45.0))
+        try:
+            command, received = self.request
+            token = (command["session"], command["cycle"], command["request"])
+            if (self.hard_stop_requested or command["mode"] == "STOP"
+                    or token[:2] != old_token[:2]
+                    or now >= deadline):
+                raise RuntimeError("Q3 feedback recovery cancelled or timed out")
+            self.y_control.poll(now)
+            z_state = self.z_control.state = self.z_control.backend.tick(now)
+            y, z = self.stage_position(), self.current_z()
+            if y is None or not self.y_control.ready or not z_state or not z_state["homed"]:
+                raise RuntimeError("Linear axis reference lost during Q3 feedback recovery")
+            if (command["mode"] != "HOLD" or token[2] <= old_token[2]
+                    or now - received > self.mc["command_lease_sec"]):
+                self.samples.clear()
+                return
+            if self.applied != token:
+                self._enter(command)
+                # Do not count a report received before the new stop requests.
+                return
+            if (self.y_control.state["received"] < self.move_started
+                    or z_state["received_monotonic"] < self.move_started):
+                self.samples.clear()
+                return
+            q = self.backend.stopped_feedback_after_dxl_loss(hold_q3=not self.samples)
+            self.dxl_missing_since = None
+            if q is None:
+                self.samples.clear()
+                return
+            self._measure_stop(q, y, z, time.monotonic())
+            if not self.stopped:
+                return
+            self.stopped = False
+            latest, received = self.request
+            now = time.monotonic()
+            if (self.hard_stop_requested or latest["mode"] != "HOLD"
+                    or (latest["session"], latest["cycle"], latest["request"]) != token
+                    or now >= deadline or now - received > self.mc["command_lease_sec"]):
+                self.samples.clear()
+                return
+            self.backend.hold_after_dxl_loss(q)
+            self.last_command = list(q)
+            self.last_velocity = [0., 0., 0.]
+            self.hold_sent = True
+            self.dxl_interruption = None
+            self.samples.clear()
+            self.diag.update(reason="dxl_measured_hold_restored", measured_joints=list(q))
+            self.get_logger().info("Q3 feedback restored and arm holding measured positions")
+        except DynamixelFeedbackLost:
+            self.samples.clear()
+            self.stopped = False
+            observed_at = time.monotonic()
+            if getattr(self, "dxl_missing_since", None) is None:
+                self.dxl_missing_since = now
+            if observed_at - self.dxl_missing_since >= recovery.get("dxl_feedback_fault_sec", 5.0):
+                self.dxl_interruption = None
+                self._fault("Q3 feedback did not recover within the configured fault window")
+        except Exception as exc:
+            self.dxl_interruption = None
+            self._fault(str(exc))
 
     def _grab_y_pending(self, target, measured, tolerance_pulses, now):
         """Drive the Y endpoint and confirm its independent measured stop."""

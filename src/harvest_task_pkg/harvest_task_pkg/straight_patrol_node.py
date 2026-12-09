@@ -15,7 +15,7 @@ from std_srvs.srv import Trigger
 
 from .straight_patrol import (
     DEFAULT_DISTANCE_M, DEFAULT_MIN_FORWARD_COMMAND_M_S, DEFAULT_MIN_REVERSE_COMMAND_M_S,
-    DEFAULT_SPEED_M_S, StraightPatrol,
+    DEFAULT_SPEED_M_S, DEFAULT_START_DIRECTION, StraightPatrol,
 )
 
 
@@ -24,9 +24,11 @@ class StraightPatrolNode(Node):
         super().__init__("straight_patrol")
         distance = self.declare_parameter("straight_distance_m", DEFAULT_DISTANCE_M).value
         speed = self.declare_parameter("straight_speed_m_s", DEFAULT_SPEED_M_S).value
+        direction = self.declare_parameter("straight_start_direction", DEFAULT_START_DIRECTION).value
         forward_min = self.declare_parameter("min_forward_command_m_s", DEFAULT_MIN_FORWARD_COMMAND_M_S).value
         reverse_min = self.declare_parameter("min_reverse_command_m_s", DEFAULT_MIN_REVERSE_COMMAND_M_S).value
-        self.motion = StraightPatrol(distance, speed, min_forward_command_m_s=forward_min,
+        self.motion = StraightPatrol(distance, speed, start_direction=direction,
+                                     min_forward_command_m_s=forward_min,
                                      min_reverse_command_m_s=reverse_min)
         self.running = False
         self.odom_stamp = None
@@ -40,6 +42,7 @@ class StraightPatrolNode(Node):
         self.get_logger().info(
             f"One-way distance {distance:g} m, speed command {speed:g} m/s, "
             f"minimum commands forward {forward_min:g}, reverse {reverse_min:g} m/s; "
+            f"first leg {'forward' if self.motion.forward else 'reverse'}; "
             "waiting for /straight_patrol/start")
 
     def odometry(self, msg):

@@ -298,6 +298,20 @@ class CrawlerControllerSerial(Node):
     def __init__(self):
         super().__init__('crawler_controller_serial') 
         self.get_logger().info('クローラー制御＆オドメトリノード (Timer版) を起動します。')
+
+        self.declare_parameter('odom_topic', '/odom')
+        self.declare_parameter('publish_odom_tf', True)
+        self.declare_parameter('odom_linear_velocity_variance', 0.0)
+        self.declare_parameter('odom_angular_velocity_variance', 0.0)
+        self.odom_topic = str(self.get_parameter('odom_topic').value)
+        self.publish_odom_tf = bool(self.get_parameter('publish_odom_tf').value)
+        self.odom_linear_velocity_variance = float(
+            self.get_parameter('odom_linear_velocity_variance').value)
+        self.odom_angular_velocity_variance = float(
+            self.get_parameter('odom_angular_velocity_variance').value)
+        if any(not math.isfinite(value) or value < 0.0 for value in (
+                self.odom_linear_velocity_variance, self.odom_angular_velocity_variance)):
+            raise ValueError('odometry velocity variances must be finite and nonnegative')
         
         self.serial_port = None
         # 自分の環境に合わせてパスを確認してください
@@ -340,7 +354,7 @@ class CrawlerControllerSerial(Node):
             self.pwm_callback, 
             10)
         
-        self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
+        self.odom_pub = self.create_publisher(Odometry, self.odom_topic, 10)
         self.tf_broadcaster = TransformBroadcaster(self)
         
         self.last_received_time = self.get_clock().now()
@@ -487,7 +501,8 @@ class CrawlerControllerSerial(Node):
         t.transform.translation.y = self.y
         t.transform.translation.z = 0.0
         t.transform.rotation = q
-        self.tf_broadcaster.sendTransform(t)
+        if self.publish_odom_tf:
+            self.tf_broadcaster.sendTransform(t)
 
         # Odom
         odom = Odometry()
@@ -499,6 +514,8 @@ class CrawlerControllerSerial(Node):
         odom.pose.pose.orientation = q
         odom.twist.twist.linear.x = vx
         odom.twist.twist.angular.z = vth
+        odom.twist.covariance[0] = self.odom_linear_velocity_variance
+        odom.twist.covariance[35] = self.odom_angular_velocity_variance
         self.odom_pub.publish(odom)
 
     def euler_to_quaternion(self, roll, pitch, yaw):

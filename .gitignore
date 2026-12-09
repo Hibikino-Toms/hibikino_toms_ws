@@ -1,6 +1,7 @@
 build/
 install/
 log/
+/src/emcl2_ros2/
 src/vision_pkg/vision_pkg/result/
 module/weights/
 

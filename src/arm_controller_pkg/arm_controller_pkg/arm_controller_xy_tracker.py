@@ -197,7 +197,8 @@ class XYTracker(Node):
             z_config = self.config.get('z_tracking', {})
             make_z = lambda: (
                 SimulatedZBackend(z_config) if backend_name == 'sim'
-                else SerialZBackend(z_config, on_limit_event=self.get_logger().info)
+                else SerialZBackend(z_config, on_limit_event=self.get_logger().info,
+                                    on_startup_retry=self.get_logger().warning)
             )
             if self.get_parameter('defer_hardware_open').value:
                 from .modules.lazy_backend import LazyBackend

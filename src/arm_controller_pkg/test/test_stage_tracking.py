@@ -16,6 +16,69 @@ ROOT = Path(__file__).resolve().parents[3]
 CFG = yaml.safe_load((ROOT/'src/vision_pkg/config/vision_xy_tracking.yaml').read_text())
 
 
+@pytest.mark.parametrize('target_height, expected_z', [(-.07761, .005), (.182, .258), (.40, None)])
+def test_coarse_alignment_checks_low_truss_from_z_minimum(target_height, expected_z):
+    from unittest.mock import Mock
+    from arm_controller_pkg.arm_controller_patrol_tracker import PatrolTracker
+
+    target_config = dict(camera_to_end_effector=[[1., 0., 0., 0.], [0., 0., 1., 0.],
+                                                [0., -1., 0., -.026], [0., 0., 0., 1.]],
+                         camera_reference_yaw_deg=90., goal_yaw_deg=90.)
+    solve = Mock(return_value=dict(arm_y=.3, stage_goal_m=.25))
+    t = SimpleNamespace(
+        mode='EXPLORE', samples=[], motion_issue=None, backend_active=False, tracking_ready=True,
+        z_control=SimpleNamespace(cfg=dict(min_position_m=.005, max_position_m=.45)),
+        stage_cfg=dict(goal_max_m=.43), planner=SimpleNamespace(solve=solve),
+        solver=SimpleNamespace(lengths=[.2, .1, .2, .15],
+                               forward_kinematics=lambda _: np.array([.0, .4, math.pi/2])),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10**10)),
+        get_logger=lambda: Mock(), measurement_stamp=10., last_measured_q=[.1, 1., -.1],
+        stage_position=lambda: 0., config=dict(target=target_config),
+        mission_cfg=dict(patrol=dict(status_timeout_sec=.8), scout_camera=dict(
+            d405_standoff_xy_m=.25, d405_height_above_target_m=.05)),
+    )
+    PatrolTracker._enter(t, dict(mode='COARSE', session='run', cycle=1, request=5,
+                                 target_source='d435', scout_target_world_m=[.04, .76, target_height]))
+    if expected_z is None:
+        assert 'outside configured range' in t.motion_issue
+        solve.assert_not_called()
+    else:
+        assert t.motion_issue is None
+        assert t.coarse_goal['z_m'] == pytest.approx(expected_z)
+        assert t.coarse_goal['camera_goal_tracking_m'][2] == pytest.approx(expected_z - .026)
+        solve.assert_called_once()
+
+
+def test_d405_z_search_uses_only_one_bounded_z_target():
+    from unittest.mock import Mock
+    from arm_controller_pkg.arm_controller_patrol_tracker import PatrolTracker
+
+    move = Mock(return_value=23)
+    t = SimpleNamespace(
+        d405_z_move_id=None, d405_z_move_started=None, stopped=False, arrived=False,
+        samples=[], _hold_planar=Mock(), y_control=SimpleNamespace(ready=True),
+        z_control=SimpleNamespace(cfg=dict(max_position_m=.4498, move_timeout_sec=30.),
+                                  backend=SimpleNamespace(move=move)),
+        mission_cfg=dict(scout_camera=dict(d405_z_search_speed_m_s=.02)),
+        get_logger=lambda: SimpleNamespace(info=lambda _: None),
+    )
+    z = dict(position_m=.222, command_id=22, busy=False)
+    PatrolTracker._step_d405_z_search(t, [0., 1., 0.], z, 10.)
+    move.assert_not_called()
+    t.stopped = True
+    PatrolTracker._step_d405_z_search(t, [0., 1., 0.], z, 10.1)
+    assert not t.arrived and not t.stopped
+    move.assert_called_once_with(.449, .02)
+    PatrolTracker._step_d405_z_search(t, [0., 1., 0.],
+                                     dict(z, position_m=.449, command_id=23), 22.)
+    assert not t.arrived
+    t.stopped = True
+    PatrolTracker._step_d405_z_search(t, [0., 1., 0.],
+                                     dict(z, position_m=.449, command_id=23), 22.5)
+    assert t.arrived
+    move.assert_called_once_with(.449, .02)
+
+
 def test_y_return_waits_for_stop_instead_of_cached_idle():
     old=dict(received=10.,device_stamp_ms=10000,phase=0,direction=0,reason='STOP_REQUESTED')
     fence=YStopFence(old,10.1,.2)
@@ -345,6 +408,27 @@ def test_z_image_loss_holds_then_requires_fresh_observations():
     c.step_parallel(t,100+t,[.2,1.1,-.3])
     assert b.command_id > old
     assert c.cycle_travel > old_travel  # An occlusion never renews the budget.
+
+
+@pytest.mark.parametrize(('fruit_id','expected_group'), [(None, 4), (10, 7)])
+def test_z_handover_preserves_truss_budget_and_accepts_authorized_fruit(fruit_id, expected_group):
+    from unittest.mock import Mock
+    from arm_controller_pkg.arm_controller_patrol_tracker import PatrolTracker
+
+    z_control, _ = make_z()
+    tracker = SimpleNamespace(
+        mode='HOLD', z_control=z_control, backend_active=True, mc={}, motion_issue=None,
+        samples=[], get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_000_000_000)),
+        y_control=SimpleNamespace(hold=Mock(), backend=SimpleNamespace(send=Mock())),
+        paused_z_budget=dict(session='test', cycle=1, travel=.031, track_id=4, elapsed=1.2),
+    )
+    PatrolTracker._enter(tracker, dict(mode='APPROACH', session='test', cycle=1, request=9,
+                                     target_id=expected_group, target_fruit_id=fruit_id))
+    controller = tracker.z_control
+    assert controller.active_track_id == expected_group
+    assert controller.cycle_travel == .031 and controller.phase == 'OBSERVATION_HOLD'
+    controller.observe_pixel(72, 480, -1, expected_group, 101., 10.)
+    assert not controller.stop_pending
 
 
 def test_z_inner_band_stops_without_uncommanded_xy_ownership():

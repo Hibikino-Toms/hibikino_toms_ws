@@ -71,7 +71,7 @@ class NavigationPatrol(Node):
         goal.pose.pose.orientation.w = math.cos(yaw / 2)
         self.get_logger().info(f'Sending waypoint {self.index + 1}: x={x:g}, y={y:g}, yaw={yaw:g}')
         try:
-            self.request = self.client.send_goal_async(goal)
+            self.request = self.client.send_goal_async(goal, feedback_callback=self.goal_feedback)
         except Exception as error:
             self.fail(f'Goal send failed: {error}')
         else:
@@ -90,6 +90,26 @@ class NavigationPatrol(Node):
                 self.cancel_goal()
         except Exception as error:
             self.fail(f'Goal response failed: {error}')
+
+    def goal_feedback(self, message):
+        if not self.running or self.goal is None or message.goal_id != self.goal.goal_id:
+            return
+        current = message.feedback.current_pose
+        if current.header.frame_id != self.frame_id:
+            return
+        x, y, yaw = self.waypoints[self.index]
+        position = current.pose.position
+        distance = math.hypot(x - position.x, y - position.y)
+        if distance > 0.5:
+            return
+        q = current.pose.orientation
+        actual_yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y ** 2 + q.z ** 2))
+        yaw_error = math.degrees(math.remainder(yaw - actual_yaw, math.tau))
+        self.get_logger().info(
+            f'Waypoint {self.index + 1}: {distance:.3f} m to goal, yaw error {yaw_error:+.1f} deg',
+            throttle_duration_sec=2.0,
+        )
 
     def goal_result(self, future):
         try:

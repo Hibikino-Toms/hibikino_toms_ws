@@ -121,6 +121,29 @@ def test_depth_consensus_at_logged_frame_rate_rejects_duplicate_stamps_and_ages_
     assert observe(.71, .228)[0] is not None
 
 
+def test_depth_resumes_after_a_lock_gap_only_with_fresh_evidence():
+    servo = ImageServo(dict(CFG, desired_distance_m=.2, image_approach=dict(
+        enabled=True, keep_depth_on_lock_gap=True, depth_confirm_min_frames=3,
+        depth_confirm_window_sec=.9)), 640, 480)
+
+    def observe(stamp, depth):
+        return servo.update_approach(servo.pixel, [0, 0, 1], [0, 0, 1],
+                                     [0, .23, np.radians(100)], stamp, depth)[0]
+
+    assert observe(0., .23) is None
+    assert observe(.15, .23) is None
+    assert observe(.3, .23) is not None
+    servo.reject_approach_observation(preserve_depth=True)
+    assert not servo.depth_control_ready
+    assert observe(.40, .23) is not None
+    servo.reject_approach_observation(preserve_depth=True)
+    assert observe(.49, None) is None
+    assert observe(.58, None) is None
+    assert observe(.70, .229) is not None
+    servo.reject_approach_observation(preserve_depth=True)
+    assert observe(1.7, .229) is None
+
+
 def detection(x,confidence=.9):
     return dict(center=(x,240.),box=(x-10,230,x+10,250),confidence=confidence)
 

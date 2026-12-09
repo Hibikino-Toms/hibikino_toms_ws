@@ -25,10 +25,19 @@ def tool_rotation(yaw, reference):
 def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
                target_detection_index=None, fixed_z=False, fixed_yaw=None,
                allow_correction=False, roll_change_from=None, diameter_for_roll=None,
-               continuous=False, aligned_entry=False):
+               continuous=False, aligned_entry=False, z_config=None):
     centre = fruit["centre"] @ frame.t_map_camera[:3, :3].T + frame.t_map_camera[:3, 3]
     grasp_z_offset = cfg.get("grasp_z_offset_m", 0.0)
     grasp_lateral_offset = cfg.get("grasp_lateral_offset_m", 0.0)
+    horn = np.asarray(cfg["j3_to_horn_m"])
+    # Roll leaves the forward grip offset unchanged, and yaw preserves Z.
+    # A fruit outside the Z stroke cannot be recovered by changing these angles.
+    height = float(z if fixed_z else centre[2] + grasp_z_offset - horn[2])
+    if not fixed_z and z_config is not None:
+        z_min, z_max = z_config["min_position_m"], z_config["max_position_m"]
+        if not z_min <= height <= z_max:
+            raise ValueError(f"entry_Z_outside_bounds: {height*1000:.1f}mm outside "
+                             f"{z_min*1000:.1f}–{z_max*1000:.1f}mm")
     opening, gap = geometry.opening(fruit["diameter"])
     # Interpolate in tracking_base, where the registered fruit already lies.
     # The planar solver uses the moving arm base, so subtract Y only at IK.
@@ -128,11 +137,7 @@ def plan_entry(frame, fruit, q, y, z, solver, geometry, target, cfg, *,
             grip = rotation_y(math.radians(roll - 180)) @ np.array(
                 [0.0, geometry.depth, 0.0]
             )
-            horn = np.array(cfg["j3_to_horn_m"])
             j3 = aim - rotation @ (horn + grip)
-            # Initial planning selects a staging height. After Z has stopped,
-            # check every XY waypoint at the measured height.
-            height = float(z if fixed_z else j3[2])
             # FK includes Link4 after J3; preserve the calibrated endpoint model.
             end = j3[:2] + solver.lengths[3] * np.array([math.cos(yaw), math.sin(yaw)])
             travel = float((j3[:2] - initial_j3) @ forward[:2])

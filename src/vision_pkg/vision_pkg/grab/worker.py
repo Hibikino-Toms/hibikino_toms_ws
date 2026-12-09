@@ -48,6 +48,25 @@ def pack_stem_frame(frame, cfg):
                               metadata={"stem_red_surface": red_surface_mask(frame, cfg)}))
 
 
+def depth_for_fruit_refit(depth, mask, max_sd):
+    """Reject high-variance 3×3 neighborhoods, using measured depths only."""
+    x, y, width, height = cv2.boundingRect(mask.astype(np.uint8))
+    # Include a one-pixel halo so the fruit mask's edge uses the surrounding depth.
+    roi = np.s_[max(0, y - 1):y + height + 1, max(0, x - 1):x + width + 1]
+    patch = depth[roi]
+    valid = np.isfinite(patch) & (patch > 0)
+    samples = np.where(valid, patch, 0)
+    window = (3, 3)
+    opts = dict(normalize=False, borderType=cv2.BORDER_CONSTANT)
+    count = cv2.boxFilter(valid.astype(np.float32), cv2.CV_64F, window, **opts)
+    total = cv2.boxFilter(samples, cv2.CV_64F, window, **opts)
+    squares = cv2.sqrBoxFilter(samples, cv2.CV_64F, window, **opts)
+    reject = (count * squares - total ** 2) > (count * max_sd) ** 2
+    filtered = depth.copy()
+    np.copyto(filtered[roi], np.nan, where=reject & mask[roi])
+    return filtered
+
+
 _context = None
 
 
@@ -153,19 +172,23 @@ class PlanningContext:
             reference = options[0] if options else None
             recovery = len(options) > 1 and options[1]
             pose = tool_pose(self.solver, q, y, z, self.robot["target"], self.cfg)
-            if recovery:
-                reference = self.closing_target(frame, degrees, reference)
-                if reference is None:
-                    return dict(capture_stamp=frame.stamp, target_wait="same fruit unconfirmed before closing")
-                depth = self.geometry.grasp_coordinates(pose, degrees, reference["centre_world"])[1]
-                if not self.geometry.can_grasp_at_pose(
-                        pose, degrees, reference["centre_world"], reference["diameter_m"],
-                        sphere_radius=reference["sphere_radius_m"],
+            if reference is not None or recovery:
+                measured = self.closing_target(frame, degrees, reference)
+                if measured is not None and self.geometry.can_grasp_at_pose(
+                        pose, degrees, measured["centre_world"], measured["diameter_m"],
+                        sphere_radius=measured["sphere_radius_m"],
                         max_forward_error_m=self.cfg.get("entry_grasp_max_forward_error_m")):
+                    record_sweep(frame, path="before_closing", grasp_confirmed=True)
+                    return dict(stem=None, capture_stamp=frame.stamp, fruit_reference=measured,
+                                grasp_confirmed=True)
+                if recovery:
+                    if measured is None:
+                        return dict(capture_stamp=frame.stamp, target_wait="same fruit unconfirmed before closing")
+                    depth = self.geometry.grasp_coordinates(pose, degrees, measured["centre_world"])[1]
                     return dict(capture_stamp=frame.stamp, target_wait=(
                         f"fruit outside measured grasp range (depth {depth * 1000:.1f} mm)"
                     ))
-            check_neighbours = bool(reference and (recovery or self.cfg.get("entry_check_finger_shafts")))
+            check_neighbours = bool(reference and self.cfg.get("entry_check_finger_shafts"))
             if check_neighbours:
                 # Register the current neighbours even when the target is hidden by a finger.
                 self.tomato_obstacles.add(frame)
@@ -180,10 +203,7 @@ class PlanningContext:
                 "neighbour_in_grasp" if obstacle["obstacle"]["class_name"] == "tomato" else "stem_in_grasp"
             )
             record_sweep(frame, reason, path="before_closing", **(obstacle or {}))
-            result = {"stem": obstacle, "capture_stamp": frame.stamp}
-            if recovery:
-                result["fruit_reference"] = reference
-            return result
+            return {"stem": obstacle, "capture_stamp": frame.stamp}
         if op == "entry_staging":
             frame.metadata["tomato_sweep"] = self.tomato_obstacles.for_target()
             return plan_entry_staging(frame, *args, self.solver, self.geometry, self.robot, self.cfg)
@@ -675,6 +695,7 @@ class PlanningContext:
                     self.cfg,
                     target_detection_index=index,
                     aligned_entry=aligned_entry,
+                    z_config=self.robot.get("z_tracking"),
                 )
                 if aligned_entry or check_deployment:
                     measured_ee = frame.metadata.get("ee_degrees")
@@ -834,8 +855,10 @@ class PlanningContext:
         stage = stage or extended_stage
         stage_status = frame.metadata.get("view_stage_status", {})
         stage_speed = self.cfg.get("view_stage_speed_m_s", 0.04)
-        clearance_bin = self.cfg.get("clearance_margin_m", 0.001)
-        fast_gap = clearance_bin + self.cfg.get("fruit_selection", FRUIT_SELECTION_DEFAULTS)["fast_clearance_m"]
+        clearance_margin = self.cfg.get("clearance_margin_m", 0.001)
+        # View scores still need a bin width when no obstacle margin is requested.
+        clearance_bin = clearance_margin or 0.001
+        fast_gap = clearance_margin + self.cfg.get("fruit_selection", FRUIT_SELECTION_DEFAULTS)["fast_clearance_m"]
         for angle in angles:
             details = {"angle_deg": angle}
             evaluated.append(details)
@@ -1478,6 +1501,30 @@ class PlanningContext:
             return None
         return dict(lift_m=float(lift))
 
+    def refit_entry_fruit(self, frame, plan, selected, reference, roll, sd, retry):
+        """Re-estimate the already matched fruit without modifying the obstacle map."""
+        detection = frame.detections[reference["detection_index"]]
+        measurement = surface_detection(detection, red_surface_mask(frame, self.cfg))
+        mask = measurement.get("mask")
+        if mask is None or not mask.any():
+            raise ValueError("no usable mask for depth-filtered refit")
+        filtered = replace(frame, depth=depth_for_fruit_refit(frame.depth, mask, sd))
+        fruit = fit_fruit(filtered, measurement, self.cfg, self.gap_axis_camera(roll))
+        centre = frame.t_map_camera[:3, :3] @ fruit["centre"] + frame.t_map_camera[:3, 3]
+        delta = centre - np.asarray(plan["centre_world"])
+        shift = float(np.linalg.norm(delta[:2]))
+        retry.update(filtered_xy_shift_mm=shift * 1000.0, filtered_z_shift_mm=float(delta[2] * 1000.0))
+        gate_key = ("entry_strict_association_gate_m" if self.cfg.get("entry_require_mask_and_3d")
+                    else "entry_target_association_gate_m")
+        if (np.linalg.norm(centre - selected) > self.cfg[gate_key]
+                or np.linalg.norm(centre - reference["centre_world"]) > self.cfg["replan_target_gate_m"]):
+            raise ValueError("filtered centre outside the locked fruit gate")
+        if shift * 1000.0 >= retry["raw_xy_shift_mm"]:
+            raise ValueError("filtered centre did not reduce the XY shift")
+        if abs(delta[2]) > self.cfg["entry_replan_z_tolerance_m"]:
+            raise ValueError("filtered centre outside the staged height tolerance")
+        return fruit, centre, shift
+
     def update_entry(self, frame, plan, selected, tracker, current_angles,
                      previous_reference, recheck_path, entry_segment=None, *, register_obstacles=False):
         match = self.match_entry_fruit(
@@ -1638,6 +1685,7 @@ class PlanningContext:
         if sender is not None and not recheck_path and (
                 refresh_xy or result["path_status"] == "fruit_height_changed"):
             sender.send(("invalidated", self.scene, tracker["token"], frame.stamp, world.tolist()))
+        refreshed = None
         try:
             if recheck_path or refresh_xy:
                 route_cfg = dict(self.cfg, opening_margin_m=margin)
@@ -1705,17 +1753,54 @@ class PlanningContext:
                     if np.max(np.linalg.norm(poses[:, :2, 3] - poses[0, :2, 3], axis=1)) > (
                             2 * self.cfg["waypoint_step_m"]):
                         raise ValueError("unmasked surface: final adjustment exceeds two entry steps")
-                result.update(
-                    route=refreshed["waypoints"][1:], path_status="updated",
-                    degrees=refreshed["degrees"], gap_m=refreshed["gap_m"],
-                    diameter_m=refreshed["diameter_m"],
-                    minimum_clearance_m=refreshed.get("minimum_clearance_m"),
-                )
         except ValueError as exc:
-            result.update(path_status="no_replanned_path", path_error=str(exc))
-            if recheck_path:
-                diagnostics["path_status"] = result["path_status"]
-                return result
+            refreshed = None
+            filter_sd = self.cfg.get("entry_replan_depth_filter_sd_m", 0.0)
+            if (filter_sd > 0.0 and shift >= shift_threshold and not local_only and not unmasked
+                    and not fruit.get("partial_surface")):
+                started = time.perf_counter()
+                retry = dict(sd_mm=filter_sd * 1000.0, raw_xy_shift_mm=shift * 1000.0,
+                             raw_path_error=str(exc), accepted=False)
+                diagnostics["depth_filter_retry"] = retry
+                try:
+                    estimate, centre, new_shift = self.refit_entry_fruit(
+                        frame, plan, previous_centre, reference, current_angles[0], filter_sd, retry,
+                    )
+                    # Keep at least the opening requested by the raw measurement.
+                    width = max(diameter, min(estimate["diameter"],
+                                               old_diameter + self.cfg["maximum_diameter_change_m"]))
+                    refreshed = plan_entry(
+                        frame, dict(estimate, diameter=width), tracker["joints"], tracker["y_m"],
+                        tracker["z_m"], self.solver, self.geometry, target,
+                        dict(route_cfg, roll_candidates_deg=[current_roll]), **plan_options,
+                        roll_change_from=current_angles if recheck_path else None,
+                    )
+                except ValueError as filtered_error:
+                    retry["reason"] = str(filtered_error)
+                else:
+                    retry["accepted"] = True
+                    diameter = width
+                    reference.update(centre_world=centre.tolist(), diameter_m=estimate["diameter"],
+                                     sphere_radius_m=estimate["sphere_radius_m"])
+                    result.update(centre=reference["centre_world"], xy_shift_mm=new_shift * 1000.0,
+                                  measured_diameter_mm=estimate["diameter"] * 1000.0)
+                    diagnostics["z_shift_mm"] = retry["filtered_z_shift_mm"]
+                    # Let the normal stopped-pose path check accept the replacement.
+                    moving_sweep_clear = False
+                finally:
+                    retry["elapsed_ms"] = (time.perf_counter() - started) * 1000.0
+            if refreshed is None:
+                result.update(path_status="no_replanned_path", path_error=str(exc))
+                if recheck_path:
+                    diagnostics["path_status"] = result["path_status"]
+                    return result
+        if refreshed is not None:
+            result.update(
+                route=refreshed["waypoints"][1:], path_status="updated",
+                degrees=refreshed["degrees"], gap_m=refreshed["gap_m"],
+                diameter_m=refreshed["diameter_m"],
+                minimum_clearance_m=refreshed.get("minimum_clearance_m"),
+            )
 
         roll_changed = abs(result["degrees"][0] - plan["degrees"][0]) > 0.1
         if not recheck_path and not roll_changed:

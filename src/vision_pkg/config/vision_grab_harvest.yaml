@@ -53,8 +53,12 @@ patrol:  # 巡回・房選択・接近前処理の設定
     d405_standoff_xy_m: 0.25  # D405を房から離す水平距離===================================================================================================
     d405_height_above_target_m: 0.05  # D405光学中心の目標高さ
     d405_acquire_timeout_sec: 20.0  # D405が房を認識するまでの上限時間
-    d405_acquire_window_sec: 1.0  # 粗位置合わせ後、D405で房を確認する観測窓
-    d405_acquire_min_frames: 4  # 粗位置合わせ後のD405観測窓に必要な枚数
+    d405_acquire_window_sec: 0.7  # 粗位置合わせ後、D405で房を確認する観測窓
+    d405_acquire_min_frames: 3  # 粗位置合わせ後のD405観測窓に必要な枚数
+    d405_locked_reacquire_sec: 12.0  # 選択済み果実を3D位置で再照合できる時間。0で無効
+    d405_locked_gate_m: 0.035  # D405の果実照合に使う3D距離の上限（m）
+    d405_z_search_enabled: true  # 採択範囲に熟果があれば、房を採択できる高さまでZだけ上げる
+    d405_z_search_speed_m_s: 0.02  # 探索上昇の速度（m/s）。上限は z_tracking.max_position_m
     coarse_timeout_sec: 90.0  # 粗位置合わせの上限時間
     coarse_z_speed_m_s: 0.05  # 粗位置合わせ専用のZ速度（m/s、Picoの上限50mm/s）
   patrol:  # 巡回監督ノードの周期・待機設定
@@ -71,6 +75,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
     mission_lease_recovery: true  # 指令の途切れで保持し、新しい要求を受けて復帰する
     wait_timeout_sec: 45.0  # 状態回復を待つ上限時間
     grab_wait_timeout_sec: 45.0  # 収穫中断後の停止・EE負荷解除を待つ上限時間
+    dxl_feedback_fault_sec: 5.0  # Q3・EEで正常な通信が戻らない状態を異常確定する時間
     stable_sec: 0.6  # 安定状態の確認時間
     fresh_samples: 3  # 新しい観測サンプル数
     target_reacquire_sec: 8.0  # 対象を再取得する上限時間
@@ -107,7 +112,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
     stop_linear_m_s: 0.010  # 台車の停止確認に使う並進速度（m/s）
     stop_angular_rad_s: 0.020  # 台車の停止確認に使う旋回速度（rad/s）
     grab_hold_displacement_m: 0.010  # 収穫開始位置からの許容ずれ（10 mm）
-    grab_hold_yaw_deg: 3.0  # 収穫開始時の向きからの許容ずれ（度）
+    grab_hold_yaw_deg: 10.0  # 収穫開始時の台車の向きからの許容ずれ（度）
     grab_hold_linear_m_s: 0.020  # 収穫中に継続すれば中断する並進速度。2倍超は即時中断
     grab_hold_angular_rad_s: 0.050  # 収穫中に継続すれば中断する角速度。2倍超は即時中断
     stop_confirm_sec: 0.5  # 停止状態の継続確認時間
@@ -116,26 +121,49 @@ patrol:  # 巡回・房選択・接近前処理の設定
     goal_response_timeout_sec: 5.0  # Nav2目標応答の上限時間
     feedback_timeout_sec: 6.0  # Nav2進捗通知の上限時間
     straight_patrol:  # --straight と単体起動で使う往復走行設定
-      distance_m: 1.0  # 片道距離（m）
-      speed_m_s: 0.16  # 前進・後退の速度指令（m/s）。前進はPWM 18、LiDAR実測で約0.069 m/s
-      min_forward_command_m_s: 0.14  # 前進の減速時にも維持する速度指令の下限（PWM 15）
-      min_reverse_command_m_s: 0.14  # 後退の減速時にも維持する速度指令の絶対値（暫定値）
+      start_direction: -1  # 1は前進から、-1は後退から開始
+      distance_m: 2.0  # 片道距離（m）
+      speed_m_s: 0.2  #0.16 前進・後退の速度指令（m/s）。前進はPWM 18、LiDAR実測で約0.069 m/s
+      min_forward_command_m_s: 0.16 #0.14  # 前進の減速時にも維持する速度指令の下限（PWM 15）
+      min_reverse_command_m_s: 0.16 #0.14 # 後退の減速時にも維持する速度指令の絶対値（暫定値）
     waypoints:  # 巡回する地図上の目標地点=========================================================================================================
-    - x: 2.573 # 地図上のX座標（m）
-      y: -0.07 # 地図上のY座標（m）
-      yaw: 0.0  # 地図上での目標向き（rad）
-    - x: 0.2  # 地図上のX座標（m）
-      y: -0.07 # 地図上のY座標（m）
+    # - x: 2.984 # 地図上のX座標（m）
+    #   y: -0.2 # 地図上のY座標（m）
+    #   yaw: 0.0  # 地図上での目標向き（rad）
+    # - x: 0.0  # 地図上のX座標（m）
+    #   y: 0.05 # 地図上のY座標（m）
+    #   yaw: 0.0  # 地図上での目標向き（rad）
+    # - x: 3.18 # 地図上のX座標（m）
+    #   y: -0.46 # 地図上のY座標（m）
+    #   yaw: 3.1  # 地図上での目標向き（rad）#radなので注意
+    # - x: -0.1  # 地図上のX座標（m）
+    #   y: -0.4 # 地図上のY座標（m）
+    #   yaw: 3.1  # 地図上での目標向き（rad）
+    - x: 1.8 # 地図上のX座標（m）
+      y: 0.136 # 地図上のY座標（m）
+      yaw: 0.0  # 地図上での目標向き（rad）#radなので注意
+    - x: -0.2  # 地図上のX座標（m）
+      y: 0.18 # 地図上のY座標（m）
       yaw: 0.0  # 地図上での目標向き（rad）
   selection:  # 房候補の採択条件
-    rate_hz: 1.0  # ノードの更新周期
-    d435_roi_ratio: [0.30, 0.15, 0.65, 0.95]  # D435の採択範囲（左、上、右、下の比率）。画面端は別条件で除外
+    rate_hz: 2.0  # 房の採択を判定する周期（Hz）
+    d435_roi_ratio: [0.30, 0.15, 0.65, 0.99]  # D435の房中心の採択範囲（左、上、右、下の比率）。左右の画面端には別の余白を適用
     d405_roi_ratio: [0.15, 0.15, 0.85, 0.85]  # D405で房を採択する範囲（左、上、右、下の比率）
-    detection_window_sec: 2.0  # 検出安定性を集計する時間窓
-    detection_min_frames: 6  # 安定判定に必要な検出フレーム数
-    detection_min_fraction: 0.6  # 時間窓内で必要な検出割合
+    detection_window_sec: 1.2  # 検出安定性を集計する時間窓
+    detection_min_frames: 3  # 安定判定に必要な検出フレーム数
+    detection_min_fraction: 0.5  # D405で時間窓内に必要な同一房の確認割合
+    d435_detection_min_fraction: 0.4  # D435で時間窓内に必要な同一房の確認割合（5枚中2枚で採択可）
     observation_max_age_sec: 0.4  # 観測データの最大許容経過時間
     lost_timeout_sec: 3.0  # 対象消失とみなすまでの時間
+    stop_approach_limit:  # 停止地点ごとの房接近回数と、上限後の走行距離
+      max_attempts: 2  # 収穫結果にかかわらず新しい房への接近を数える
+      minimum_displacement_m: 0.4  # 復帰地点から採択を再開できる台車のXY変位（m）
+    d405_retarget:  # 停止しても元の果実が戻らない場合の切り替え
+      enabled: true  # 周辺の熟果へ切り替える
+      after_hold_sec: 0.8  # 復帰を始めてから元の対象を優先する時間（秒）
+      radius_m: 0.10  # 最初の房の3D位置から代替果実を探す半径（m）
+      max_switches: 2  # 同じ房での切り替え上限
+    # D435は房の3D中心が低い順。同じ高さの場合とD405では次の重みで採点する。
     center_weight: 1.0  # 画像中央への近さの評価重み
     confidence_weight: 0.2  # 検出信頼度の評価重み
     require_ripe: true  # 熟果を含む房だけを選ぶか
@@ -156,15 +184,15 @@ patrol:  # 巡回・房選択・接近前処理の設定
     depth_coherence_m: 0.07  # 房内果実に許す深度差
     center_filter_alpha: 0.35  # 房中心を平滑化する係数
     max_center_step_px: 70.0  # 房中心の1回の最大画素移動
-    edge_margin_px: 15.0  # 画面端から除外する余白
+    edge_margin_px: 15.0  # 画面端から除外する余白（D435は左右、D405は上下左右）
   arrival:  # 房追従の到達判定
-    horizontal_px: 8.0  # 水平方向の到達許容誤差
-    vertical_px: 24.0  # 垂直方向の到達許容誤差
+    horizontal_px: 16.0  # 水平方向の到達許容誤差
+    vertical_px: 32.0  # 垂直方向の到達許容誤差
     z_final_trigger_px: 24.0  # 最終Z補正を始める画素誤差
     z_final_stop_px: 16.0  # Z補正を止める画素誤差
-    distance_m: 0.01  # 目標距離の到達許容誤差
+    distance_m: 0.018  # 目標距離の到達許容誤差
     yaw_rad: 0.035  # 向きの到達許容誤差
-    confirm_sec: 0.6  # 到達状態を継続確認する時間
+    confirm_sec: 0.4  # 到達状態を継続確認する時間
     settle_exit_confirm_sec: 0.35  # 停止確認中は誤差がこの時間続いた場合だけ追従に戻す
     exit_multiplier: 1.5  # 到達後に判定を解除するヒステリシス倍率
   memory:  # 処理済み房・失敗房を記憶する条件
@@ -372,7 +400,7 @@ tracking:  # カメラ・アーム追従ノードの設定
     mask_alpha: 0.35  # マスク重ね表示の濃さ
   ripeness:  # 熟度判定の設定
     enabled: true  # 機能を有効にするか
-    ripe_threshold: 0.6  # 熟度をRIPEとする赤色割合
+    ripe_threshold: 0.8  # 熟度をRIPEとする赤色割合
     uncertainty_margin: 0.05  # 熟度判定の不確かさ幅
     hue_low_max: 10  # 赤色判定の低い色相上限
     hue_high_min: 170  # 赤色判定の高い色相下限
@@ -429,12 +457,13 @@ tracking:  # カメラ・アーム追従ノードの設定
       depth_switch_max_m: 0.35  # 深度制御へ切り替える距離上限
       depth_confirm_frames: 3  # 深度切替に必要な連続フレーム数
       depth_confirm_spread_m: 0.03  # 深度切替時の許容ばらつき
-      depth_confirm_window_sec: 0.65  # 実測5〜6fpsでも安定した深度を集められる時間窓
+      depth_confirm_window_sec: 0.9  # 検出が一時的に途切れても同じ対象の深度を集める時間窓
       depth_confirm_band_m: 0.02  # 深度一致とみなす距離幅
       depth_confirm_min_frames: 3  # 同じ房で深度確定に必要な別フレーム数
-      depth_confirm_min_support: 0.85  # 深度帯の最小支持率
+      depth_confirm_min_support: 0.67  # 深度帯の最小支持率
+      keep_depth_on_lock_gap: true  # 一時消失中は保持し、同じ対象を再検出したときに直近の深度を利用
       depth_switch_hysteresis_m: 0.03  # 深度切替のヒステリシス幅
-      depth_control_max_speed_m_s: 0.04  # 深度制御時の速度上限
+      depth_control_max_speed_m_s: 0.065  # 深度制御時の目標速度上限（m/s）
     stable_depth_frames: 6  # 深度安定判定に必要なフレーム数
     stable_depth_spread_m: 0.01  # 深度安定判定の許容ばらつき
     gain_per_sec: 20.0  # 画素誤差を速度へ変換するゲイン
@@ -507,7 +536,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   - 162.0
   grasp_depth_m: 0.03  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
   grasp_z_offset_m: 0.005  # 推定した果実中心に対する把持高さ補正（上向き5 mm）
-  grasp_lateral_offset_m: -0.003  # 果実中心に対する手先の左右補正（手先前方を見て左へ3 mm）
+  grasp_lateral_offset_m: -0.005  # 果実中心に対する手先の左右補正（手先前方を見て左へ5 mm）
   entry_use_grasp_depth_gap: false  # 湾曲指の開き幅は、把持位置でも指先幅を近似値として使う
   j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
   - 0.0
@@ -517,11 +546,11 @@ harvest:  # 近接把持・収穫シーケンスの設定
   opening_margin_m: 0.005  # 果径に加える指の開き余裕
   minimum_diameter_m: 0.025  # 扱う果実直径の下限
   maximum_diameter_m: 0.08  # 扱う果実直径の上限
-  maximum_sphere_fit_error_m: 0.003  # 球近似を許す最大誤差
-  position_uncertainty_m: 0.003  # 位置推定の不確かさ
-  clearance_margin_m: 0.001  # 障害物との必要余裕
-  entry_tip_contact_allowance_m: 0.0  # 0なら進入時も隣果・茎に対して必要隙間を確保する
-  entry_check_finger_shafts: false  # ホーンから指先までの掃引と、閉じる範囲内の隣果の追加判定を切り替える
+  maximum_sphere_fit_error_m: 0.006  # 球近似を許す最大誤差
+  position_uncertainty_m: 0.001  # 位置推定の不確かさ
+  clearance_margin_m: 0.000 #0.001  # 障害物との必要余裕＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃＃
+  entry_tip_contact_allowance_m: 0.002 #0  # 0なら進入時も隣果・茎に対して必要隙間を確保する
+  entry_check_finger_shafts: false  # 指の根元から指先までの掃引と、通常の把持で隣果・茎を挟む判定を切り替える
   fruit_selection:  # 同じRGB-D観測から収穫順を決める設定
     maximum_comparisons: 3  # 経路が成立したときに比較する上位候補の上限
     fast_clearance_m: 0.003  # この隙間を下回る候補は接触に近いため、順位をさらに下げる
@@ -542,6 +571,7 @@ harvest:  # 近接把持・収穫シーケンスの設定
   maximum_entry_m: 0.25  # 進入距離上限
   maximum_diameter_change_m: 0.03  # 再観測で許す果径変化
   entry_replan_shift_m: 0.010  # 経路を更新するXY上の果実中心のずれ
+  entry_replan_depth_filter_sd_m: 0.004  # XYずれによる再計画失敗時だけ、果実深度を3×3の標準偏差で再処理する（m、0で無効）
   entry_replan_z_tolerance_m: 0.010  # XY進入中に現在の高さで続けられる果実中心の上下ずれ
   entry_obstacle_max_age_sec: 3.0  # 進入判定に使う障害物点群の最大観測経過時間
   grasp_stem_max_age_sec: 10.0  # 茎の検出が途切れたときに直前の登録点を保持する時間
@@ -642,7 +672,7 @@ ee:  # 2本指エンドエフェクタの設定
   retighten_step_deg: 1.0  # 緩んだ指だけに足す閉じ角度（度/回）
   retighten_speed_deg_s: 2.0  # 増し締めの速度上限（度/秒）
   retighten_max_steps: 2  # 片指・1把持あたりの最大回数。0で角度保持のみ
-  stall_sec: 3.0  # ストール判定までの時間
+  stall_sec: 5.0  # 過電流保護とは別に、指やロールの進みが止まったと判定する時間
   stall_backoff_deg: 4.0  # ストールした軸を逆方向に戻す角度（0は自動解除なし）
   stall_backoff_speed_deg_s: 5.0  # 負荷を解除する逆方向の速度
   stall_release_current_ma: 100.0  # 負荷解除を確認する電流の上限（各軸の絶対値）

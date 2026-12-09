@@ -59,6 +59,7 @@ def signed(value, bits):
 
 class SharedDxlServer:
     watchdog_held = False
+    hold_feedback_pending = False
 
     def __init__(self, q3, path):
         self.q3 = q3
@@ -111,10 +112,10 @@ class SharedDxlServer:
         self.watch.start()
 
     def _check_read(self, comm, error, operation):
-        from dynamixel_sdk import COMM_RX_CORRUPT
+        from dynamixel_sdk import COMM_RX_CORRUPT, COMM_RX_TIMEOUT
 
         device_crc = comm == self.q3._comm_success and error == DYNAMIXEL_CRC_ERROR
-        if device_crc or (comm == COMM_RX_CORRUPT and error == 0):
+        if device_crc or (comm in (COMM_RX_CORRUPT, COMM_RX_TIMEOUT) and error == 0):
             raise CorruptSyncRead(
                 f"{operation} failed: communication={comm}, error={error}",
                 device_crc=device_crc,
@@ -137,7 +138,10 @@ class SharedDxlServer:
                 return self._read_register(ident, address, size)
             except CorruptSyncRead as exc:
                 if attempt + 1 == READ_ATTEMPTS:
-                    raise RuntimeError(f"{exc}; exhausted {READ_ATTEMPTS} read attempts") from exc
+                    message = f"{exc}; exhausted {READ_ATTEMPTS} read attempts"
+                    if exc.device_crc:
+                        raise RuntimeError(message) from exc
+                    raise CorruptSyncRead(message) from exc
                 self._discard_corrupt_read()
 
     def write(self, ident, address, value, size):
@@ -161,7 +165,8 @@ class SharedDxlServer:
             self._last_sample is not None
             and time.monotonic() - self._sample_time < 0.02
         ):
-            return dict(self._last_sample, fault=self.fault, watchdog_held=self.watchdog_held)
+            return dict(self._last_sample, fault=self.fault, watchdog_held=self.watchdog_held,
+                        hold_feedback_pending=self.hold_feedback_pending)
         self._last_sample = None
         if not hasattr(self, "models"):
             models = {}
@@ -190,6 +195,7 @@ class SharedDxlServer:
                 self._last_sample = dict(
                     axes=axes, fault=self.fault, sync_read_retries=attempt,
                     watchdog_held=self.watchdog_held,
+                        hold_feedback_pending=self.hold_feedback_pending,
                     read_retry_reason=retry_reason,
                 )
                 self._sample_time = time.monotonic()
@@ -245,6 +251,14 @@ class SharedDxlServer:
         self.write_goals([self.read(ident, 132, 4) * 360 / 4096 for ident in (2, 3, 4)])
         self.enabled = False
 
+    def hold_after_command_loss(self):
+        self.enabled = False
+        try:
+            self.hold()
+        except CorruptSyncRead:
+            self.hold_feedback_pending = True
+            raise
+
     def dispatch(self, message):
         op = message["op"]
         if op == "sample":
@@ -256,10 +270,34 @@ class SharedDxlServer:
             raise RuntimeError("EE command owner conflict")
         self.owner = owner
         if op == "stop":
-            self.hold()
+            if self.hold_feedback_pending:
+                raise CorruptSyncRead("EE measured hold is pending fresh feedback")
+            self.hold_after_command_loss()
             return dict(held=True)
         if self.fault:
             raise RuntimeError(self.fault)
+        if op == "recover_hold":
+            if self.enabled:
+                raise RuntimeError("EE commands must stop before feedback recovery")
+            self._last_sample = None
+            axes = self.sample()["axes"]
+            ticks = []
+            for axis in axes:
+                ident = axis["id"]
+                tick = round(axis["degree"] * 4096 / 360)
+                if not 0 <= tick < 4096 or self.read(ident, 64, 1) != 1:
+                    raise RuntimeError(f"EE ID{ident} lost torque or position; initialize again")
+                ticks.append(tick)
+            self.write_goals([tick * 360 / 4096 for tick in ticks])
+            for axis, tick in zip(axes, ticks):
+                if abs(self.read(axis["id"], 116, 4) - tick) > 1:
+                    raise RuntimeError(f"EE ID{axis['id']} measured hold did not verify")
+            self.hold_feedback_pending = False
+            self.watchdog_held = True
+            self._last_sample = None
+            return dict(held=True)
+        if self.hold_feedback_pending:
+            raise CorruptSyncRead("EE measured hold is pending fresh feedback")
         if op == "enable":
             # Mode 5 provides a current cap for both fingers. Preserve current
             # position before enabling, and never enable q3 through this API.
@@ -386,8 +424,12 @@ class SharedDxlServer:
                 try:
                     with self.q3.io_lock:
                         if self.enabled and time.monotonic() - self.last_command > 0.6:
-                            self.hold()
+                            self.hold_after_command_loss()
                             self.watchdog_held = True
+                except CorruptSyncRead:
+                    # The next fresh sample can confirm a hold without enabling
+                    # torque or replaying a previous goal.
+                    pass
                 except Exception as exc:
                     self.fault = "EE watchdog hold failed: " + str(exc)
 

@@ -26,8 +26,10 @@ class GrabSupervisor(PatrolSupervisor):
         self.handover_wait_started = None
         self.handover_wait_expired = False
         self.grab_recovery_command = None
+        self.y_recovery_authorized = False
         self.ee_command_pub = self.create_publisher(String, "/ee_grab/command", 1)
         self.create_service(Trigger,"/patrol/grab_retry",self.retry_grab)
+        self.create_service(Trigger, "/patrol/recover_y", self.recover_y)
         self.create_subscription(String, "/grab/state", self.receive_grab, 1)
         self.create_subscription(String, "/grab/state", self.receive_grab_health, 1)
         self.create_subscription(String, "/ee_grab/state", self.receive_ee_health, 1)
@@ -132,6 +134,8 @@ class GrabSupervisor(PatrolSupervisor):
         return max(abs(translation), abs(yaw_motion)) + unresolved <= 1
 
     def transition(self, state, reason, mode=None, *, keep_request=False):
+        if state != "RECOVERING":
+            self.y_recovery_authorized = False
         if self.state in ("INITIALIZING", "RETURNING") and state != self.state:
             self.stop_ee_home()
         if self.grab_recovery_command is not None and state != "RECOVERING":
@@ -215,16 +219,17 @@ class GrabSupervisor(PatrolSupervisor):
             return True
         return False
 
-    def recover_grab(self, reason):
+    def recover_grab(self, reason, *, check_feedback=False):
         if not self.rc["enabled"]:
             self.fault(reason)
             return
         self.report("grab_interrupted", reason)
         self.begin_recovery(reason, "grab_return", "RETURNING", "RETURN")
+        if check_feedback and self.state == "RECOVERING":
+            self.recovery["check_feedback"] = True
 
     def fault(self, reason):
-        if (self.rc["enabled"] and self.state == "GRABBING"
-                and reason in ("straight_odom_stale", "straight_no_progress")):
+        if self.rc["enabled"] and self.state == "GRABBING" and reason == "straight_odom_stale":
             self.recover_grab(reason)
             return
         if (self.recovery is not None and self.recovery["kind"] == "grab_return"
@@ -239,6 +244,9 @@ class GrabSupervisor(PatrolSupervisor):
 
     def step_recovery(self, now):
         recovery = self.recovery
+        if recovery is not None and recovery["kind"] == "y_drive":
+            self.step_y_recovery(now, recovery)
+            return
         if recovery is None or recovery["kind"] != "grab_return":
             return super().step_recovery(now)
         self.cancel_navigation()
@@ -247,8 +255,47 @@ class GrabSupervisor(PatrolSupervisor):
             return
         self.step_grab_return(recovery)
 
+    def step_y_recovery(self, now, recovery):
+        self.cancel_navigation()
+        if not self.y_recovery_authorized:
+            return
+        if (not self.base_stopped() or not self.nav_idle() or not self.fresh(self.tracker)
+                or not self.ee_ready()):
+            self.fault("Y recovery interrupted: base stop, tracker or EE feedback lost")
+            return
+        if now - recovery["started"] >= self.cfg["mechanism"]["return_timeout_sec"] + 15.0:
+            self.fault("Y recovery timed out")
+            return
+        tracker = self.tracker[0]
+        if (self.expected_tracker("HOLD") and tracker.get("homed_y") and tracker.get("stopped")
+                and not tracker.get("motion_issue") and not tracker.get("fault")):
+            self.y_recovery_authorized = False
+            recovery.update(kind="grab_return", started=now, check_feedback=True,
+                            phase="waiting_for_measured_stop")
+            self.transition("RECOVERING", "Y origin verified; confirm hold and return to exploration",
+                            "HOLD")
+
+    def recover_y(self, request, response):
+        recovery = self.recovery
+        tracker = self.tracker[0] if self.fresh(self.tracker) else {}
+        response.success = bool(self.state == "RECOVERING" and recovery is not None
+                                and recovery["kind"] == "y_drive" and not self.y_recovery_authorized
+                                and self.expected_tracker("HOLD") and tracker.get("y_recovery_ready")
+                                and self.base_stopped() and self.nav_idle() and self.worker_ready(allow_fault=True)
+                                and self.ee_ready() and not self.ee_health[0].get("enabled"))
+        if response.success:
+            self.y_recovery_authorized = True
+            recovery.update(started=time.monotonic(), phase="probing_and_homing_y")
+            self.transition("RECOVERING", "operator authorized Y drive probe and homing", "HOLD")
+        response.message = ("accepted; watch /patrol/state" if response.success
+                            else "requires pending Y fault recovery, measured stop, and idle EE")
+        return response
+
     def step_grab_return(self, recovery):
+        if self.tracker is not None and self.tracker[0].get("motion_issue") == "dxl_feedback_interrupted":
+            recovery["check_feedback"] = True
         measured = (self.expected_tracker("HOLD") and self.tracker[0].get("stopped")
+                    and not self.tracker[0].get("recovering_dxl_feedback")
                     and self.valid_stamp(self.tracker[0].get("measurement_stamp"),
                                          self.pc["status_timeout_sec"]))
         base_stable = self.base_stopped()
@@ -263,14 +310,17 @@ class GrabSupervisor(PatrolSupervisor):
                 if latest["stamp"] - sample["stamp"] <= self.nc["stop_confirm_sec"]
             )
         if not (measured and base_stable and self.nav_idle()):
+            recovery.pop("feedback_still", None)
             if self.grab_recovery_command is not None:
                 self.recovery_required("measured stop lost during EE backoff")
             return
         # Wait for the worker to relinquish its old request before commanding EE.
         if not self.worker_ready(allow_fault=True) or not self.fresh(self.ee_health):
+            recovery.pop("feedback_still", None)
             return
         ee = self.ee_health[0]
         if not ee.get("measurement_valid"):
+            recovery.pop("feedback_still", None)
             return
         if ee.get("boot") != self.ee_prepared_boot:
             self.recovery_required("EE restarted during grab recovery")
@@ -286,14 +336,39 @@ class GrabSupervisor(PatrolSupervisor):
             recovery["phase"] = "unloading_ee"
             self.publish_ee_command(self.grab_recovery_command)
             return
+        if recovery.get("check_feedback") and not self.grab_feedback_stable(recovery, ee):
+            return
         if self.grab_recovery_command is not None and not (
                 ee.get("token") == self.grab_recovery_command["token"] and ee.get("done")):
             return
-        if self.straight and self.straight.fault_reason in ("straight_odom_stale", "straight_no_progress"):
+        if self.straight and self.straight.fault_reason == "straight_odom_stale":
             self.straight.clear_fault()
         self.remember_selected_target("failed")
+        if recovery.get("prepare_only"):
+            self.preparing_initialization = True
+            self.recovery = None
+            self.transition("INITIALIZING", "Y origin restored; return to startup preparation", "RETURN")
+            return
         self.transition("RETURNING", "grab recovery: home arm and stages, then reset EE and resume patrol",
                         "RETURN")
+
+    def grab_feedback_stable(self, recovery, ee):
+        stamp = ee.get("measurement_stamp")
+        degrees = ee.get("degrees")
+        if (ee.get("enabled") is not False or ee.get("recovering_telemetry") or not degrees
+                or not self.valid_stamp(stamp, self.pc["status_timeout_sec"])):
+            recovery.pop("feedback_still", None)
+            return False
+        previous = recovery.get("feedback_still")
+        if (previous is None or stamp < previous[1]
+                or max(abs(a - b) for a, b in zip(previous[3], degrees)) > 1.0):
+            recovery["feedback_still"] = (stamp, stamp, 1, tuple(degrees))
+            return False
+        started, last, count, reference = previous
+        if stamp > last:
+            count += 1
+            recovery["feedback_still"] = (started, stamp, count, reference)
+        return count >= self.rc["fresh_samples"] and stamp - started >= self.rc["stable_sec"]
 
     def auxiliary_start_ready(self):
         return self.grab_ready() and self.ee_health[0]["boot"] == self.ee_prepared_boot
@@ -331,6 +406,29 @@ class GrabSupervisor(PatrolSupervisor):
             pass
 
     def step(self, now):
+        if (self.rc["enabled"] and self.fresh(self.tracker)
+                and self.tracker[0].get("motion_issue") == "y_no_speed_pulses"
+                and not self.tracker[0].get("fault")
+                and self.state not in ("IDLE", "STOPPED", "FAULT", "RECOVERY_REQUIRED")
+                and (self.recovery is None or self.recovery["kind"] != "y_drive")):
+            prepare_only = (self.state in ("PREPARING_SEARCH", "READY_TO_START")
+                            or self.state == "INITIALIZING" and self.preparing_initialization)
+            if self.state != "RECOVERING":
+                self.begin_recovery("Y SPEED pulses missing; call /patrol/recover_y",
+                                    "y_drive", "RETURNING", "RETURN")
+            elif self.recovery is not None:
+                self.recovery.update(kind="y_drive", reason="Y SPEED pulses missing")
+            if self.recovery is not None and self.recovery["kind"] == "y_drive":
+                self.recovery.update(phase="waiting_for_y_recovery_request", prepare_only=prepare_only)
+        elif (self.rc["enabled"] and self.fresh(self.tracker)
+              and self.tracker[0].get("motion_issue") == "dxl_feedback_interrupted"
+              and not self.tracker[0].get("fault")
+              and self.state not in ("IDLE", "STOPPED", "FAULT", "RECOVERING", "RECOVERY_REQUIRED")):
+            prepare_only = (self.state in ("PREPARING_SEARCH", "READY_TO_START")
+                            or self.state == "INITIALIZING" and self.preparing_initialization)
+            self.recover_grab("Q3 feedback interrupted", check_feedback=True)
+            if self.recovery is not None:
+                self.recovery["prepare_only"] = prepare_only
         if self.state == "IDLE" and (self.pending_start or self.pending_prepare) and not self.worker_ready():
             return
         if self.state != "GRABBING":
@@ -394,7 +492,7 @@ class GrabSupervisor(PatrolSupervisor):
             self.fault("grab_tracker_unavailable")
             return
         if not self.fresh(self.tracker):
-            self.recover_grab("grab tracker feedback delayed")
+            self.recover_grab("grab tracker feedback delayed", check_feedback=True)
             return
         if self.tracker[0].get("expired_mission_request") == [self.session, self.cycle, self.request_id]:
             self.recover_grab("mission_command_lease_expired")
@@ -404,6 +502,9 @@ class GrabSupervisor(PatrolSupervisor):
                 self.recover_grab("grab process did not acknowledge")
             return
         d, received = self.grab_result
+        if self.ee_health is not None and self.ee_health[0].get("hold_feedback_pending"):
+            self.recover_grab("EE feedback interrupted during harvest", check_feedback=True)
+            return
         if now - received > self.pc["status_timeout_sec"]:
             self.recover_grab("grab heartbeat lost")
         elif d.get("phase") in ("BLOCKED", "RESULT_UNKNOWN", "FAULT"):

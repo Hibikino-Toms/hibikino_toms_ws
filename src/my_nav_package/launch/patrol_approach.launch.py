@@ -7,12 +7,14 @@ import math
 from pathlib import Path
 import yaml
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, LogInfo
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from my_nav_package.localization import require_localization_backend
 
 
 def build(context):
@@ -38,19 +40,24 @@ def build(context):
     if cfg.get('config_schema')!='patrol_approach/v1' or robot.get('config_schema')!='vision_xy_tracking/v1':
         raise ValueError('unsupported mission or unified tracking schema')
     from harvest_task_pkg.patrol_settings import validate
-    from harvest_task_pkg.straight_patrol import motion_settings
+    from harvest_task_pkg.straight_patrol import resolve_motion_settings
     validate(cfg)
     backend=value('backend')
     mode=value('mode')
     if backend not in ('sim','can_mixed','dynamixel') or mode not in ('stationary','navigation'):
         raise ValueError('invalid backend or mode')
     straight=boolean('straight_patrol')
+    use_imu_fusion=boolean('use_imu_fusion')
     straight_parameters={}
     if straight:
         if mode!='navigation' or boolean('start_navigation') or boolean('auto_start'):
             raise ValueError('Straight patrol requires navigation mode, start_navigation:=false and auto_start:=false')
-        distance,speed=motion_settings(value('straight_distance_m'),value('straight_speed_m_s'))
-        straight_parameters=dict(straight_patrol=True,straight_distance_m=distance,straight_speed_m_s=speed)
+        distance,speed,_,_,direction=resolve_motion_settings(
+            cfg, distance_override=value('straight_distance_m'),
+            speed_override=value('straight_speed_m_s'),
+            direction_override=value('straight_start_direction'))
+        straight_parameters=dict(straight_patrol=True,straight_distance_m=distance,
+            straight_speed_m_s=speed,straight_start_direction=direction)
     synthetic=boolean('synthetic_camera')
     grab=boolean('grab_enabled')
     hook=boolean('hook_observation_enabled')
@@ -74,12 +81,21 @@ def build(context):
         if boolean('start_lidar'):
             required += [nav_share/'launch/patrol_lidar.launch.py',Path(value('lidar_config'))]
         if boolean('start_navigation'):
+            require_localization_backend(value('localization'))
             required += [nav_share/'launch/navigation.launch.py',Path(value('map')),Path(value('nav_params'))]
+            if use_imu_fusion:
+                required.append(Path(value('imu_fusion_config')))
         if boolean('start_rviz'):
             required.append(Path(value('rviz_config')))
         for path in required:
             if not path.is_file():
                 raise FileNotFoundError(f'Patrol startup asset missing: {path}. Build my_nav_package and source install/setup.bash.')
+        if use_imu_fusion and boolean('start_navigation'):
+            try:
+                get_package_share_directory('robot_localization')
+            except PackageNotFoundError as exc:
+                raise RuntimeError(
+                    'IMU fusion requires ros-humble-robot-localization; install it and source ROS.') from exc
     yaw=sum(cfg['mechanism']['exploration_joints_deg'])
     if abs(math.remainder(yaw-robot['target']['goal_yaw_deg'],360))>1e-3:
         raise ValueError('exploration joint sum and target.goal_yaw_deg must match; camera_reference_yaw is separate')
@@ -137,9 +153,13 @@ def build(context):
         if boolean('start_crawler'):
             # Instantiate transport only: existing crawler_control.launch.py
             # also starts a keyboard directly on cmd_vel_cr, bypassing the gate.
-            actions += [Node(package='cart_controller_pkg',executable='twist_to_crawler_converter',
-                output='screen',remappings=[('/cmd_vel','/cmd_vel_cr')]),
-                Node(package='crawler_robot_pkg',executable='crawler_controller_serial',output='screen')]
+            actions.append(Node(package='cart_controller_pkg',executable='twist_to_crawler_converter',
+                output='screen',remappings=[('/cmd_vel','/cmd_vel_cr')]))
+            crawler_parameters = ([dict(odom_topic='/wheel/odom', publish_odom_tf=False,
+                odom_linear_velocity_variance=0.0016, odom_angular_velocity_variance=0.04)]
+                if use_imu_fusion else [])
+            actions.append(Node(package='crawler_robot_pkg',executable='crawler_controller_serial',
+                output='screen',parameters=crawler_parameters))
         if boolean('start_lidar'):
             actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
                 Path(get_package_share_directory('my_nav_package'))/'launch/patrol_lidar.launch.py')),
@@ -147,7 +167,10 @@ def build(context):
         if boolean('start_navigation'):
             actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
                 Path(get_package_share_directory('my_nav_package'))/'launch/navigation.launch.py')),
-                launch_arguments={'map':value('map'),'params_file':value('nav_params')}.items()))
+                launch_arguments={'map':value('map'),'params_file':value('nav_params'),
+                    'localization':value('localization'),
+                    'use_imu_fusion':value('use_imu_fusion'),
+                    'imu_fusion_config':value('imu_fusion_config')}.items()))
         if boolean('start_rviz'):
             actions.append(Node(package='rviz2',executable='rviz2',name='patrol_rviz',output='screen',
                 arguments=['-d',value('rviz_config'),'-f','odom' if straight else value('rviz_fixed_frame')],
@@ -155,7 +178,7 @@ def build(context):
             if not straight:
                 actions.append(LogInfo(msg='RViz map uses Transient Local QoS (late join supported). '
                     'Set the real map pose with 2D Pose Estimate before s. '
-                    'PointCloud2 needs AMCL map->odom; 2D Goal Pose registers /rviz_goal_pose only.'))
+                    'PointCloud2 needs the map->odom transform; 2D Goal Pose registers /rviz_goal_pose only.'))
     return actions
 
 
@@ -175,8 +198,10 @@ def generate_launch_description():
         start_rviz='true',rviz_config=str(nav/'rviz/patrol_approach.rviz'),rviz_fixed_frame='map',
         lidar_config=str(Path(get_package_share_directory('livox_ros_driver2'))/'config/MID360_config.json'),
         start_lidar='true',start_navigation='true',map=str(nav/'maps/maps.yaml'),
+        localization='emcl2',
+        use_imu_fusion='false',imu_fusion_config=str(nav/'config/imu_fusion.yaml'),
         straight_patrol='false',straight_distance_m=str(DEFAULT_DISTANCE_M),
-        straight_speed_m_s=str(DEFAULT_SPEED_M_S),
+        straight_speed_m_s=str(DEFAULT_SPEED_M_S),straight_start_direction='',
         nav_params=str(nav/'config/nav2_params.yaml'))
     return LaunchDescription([*[DeclareLaunchArgument(k,default_value=v) for k,v in defaults.items()],
                               OpaqueFunction(function=build)])

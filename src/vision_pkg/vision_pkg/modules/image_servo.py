@@ -121,6 +121,9 @@ class ImageServo:
         if not isinstance(far, dict) or not isinstance(far.get('enabled', False), bool):
             raise ValueError('image_approach must be a mapping with a boolean enabled')
         self.image_approach_enabled = far.get('enabled', False)
+        self.keep_depth_on_lock_gap = far.get('keep_depth_on_lock_gap', False)
+        if not isinstance(self.keep_depth_on_lock_gap, bool):
+            raise ValueError('image_approach.keep_depth_on_lock_gap must be boolean')
         self.far_cfg = dict(forward_speed_m_s=.04, lateral_gain_m_s_per_rad=.25,
                             forward_gate_ratio=.25, max_speed_m_s=.06,
                             max_acceleration_m_s2=.15, goal_horizon_sec=.25,
@@ -129,7 +132,7 @@ class ImageServo:
                             depth_confirm_frames=3, depth_confirm_spread_m=.015,
                             depth_switch_hysteresis_m=.03,
                             depth_control_max_speed_m_s=.04)
-        self.far_cfg.update(far)
+        self.far_cfg.update({key: value for key, value in far.items() if key != 'keep_depth_on_lock_gap'})
         for key in self.far_cfg:
             if key == 'enabled':
                 continue
@@ -298,7 +301,7 @@ class ImageServo:
             if self.close_last_stamp is not None and stamp-self.close_last_stamp > self.depth_confirm_window_sec:
                 self.close_depths.clear()
             confirmable = valid_depth and depth <= f['depth_switch_max_m']+f['depth_switch_hysteresis_m']
-            if confirmable and (self.close_last_stamp is None or stamp > self.close_last_stamp):
+            if confirmable and (not self.close_depths or stamp > self.close_depths[-1][0]):
                 self.close_depths.append((float(stamp), float(depth)))
                 self.close_last_stamp = stamp
             while self.close_depths and stamp-self.close_depths[0][0] > self.depth_confirm_window_sec:
@@ -386,9 +389,10 @@ class ImageServo:
                 self.cfg['min_depth_m'] <= depth <= self.far_cfg['depth_switch_max_m']):
             self.close_depth_seen = True
 
-    def reject_approach_observation(self):
-        """A lost/rejected image breaks depth confirmation, not the travel budget."""
-        self.close_depths.clear()
+    def reject_approach_observation(self, *, preserve_depth=False):
+        """Invalidate this frame, optionally retaining expiring evidence for the same lock."""
+        if not preserve_depth:
+            self.close_depths.clear()
         self.close_last_stamp = None
         if self.close_depth_seen:
             self.depth_control_ready = False

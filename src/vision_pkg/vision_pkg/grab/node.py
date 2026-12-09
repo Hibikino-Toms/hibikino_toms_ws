@@ -181,6 +181,7 @@ class GrabHarvest(Node):
         self.entry_z_verified = False
         self.entry_z_before_grasp_correction = None
         self.entry_recovery_closing = False
+        self.entry_grasp_confirmed = False
         self.entry_staging = None
         self.entry_legs = []
         self.reset_entry_visibility()
@@ -265,7 +266,8 @@ class GrabHarvest(Node):
                 result_age_ms=(self.get_clock().now().nanoseconds / 1e9
                                - observed["capture_stamp"]) * 1000.0,
             )
-        if (diagnostics["checks"] or "fruit_selection" in diagnostics or "view_selection" in diagnostics
+        if (diagnostics["checks"] or "depth_filter_retry" in diagnostics.get("entry_association", {})
+                or "fruit_selection" in diagnostics or "view_selection" in diagnostics
                 or "deferred_fruit_matches" in diagnostics):
             self.get_logger().info(
                 "SWEEP_DIAG=" + json.dumps(
@@ -1593,8 +1595,8 @@ class GrabHarvest(Node):
         self.selected_world, self.fruit_reference = reference["centre_world"], reference
         self.entry_recovery_closing = max_forward_error is not None
         self.entry_using_saved_route = True
-        self.get_logger().info("Fruit within measured closing geometry after replan brake; check grasp clearance")
-        self.finish_entry()
+        self.get_logger().info("Fruit within measured closing geometry after replan brake")
+        self.finish_entry(grasp_confirmed=True)
         return True
 
     def accept_stopped_entry_grasp(self, result, origin, tracker):
@@ -1625,8 +1627,8 @@ class GrabHarvest(Node):
                 max_forward_error_m=self.cfg.get("entry_grasp_max_forward_error_m")):
             return False
         self.entry_recovery_closing = True
-        self.get_logger().info("Fruit confirmed in measured grasp range at XY stop; check closing clearance")
-        self.finish_entry()
+        self.get_logger().info("Fruit confirmed in measured grasp range at XY stop")
+        self.finish_entry(grasp_confirmed=True)
         return True
 
     def accept_staged_entry(self, result, origin, tracker, now):
@@ -1665,6 +1667,7 @@ class GrabHarvest(Node):
         if result["fruit_reference"].get("unmasked_surface"):
             self.entry_using_saved_route = True
             self.entry_recovery_closing = True
+            self.entry_final_adjustment = True
             self.get_logger().info("Short final adjustment certified using the locked red RGB-D surface")
         self.get_logger().info(self.reason)
         return True
@@ -1702,6 +1705,7 @@ class GrabHarvest(Node):
         self.entry_candidate = None
         self.entry_route_blocked = False
         self.entry_using_saved_route = False
+        self.entry_final_adjustment = False
 
     def parallel_entry_opening(self, result):
         if (result["opening_error"] is not None
@@ -1838,13 +1842,14 @@ class GrabHarvest(Node):
                 self.arm_move(dict(joints=self.entry_start["joints"], z_m=self.entry_start["z_m"]),
                               purpose="entry_retrace")
 
-    def finish_entry(self):
+    def finish_entry(self, *, grasp_confirmed=False):
         if not self.entry_z_verified or not self.arm_done() or not self.ee_done():
             raise ValueError("grasp requires a completed entry and measured stop")
         if self.truss_arrival_pose is None:
             raise ValueError("stopped truss-arrival pose unavailable")
         self.entry_pending = False
         self.clear_entry_preview()
+        self.entry_grasp_confirmed = grasp_confirmed
         tracker = self.control["tracker"]
         self.pull_start_pose = self.solver.forward_kinematics(tracker["joints"])
         self.pull_start_y = tracker["y_m"]
@@ -1863,6 +1868,20 @@ class GrabHarvest(Node):
         )
         self.sweep_token = self.session_token
         self.change("RETREAT_PRECHECK", "check 50 mm reverse pull and return to truss arrival before closing")
+
+    def start_grasp(self, *, confirmed=False):
+        self.ee_move("grasp", [self.plan["degrees"][0], *self.cfg["grasp_close_degrees"]])
+        self.change("GRASPING", "target in measured grasp range; close fingers"
+                    if confirmed else "individual finger contact")
+
+    def grasp_after_retreat_precheck(self, stamp):
+        if self.entry_grasp_confirmed:
+            self.start_grasp(confirmed=True)
+        elif self.entry_final_adjustment:
+            self.get_logger().info("Final entry adjustment completed; closing on the checked path without another image check")
+            self.start_grasp()
+        else:
+            self.wait_for_grasp_clearance(stamp)
 
     def wait_for_grasp_clearance(self, stamp, *, retry=False):
         self.grasp_clearance_after = stamp
@@ -1887,10 +1906,7 @@ class GrabHarvest(Node):
                         self.fruit_reference = reference
                         self.selected_world = reference["centre_world"]
                         self.selected = reference["detection_index"]
-                    self.ee_move(
-                        "grasp", [self.plan["degrees"][0], *self.cfg["grasp_close_degrees"]],
-                    )
-                    self.change("GRASPING", "individual finger contact")
+                    self.start_grasp(confirmed=result.get("grasp_confirmed", False))
                     return
                 obstacle = result["stem"]["obstacle"]["class_name"]
                 reason = "neighbour_in_grasp" if obstacle == "tomato" else "stem_in_grasp"
@@ -2218,7 +2234,8 @@ class GrabHarvest(Node):
                     self.change("SETTLE", "capture stopped new view")
                 elif (self.phase == "RETREAT_PRECHECK" and self.sweep_job.done()
                       and self.arm_done() and self.ee_done()
-                      and (self.entry_using_saved_route or self.recent_target_visible(self.selected_world, now)
+                      and (self.entry_grasp_confirmed or self.entry_using_saved_route
+                           or self.recent_target_visible(self.selected_world, now)
                            or ((self.fruit_reference or {}).get("partial_surface")
                                and self.entry_last_seen_at is not None
                                and now - self.entry_last_seen_at <= self.cfg["entry_sweep_max_age_sec"]))):
@@ -2254,7 +2271,7 @@ class GrabHarvest(Node):
                     self._async_job_kind = None
                     self._async_job_started = None
                     self.sweep_job = None
-                    self.wait_for_grasp_clearance(stamp)
+                    self.grasp_after_retreat_precheck(stamp)
                 elif self.phase == "GRASP_CLEARANCE" and self.arm_done() and self.ee_done():
                     self.advance_grasp_clearance(now)
                 elif self.phase == "GRASPING" and self.ee_done():

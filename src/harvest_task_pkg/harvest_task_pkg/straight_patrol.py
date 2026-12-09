@@ -5,6 +5,7 @@ import math
 
 DEFAULT_DISTANCE_M = 5.0
 DEFAULT_SPEED_M_S = 0.158  # PWM 18; approximately 0.069 m/s on the calibration surface.
+DEFAULT_START_DIRECTION = 1
 DEFAULT_MIN_FORWARD_COMMAND_M_S = 0.132  # PWM 15; above the observed breakaway threshold.
 DEFAULT_MIN_REVERSE_COMMAND_M_S = 0.132  # PWM 15 magnitude; provisional reverse floor.
 MAX_SPEED_M_S = 0.217  # Command at the crawler converter's PWM limit.
@@ -26,7 +27,15 @@ def command_floor(value, parameter):
     return speed
 
 
-def resolve_motion_settings(patrol, *, distance_override="", speed_override=""):
+def parse_start_direction(value):
+    if isinstance(value, str) and value.strip() in ("-1", "1", "+1"):
+        return int(value)
+    if type(value) is int and value in (-1, 1):
+        return value
+    raise ValueError("straight_start_direction must be 1 (forward first) or -1 (reverse first)")
+
+
+def resolve_motion_settings(patrol, *, distance_override="", speed_override="", direction_override=""):
     navigation = patrol.get("navigation") if isinstance(patrol, dict) else None
     if not isinstance(navigation, dict):
         raise ValueError("patrol.navigation must be a mapping")
@@ -41,36 +50,39 @@ def resolve_motion_settings(patrol, *, distance_override="", speed_override=""):
         "min_forward_command_m_s", DEFAULT_MIN_FORWARD_COMMAND_M_S)), "min_forward_command_m_s")
     reverse_min = command_floor(str(settings.get(
         "min_reverse_command_m_s", DEFAULT_MIN_REVERSE_COMMAND_M_S)), "min_reverse_command_m_s")
-    return distance, speed, forward_min, reverse_min
+    direction = parse_start_direction(
+        direction_override if direction_override != "" else
+        settings.get("start_direction", DEFAULT_START_DIRECTION))
+    return distance, speed, forward_min, reverse_min, direction
 
 
 class StraightPatrol:
     IMU_TIMEOUT_SEC = 0.25
     IMU_BIAS_WINDOW_SEC = 0.5
-    PROGRESS_TIMEOUT_SEC = 2.0
 
-    def __init__(self, distance_m, speed_m_s, *, odom_timeout=0.5,
+    def __init__(self, distance_m, speed_m_s, *, start_direction=DEFAULT_START_DIRECTION,
+                 odom_timeout=0.5,
                  stop_confirm=0.5, stop_timeout=12.0,
                  min_forward_command_m_s=DEFAULT_MIN_FORWARD_COMMAND_M_S,
                  min_reverse_command_m_s=DEFAULT_MIN_REVERSE_COMMAND_M_S):
         self.distance, self.speed = motion_settings(distance_m, speed_m_s)
+        self.start_direction = parse_start_direction(start_direction)
         self.min_forward_command = command_floor(min_forward_command_m_s, "min_forward_command_m_s")
         self.min_reverse_command = command_floor(min_reverse_command_m_s, "min_reverse_command_m_s")
         self.odom_timeout = odom_timeout
         self.stop_confirm = stop_confirm
         self.stop_timeout = stop_timeout
         self.tolerance = min(0.02, self.distance * 0.05)
-        self.progress_step = min(0.01, self.tolerance / 2, self.speed * 0.2)
         self.origin = None
         self.pose = None
         self.odom_at = None
         self.still_since = None
-        self.forward = True
+        self.forward = self.start_direction > 0
         self.position = 0.0
         self.heading = 0.0
         self.heading_source = "odom"
         self.fault_reason = None
-        self.checkpoint = None
+        self.driving = False
         self.braking_since = None
 
         self.imu_at = None
@@ -93,7 +105,7 @@ class StraightPatrol:
         previous = self.pose
         if not self.odom_fresh(now):
             self.still_since = None
-            if self.checkpoint is not None or self.braking_since is not None:
+            if self.driving or self.braking_since is not None:
                 self.fault_reason = self.fault_reason or "straight_odom_stale"
         self.pose, self.odom_at = pose, now
         if not stopped:
@@ -149,7 +161,7 @@ class StraightPatrol:
                 self.bias_samples.clear()
 
     def pause(self):
-        self.checkpoint = None
+        self.driving = False
         self.braking_since = None
 
     def clear_fault(self):
@@ -166,9 +178,10 @@ class StraightPatrol:
             return 0.0, 0.0
 
         sign = 1 if self.forward else -1
-        remaining = self.distance - self.position if self.forward else self.position
+        target = self.start_direction * self.distance if sign == self.start_direction else 0.0
+        remaining = sign * (target - self.position)
         if self.braking_since is not None or remaining <= self.tolerance:
-            self.checkpoint = None
+            self.driving = False
             if self.braking_since is None:
                 self.braking_since = now
             if self.stopped(now):
@@ -179,16 +192,10 @@ class StraightPatrol:
                 self.fault_reason = "straight_stop_timeout"
             return 0.0, 0.0
 
-        progress = sign * self.position
-        if self.checkpoint is None or progress - self.checkpoint[0] >= self.progress_step:
-            self.checkpoint = progress, now
-        elif now - self.checkpoint[1] >= self.PROGRESS_TIMEOUT_SEC:
-            self.fault_reason = "straight_no_progress"
-            return 0.0, 0.0
-
         # Keep the command above the crawler's dead zone as it slows on each leg.
         floor = self.min_forward_command if self.forward else self.min_reverse_command
         speed = min(self.speed, max(floor, remaining * 0.8))
         max_yaw_rate = min(0.2, speed / 0.2)
         yaw_rate = max(-max_yaw_rate, min(max_yaw_rate, -1.5 * self.heading))
+        self.driving = True
         return sign * speed, yaw_rate

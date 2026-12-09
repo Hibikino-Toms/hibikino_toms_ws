@@ -1,3 +1,18 @@
+# Livoxの3D点群から自己位置推定とNav2が使う /scan を作る
+pointcloud_to_laserscan:
+  ros__parameters:
+    target_frame: livox_frame
+    transform_tolerance: 0.01  # 点群変換時のTF許容時間 (秒)
+    min_height: 0.0  # LiDAR座標系での高さ下限 (m)
+    max_height: 1.5  # LiDAR座標系での高さ上限 (m)
+    range_min: 0.45  # 水平距離の下限 (m)
+    range_max: 20.0  # 水平距離の上限 (m)
+    angle_min: -3.1415  # スキャン開始角 (rad)
+    angle_max: 3.1415  # スキャン終了角 (rad)
+    angle_increment: 0.017453292519943295  # 1度ごとの測距 (rad)
+    use_inf: true
+
+# /scan と保存地図を照合するAMCL
 amcl:
   ros__parameters:
     use_sim_time: False
@@ -14,11 +29,11 @@ amcl:
     do_beamskip: false
     global_frame_id: "map"
     lambda_short: 0.1
-    laser_likelihood_max_dist: 2.0
-    laser_max_range: 100.0
-    laser_min_range: -1.0
+    laser_likelihood_max_dist: 2.0  # 照合時の最寄り障害物までの評価距離の上限 (m)
+    laser_max_range: -1.0  # 照合距離の上限 (m)。現在の /scan では最大20 m。-1で /scan に従う
+    laser_min_range: -1.0  # 照合距離の下限 (m)。-1で /scan に従う
     laser_model_type: "likelihood_field"
-    max_beams: 60
+    max_beams: 60  # 照合に使うビームの間引きの目安
     max_particles: 2000
     min_particles: 500
     odom_frame_id: "odom"
@@ -32,8 +47,8 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 0.1
-    update_min_a: 0.2
-    update_min_d: 0.25
+    update_min_a: 0.2  # スキャン照合を更新する旋回量 (rad)
+    update_min_d: 0.1  # スキャン照合を更新する並進量 (m)
     z_hit: 0.5
     z_max: 0.05
     z_rand: 0.5
@@ -42,6 +57,26 @@ amcl:
     qos_overrides:
       /scan:
         reliability: "best_effort"
+
+# localization:=emcl2 で使用。入力距離は上の /scan の範囲に従う。
+emcl2:
+  ros__parameters:
+    use_sim_time: false
+    global_frame_id: map
+    odom_frame_id: odom
+    base_frame_id: base_link
+    footprint_frame_id: base_footprint
+    odom_freq: 20
+    transform_tolerance: 0.2
+    num_particles: 500
+    scan_increment: 1  # ビームの間引き間隔。1は間引きなし
+    laser_likelihood_max_dist: 0.2  # 地図上の障害物までの照合距離 (m)
+    alpha_threshold: 0.5  # 壁を貫通しない候補の割合がこの値を下回ると膨張リセット
+    expansion_radius_position: 0.1  # 膨張リセット時に候補を広げる距離 (m)
+    expansion_radius_orientation: 0.2  # 膨張リセット時に候補を広げる角度 (rad)
+    extraction_rate: 0.1
+    range_threshold: 0.3
+    sensor_reset: false
 
 bt_navigator:
   ros__parameters:
@@ -146,14 +181,14 @@ controller_server:
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
       debug_trajectory_details: True
-      min_vel_x: -0.15 #0.0
+      min_vel_x: -0.2 #0.0
       min_vel_y: 0.0
-      max_vel_x: 0.15 #0.26
+      max_vel_x: 0.2 #0.26
       max_vel_y: 0.0
-      max_vel_theta: 3.0
-      min_speed_xy: 0.13
+      max_vel_theta: 1.0  # velocity_smootherの旋回上限と合わせる (rad/s)
+      min_speed_xy: 0.17 #13
       max_speed_xy: 0.26
-      min_speed_theta: 0.2
+      min_speed_theta: 0.4 #0.2
       # Add high threshold velocity for turtlebot 3 issue.
       # https://github.com/ROBOTIS-GIT/turtlebot3_simulations/issues/75
       acc_lim_x: 1.5 #2,5
@@ -183,7 +218,7 @@ controller_server:
       GoalDist.scale: 24.0
       RotateToGoal.scale: 32.0
       RotateToGoal.slowing_factor: 5.0
-      RotateToGoal.lookahead_time: -1.0
+      RotateToGoal.lookahead_time: 0.5  # ゴールの向き合わせは0.5秒先の姿勢で評価
 
 local_costmap:
   local_costmap:
@@ -204,7 +239,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.25
+        inflation_radius: 0.5
       voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
         enabled: True
@@ -267,7 +302,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.25
+        inflation_radius: 0.5
       always_send_full_costmap: True
 
 map_server:

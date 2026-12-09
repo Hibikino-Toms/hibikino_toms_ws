@@ -14,9 +14,6 @@ from std_msgs.msg import String
 from .transport import CorruptSyncRead, request, validate_angle_range
 
 
-SYNC_READ_RECOVERY_SEC = 0.35
-
-
 class Gripper(Node):
     def __init__(self):
         super().__init__("ee_grab")
@@ -32,6 +29,7 @@ class Gripper(Node):
         self.cfg.setdefault("grasp_close_speed_deg_s", self.cfg["speed_deg_s"])
         self.cfg.setdefault("grasp_contact_speed_deg_s", self.cfg["grasp_close_speed_deg_s"])
         self.cfg.setdefault("maximum_following_error_deg", 10.0)
+        self.cfg.setdefault("feedback_fault_timeout_sec", 5.0)
         self.cfg.setdefault("stall_backoff_deg", 0.0)
         self.cfg.setdefault("stall_backoff_speed_deg_s", min(5.0, self.cfg["speed_deg_s"]))
         self.cfg.setdefault("stall_release_current_ma", self.cfg["contact_current_ma"] / 2)
@@ -52,6 +50,7 @@ class Gripper(Node):
             "move_timeout_sec",
             "arrival_deg",
             "maximum_following_error_deg",
+            "feedback_fault_timeout_sec",
             "stable_sec",
             "grasp_stable_sec",
             "speed_deg_s",
@@ -115,6 +114,7 @@ class Gripper(Node):
         self.last_stop_stamp = self.boot_time
         self.enabled = False
         self.transport_may_be_enabled = False
+        self.hold_feedback_pending = False
         self.fault = None
         self.stall_direction = None
         self.stall_backoff_target = None
@@ -159,7 +159,10 @@ class Gripper(Node):
             try:
                 request(self.cfg["socket"], "stop", owner=self.owner)
                 self.transport_may_be_enabled = False
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, CorruptSyncRead) as exc:
+                self.hold_feedback_pending = True
+                self.get_logger().warning(f"EE stop awaiting fresh feedback: {exc}")
+            except (ValueError, RuntimeError) as exc:
                 self.fault = "stop communication failed: " + str(exc)
                 self.stall_direction = None
         if self.stall_backoff_target is not None:
@@ -170,7 +173,6 @@ class Gripper(Node):
         self.velocity[:] = 0
         self.command = None
         self.reset_finger_hold()
-        self.sync_read_lost_at = None
         self.reason = reason
 
     def valid_goal(self, goal):
@@ -196,6 +198,8 @@ class Gripper(Node):
                 self.stop("explicit_stop")
                 return
             if d.get("ee_boot") != self.owner:
+                return
+            if self.hold_feedback_pending:
                 return
             if d["op"] == "recover_stall":
                 if (self.stall_direction is not None and isinstance(d.get("token"), str)
@@ -331,6 +335,26 @@ class Gripper(Node):
                         or np.any((self.position < 0) | (self.position >= 360))
                         or self.current.shape != (3,) or not np.isfinite(self.current).all()):
                     raise RuntimeError("invalid EE position/current sample")
+                if self.hold_feedback_pending or sample.get("hold_feedback_pending"):
+                    self.hold_feedback_pending = True
+                    if self.fault:
+                        raise RuntimeError(self.fault)
+                    if np.any(abs(self.current) > self.cfg["maximum_current_ma"]):
+                        raise RuntimeError("EE overcurrent while recovering measured hold")
+                    self.stop("EE communication interrupted; waiting for measured hold")
+                    if self.fault:
+                        raise RuntimeError(self.fault)
+                    try:
+                        held = request(self.cfg["socket"], "recover_hold", owner=self.owner)
+                    except OSError as exc:
+                        raise CorruptSyncRead(str(exc)) from exc
+                    if held.get("held") is not True:
+                        raise RuntimeError("EE measured hold did not acknowledge")
+                    self.transport_may_be_enabled = False
+                    self.hold_feedback_pending = False
+                    self.requires_reenable = True
+                    self.reason = "EE feedback recovered; measured position held"
+                    self.get_logger().info(self.reason)
                 if sample.get("watchdog_held") and self.enabled:
                     self.stop("EE transport watchdog held measured angles")
                     self.requires_reenable = True
@@ -558,16 +582,15 @@ class Gripper(Node):
             self.contact_since = [None] * 3
             self.slip_since = [None] * 3
             self.reason = "waiting for fresh EE position/current after corrupt sync read"
-            if not (self.enabled or self.transport_may_be_enabled or self.command is not None):
+            if not (self.enabled or self.transport_may_be_enabled or self.command is not None
+                    or self.hold_feedback_pending):
                 # Arm activation creates the socket. Before any enable request
                 # there is no EE command to cancel and the driver can wait.
                 self.reason = "waiting_for_ee_feedback_before_enable"
-            elif time.monotonic() - self.sync_read_lost_at >= SYNC_READ_RECOVERY_SEC:
-                if self.stall_backoff_target is not None:
-                    self.handle_fault(exc)
-                else:
-                    self.stop("EE telemetry interrupted; held pending fresh feedback")
-                    self.requires_reenable = True
+            elif time.monotonic() - self.sync_read_lost_at >= self.cfg["feedback_fault_timeout_sec"]:
+                self.hold_feedback_pending = True
+                self.handle_fault(RuntimeError(f"EE feedback did not recover: {exc}"))
+                self.requires_reenable = True
         except (OSError, ValueError, RuntimeError) as exc:
             self.handle_fault(exc)
         self.pub.publish(
@@ -582,7 +605,9 @@ class Gripper(Node):
                         fault=self.fault,
                         stall_recovery_available=self.stall_direction is not None,
                         requires_reenable=self.requires_reenable,
-                        recovering_telemetry=self.sync_read_lost_at is not None and self.fault is None,
+                        recovering_telemetry=(self.sync_read_lost_at is not None or self.hold_feedback_pending)
+                        and self.fault is None,
+                        hold_feedback_pending=self.hold_feedback_pending,
                         measurement_valid=self.measured_valid,
                         measurement_stamp=self.measurement_stamp,
                         degrees=self.position.tolist() if self.measured_valid else None,
@@ -639,9 +664,10 @@ class Gripper(Node):
         self.reason = str(exc)
         if self.reason not in ("gripper stalled", "gripper roll stalled"):
             self.stall_direction = None
-        if self.enabled or self.command is not None:
+        if self.enabled or self.command is not None or self.hold_feedback_pending:
             self.fault = str(exc)
             self.stop(self.fault)
+            self.hold_feedback_pending = False
 
 
 def main(args=None):

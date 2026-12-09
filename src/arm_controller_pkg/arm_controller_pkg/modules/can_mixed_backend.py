@@ -6,6 +6,10 @@ import threading
 import time
 
 
+class DynamixelFeedbackLost(RuntimeError):
+    """Q3 did not return valid telemetry after bounded retries."""
+
+
 class _RmdSerialBridge:
     """Line protocol client for ``module/arduino_rmd_arm_bridge``."""
 
@@ -136,6 +140,13 @@ class _RmdSerialBridge:
         self._heartbeat = threading.Thread(target=self._heartbeat_loop,
                                            name="rmd-bridge-heartbeat", daemon=True)
         self._heartbeat.start()
+
+    def pause_heartbeat(self):
+        if hasattr(self, "_heartbeat_stop"):
+            self._heartbeat_stop.set()
+            self._heartbeat.join(timeout=0.7)
+            if self._heartbeat.is_alive():
+                raise RuntimeError("RMD heartbeat did not stop")
 
     def _heartbeat_loop(self):
         while not self._heartbeat_stop.wait(self._heartbeat_period):
@@ -269,10 +280,14 @@ class _DynamixelQ3:
             value, result, error = read(self.port, self.motor_id, address)
             if result == self._comm_success and not error:
                 return value
-            if result == -3002 and not error and attempt < 2:
-                self.port.clearPort()
-                time.sleep(0.003)
-                continue
+            if result in (-3001, -3002) and not error:
+                if attempt < 2:
+                    self.port.clearPort()
+                    time.sleep(0.003)
+                    continue
+                raise DynamixelFeedbackLost(
+                    f"DXL q3 read address {address} failed: communication={result}, error={error}"
+                )
             self._check(result, error, f"read address {address}")
         raise RuntimeError(f"DXL q3 read address {address} failed after retries")
 
@@ -601,6 +616,47 @@ class CanMixedMotorBackend:
                 if not low <= q <= high:
                     raise RuntimeError(f"q{index} measured angle {math.degrees(q):.2f}deg outside recovery limits")
             return [q1, q2, q3]
+        except DynamixelFeedbackLost:
+            # STOP disarms the bridge. Pause its heartbeat first so that the
+            # expected NOT_ARMED response does not latch a second fault.
+            try:
+                self.bridge.pause_heartbeat()
+            finally:
+                self._safe_stop()
+            raise
+        except Exception:
+            self._safe_stop()
+            raise
+
+    def stopped_feedback_after_dxl_loss(self, *, hold_q3=False):
+        """Read disarmed RMD axes and a healthy, still energized Q3."""
+        state = self._read_rmd()
+        if state["armed"] != 0:
+            raise RuntimeError("RMD bridge did not disarm after Q3 feedback loss")
+        q = [
+            self._joint_from_position(state["x8_position_cdeg"], "q1"),
+            self._joint_from_position(state["x6_position_cdeg"], "q2"),
+            self.q3.read_joint(),
+        ]
+        if self.q3._read(70, 1):
+            raise RuntimeError("Q3 reports a hardware error after communication loss")
+        if self.q3._read(int(self.q3.params["ADDR_TORQUE_ENABLE"]), 1) != 1:
+            raise RuntimeError("Q3 lost torque during communication loss; initialize again")
+        if any(not low <= angle <= high
+               for angle, (low, high) in zip(q, self.command_limits_rad)):
+            raise RuntimeError("Arm outside command limits after Q3 feedback loss")
+        if hold_q3:
+            self.q3.send_joint(q[2])
+        if abs(state["x8_speed_dps"]) > 10 or abs(state["x6_speed_dps"]) > 10:
+            return None
+        return q
+
+    def hold_after_dxl_loss(self, measured):
+        """Rearm RMD only for a fresh measured hold authorized by the supervisor."""
+        try:
+            self.bridge.configure_and_arm(self.motor_bounds)
+            self.send_joints(measured)
+            self.bridge.start_heartbeat()
         except Exception:
             self._safe_stop()
             raise

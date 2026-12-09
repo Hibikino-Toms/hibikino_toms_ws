@@ -1,6 +1,7 @@
 """Check which Y faults the launch-time reset may clear."""
 
 import pytest
+from types import SimpleNamespace
 
 from y_axis_controller_pkg import startup_reset
 
@@ -54,3 +55,39 @@ def test_startup_reset_requires_stopped_disabled_reports(
         with pytest.raises(RuntimeError, match=error):
             startup_reset.reset_startup_fault(pico)
         assert (pico.clear_sent_at is not None) == new_pulses_after_clear
+
+
+@pytest.mark.parametrize("travel_pulses", [0, 9])
+def test_explicit_no_speed_probe_checks_command_and_pulses(travel_pulses):
+    commands = []
+    pico = SimpleNamespace(
+        cfg=dict(jog_max_pulses=12, settle_sec=.2, reversal_rest_sec=5.),
+        send=commands.append,
+    )
+    probe = startup_reset.YDriveProbe(pico, 41, 0.)
+    disabled = dict(enabled=False, phase=0, direction=0, fault="NO_SPEED_PULSES",
+                    pulses=123, reason="DISABLED", command_id=40, last_direction=-1,
+                    reversal_remaining_sec=0., limit_active=False)
+
+    def report(stamp, **changes):
+        return probe.step({**disabled, **changes, "device_stamp_ms": round(stamp * 1000)}, stamp)
+
+    assert not report(0.)
+    assert not report(.4)
+    assert not commands
+    assert not report(.6)
+    assert commands == ["YCLEAR"]
+    assert not report(.7, fault="NONE", reason="FAULT_CLEARED_DISABLED")
+    assert not report(.8, fault="NONE", reason="ENABLED_NO_GOAL", enabled=True)
+    assert commands == ["YCLEAR", "YARM", "YJOG,41,-1,400"]
+    assert not report(.9, fault="NONE", reason="JOG_COMPLETE_SETTLING", enabled=True)
+    done = dict(fault="NONE", reason="JOG_COMPLETE_SETTLING", enabled=True,
+                command_id=41, pulses=123 + travel_pulses)
+    if travel_pulses:
+        assert not report(1., **done)
+        assert commands[-1] == "YDISARM"
+        assert report(1.4, fault="NONE", pulses=123 + travel_pulses, command_id=41)
+    else:
+        with pytest.raises(RuntimeError, match="could not verify travel"):
+            report(1., **done)
+        assert commands[-1] == "YJOG,41,-1,400"

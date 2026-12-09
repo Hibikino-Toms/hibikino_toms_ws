@@ -9,7 +9,7 @@ import cv2
 import pyrealsense2 as rs
 from std_msgs.msg import String
 from .cluster_observer import ClusterObserver, selection_roi_ratio
-from .image_servo import ImageServo, robust_depth, robust_depth_diagnostics
+from .image_servo import ImageServo, robust_depth, robust_depth_diagnostics, rotation
 
 
 def draw_scout_roi(image, roi, groups):
@@ -55,10 +55,17 @@ class PatrolVision:
         self.scout_enabled=bool(self.scout_cfg.get('enabled',False)) and bool(
             node.get_parameter('d435_scout_enabled').value)
         detection_window=self.cfg['selection'].get('detection_window_sec',2.0)
+        d405_reacquire = float(self.scout_cfg.get('d405_locked_reacquire_sec', 0.0))
+        if not math.isfinite(d405_reacquire) or d405_reacquire < 0:
+            raise ValueError('scout_camera.d405_locked_reacquire_sec must be finite and nonnegative')
+        d405_clusters = self.cfg['clusters']
+        if d405_reacquire:
+            d405_clusters = dict(d405_clusters, fruit_gate_m=float(self.scout_cfg.get('d405_locked_gate_m', .035)))
         self.observer = ClusterObserver(
-            self.cfg['clusters'], node.width, node.height,
+            d405_clusters, node.width, node.height,
             detection_window_sec=self.scout_cfg.get('d405_acquire_window_sec',detection_window)
                 if self.scout_enabled else detection_window,
+            locked_reacquire_sec=d405_reacquire,
         )
         self.scout_pipeline=None
         self.scout_observer=None
@@ -82,7 +89,7 @@ class PatrolVision:
         self.goal=None
         self.current=None
         self.allow=False
-        self.approach_cycle=None
+        self.approach_identity=None
         self.scene_pub=node.create_publisher(String,'/patrol/scene',1)
         self.goal_pub=node.create_publisher(String,'/patrol/visual_command',1)
         self.key_pub=node.create_publisher(String,'/patrol/key',1)
@@ -132,7 +139,7 @@ class PatrolVision:
         self.scout_observer=ClusterObserver(self.cfg['clusters'],
             int(self.scout_cfg['width']),int(self.scout_cfg['height']),
             detection_window_sec=self.cfg['selection'].get('detection_window_sec',2.0),
-            prefer_recent_tracks=True)
+            prefer_recent_tracks=True, allow_vertical_clipping=True)
         self.node.get_logger().info(f"D435 scout opened serial={wanted}, "
             f"{self.scout_intrinsics.width}x{self.scout_intrinsics.height}@{self.scout_cfg['fps']}fps; "
             'shares the realtime YOLO model with D405')
@@ -302,6 +309,8 @@ class PatrolVision:
                     or not d['session'] or d['mode'] not in ('RETURN','EXPLORE','APPROACH','HOLD','STOP','VIEW','GRAB','COARSE')
                     or type(d['cycle']) is not int or type(d['request']) is not int
                     or d['cycle']<0 or d['request']<0
+                    or (d.get('target_fruit_id') is not None and
+                        (type(d['target_fruit_id']) is not int or d['target_fruit_id'] <= 0))
                     or d.get('target_source','none') not in ('none','d435','d405')
                     or not math.isfinite(d['stamp']) or not -.05<=now-d['stamp']<=.5):
                 return
@@ -311,7 +320,8 @@ class PatrolVision:
                                  or d['stamp']<=self.command[0]['stamp']):
                 return
             if self.command and d['request']==self.command[0]['request'] and any(
-                    d.get(k)!=self.command[0].get(k) for k in ('mode','cycle','target_id','target_source','tracker_boot')):
+                    d.get(k)!=self.command[0].get(k) for k in (
+                        'mode','cycle','target_id','target_fruit_id','target_source','tracker_boot')):
                 return
             self.owner=d['session']
             self.command=(d,time.monotonic())
@@ -343,27 +353,40 @@ class PatrolVision:
             elif source=='d405':
                 if self.scout_observer is not None:
                     self.scout_observer.unlock()
-                if d.get('target_id') is None:
+                target_id, fruit_id = d.get('target_id'), d.get('target_fruit_id')
+                locked = self.observer.locked
+                if target_id is None:
                     self.observer.unlock()
-                elif self.observer.locked is None:
-                    if not self.observer.lock(int(d['target_id'])):
+                elif locked is None:
+                    if not self.observer.lock(target_id, fruit_id):
                         return False
-                elif self.observer.locked['id']!=d['target_id']:
-                    return False
+                elif (locked['id'] != target_id or
+                      (fruit_id is not None and locked['anchors'] != {fruit_id})):
+                    if d['mode'] != 'HOLD' or fruit_id is None or not self.observer.lock(target_id, fruit_id):
+                        return False
             else:
                 self.observer.unlock()
                 if self.scout_observer is not None:
                     self.scout_observer.unlock()
-            if d['mode']=='APPROACH' and self.approach_cycle!=(d['session'],d['cycle']):
-                self.node.servo=ImageServo(self.node.target_cfg,self.node.width,self.node.height)
+            identity = (d['session'], d['cycle'], d.get('target_id'), d.get('target_fruit_id'))
+            if d['mode']=='APPROACH' and self.approach_identity != identity:
+                previous = self.node.servo
+                servo = ImageServo(self.node.target_cfg,self.node.width,self.node.height)
+                if self.approach_identity is not None and self.approach_identity[:2] == identity[:2]:
+                    # Fresh depth must confirm the new fruit. Keep the same truss's blind travel budget.
+                    servo.blind_started = previous.blind_started
+                    servo.blind_previous_pose = previous.blind_previous_pose
+                    servo.blind_travel = previous.blind_travel
+                    servo.close_depth_seen = previous.close_depth_seen
+                self.node.servo = servo
                 self.node.last_capture=None
-                self.approach_cycle=(d['session'],d['cycle'])
+                self.approach_identity=identity
             self.applied=token
         self.current=d
         self.allow=d['mode']=='APPROACH' and self.observer.locked is not None
         return self.allow
 
-    def select(self,detections,depth_image,stamp,age):
+    def select(self,detections,depth_image,stamp,age,pose=None):
         node=self.node
         fresh=-.02<=age<=node.target_cfg['observation_max_age_sec']
         if not fresh:
@@ -371,11 +394,27 @@ class PatrolVision:
             return None
         use_depth = (self.observer.locked is not None and self.current is not None
                      and self.current['mode'] in ('APPROACH', 'HOLD', 'VIEW', 'GRAB'))
-        if use_depth:
+        # Seed metric identities before the supervisor locks the first D405 group.
+        use_metric = self.observer.locked_reacquire_sec > 0
+        z_sample = None
+        if use_metric and pose is not None and depth_image is not None:
+            z_sample = min(node.pose_z_history, key=lambda p: abs(p[0]-stamp), default=None)
+        if z_sample is not None and abs(z_sample[0]-stamp) <= node.target_cfg['pose_sync_tolerance_sec']:
+            origin = (np.r_[pose[:2], z_sample[1]] +
+                      rotation(pose[2]-node.servo.reference) @ node.camera_to_ee[:3, 3])
+            optical_rotation = node.servo.camera_rotation(pose[2])
+            origin += optical_rotation[:, 0] * node.target_cfg.get('camera_depth_origin_x_m', 0.0)
+        else:
+            origin = None
+        if use_depth or origin is not None:
             for d in detections:
                 d['depth_diagnostics'] = robust_depth_diagnostics(
                     depth_image, d.get('mask'), d['center'], node.depth_scale, node.target_cfg)
                 d['depth_m'] = d['depth_diagnostics']['depth_m']
+                if origin is not None and d['depth_m'] is not None:
+                    point = rs.rs2_deproject_pixel_to_point(
+                        node.color_intrinsics, list(map(float, d['center'])), float(d['depth_m']))
+                    d['point_tracking_m'] = (origin + optical_rotation @ point).tolist()
         _, selected = self.observer.update(detections, stamp, use_depth=use_depth)
         self.selected=selected
         if selected is None:

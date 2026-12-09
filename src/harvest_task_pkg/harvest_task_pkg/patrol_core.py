@@ -25,6 +25,54 @@ class ArrivalGate:
         return valid and now-self.since>=c['confirm_sec']
 
 
+class StopApproachLimit:
+    """Limit truss attempts in one area using measured base displacement."""
+    def __init__(self, config):
+        self.max_attempts = config['max_attempts']
+        self.minimum_displacement_m = config['minimum_displacement_m']
+        self.reset()
+
+    def reset(self):
+        self.attempts = 0
+        self.origin = None
+        self.waiting_for_travel = False
+        self.displacement_m = None
+
+    @property
+    def reached(self):
+        return self.attempts >= self.max_attempts
+
+    def record_attempt(self, position):
+        if not self.attempts:
+            self.origin = position
+        self.attempts += 1
+
+    def record_stop(self, position):
+        if self.attempts == 1 and position is not None:
+            self.origin = position
+
+    def record_return(self, position):
+        if self.reached and not self.waiting_for_travel:
+            self.waiting_for_travel = True
+            self.origin = position
+            self.displacement_m = 0.0 if position is not None else None
+
+    def allows_selection(self, position, *, mobile):
+        if not self.attempts or not mobile:
+            return not self.reached
+        if position is None or (self.reached and not self.waiting_for_travel):
+            return not self.reached
+        frame, x, y = position
+        if self.origin is None or self.origin[0] != frame:
+            # Coordinate changes cannot prove that the base has traveled.
+            self.origin = position
+        self.displacement_m = math.hypot(x - self.origin[1], y - self.origin[2])
+        if self.displacement_m + 1e-9 >= self.minimum_displacement_m:
+            self.reset()
+            return True
+        return not self.reached
+
+
 class TargetMemory:
     """Local, expiring memories; no guessed camera-to-map calibration.
 
@@ -123,14 +171,18 @@ def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *
                  require_metric=False, source='d405'):
     eligible=[]
     left,top,right,bottom=selection_roi_ratio(cfg, source)
+    min_fraction=cfg['detection_min_fraction']
+    if source=='d435':
+        min_fraction=cfg.get('d435_detection_min_fraction', min_fraction)
     for group in groups:
         u,v=group['center']
+        center_tracking = group.get('center_tracking_m')
         if (group['edge_clipped'] or group.get('merged') or
                 not left*width<=u<=right*width or not top*height<=v<=bottom*height or
                 not group.get('detection_window_ready') or
                 group.get('detection_window_frames', 0)<cfg['detection_min_frames'] or
-                group.get('detection_fraction', 0)<cfg['detection_min_fraction'] or
-                require_metric and group.get('center_tracking_m') is None or
+                group.get('detection_fraction', 0)<min_fraction or
+                require_metric and center_tracking is None or
                 cfg['require_ripe'] and group.get('ripe_fraction', 0)<=0):
             continue
         group=dict(group,normalized_center=[u/width,v/height])
@@ -138,5 +190,52 @@ def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *
             continue
         distance=math.hypot((u-pixel[0])/width,(v-pixel[1])/height)
         score=cfg['center_weight']*distance+cfg['confidence_weight']*(1-group['confidence'])
-        eligible.append((score,group))
+        # D435 targets use the up axis of tracking_base. Image Y also varies
+        # with distance from the tilted camera and cannot rank physical height.
+        height_priority = center_tracking[2] if source == 'd435' and center_tracking is not None else math.inf
+        eligible.append(((height_priority, score),group))
     return None if not eligible else min(eligible,key=lambda item:item[0])[1]
+
+
+def ripe_fruit_in_d405_roi(scene, cfg):
+    """Use individual detections, including members of an edge-clipped group."""
+    left, top, right, bottom = selection_roi_ratio(cfg, 'd405')
+    width, height = scene['width'], scene['height']
+    for group in scene['groups']:
+        for fruit in group.get('fruit_observations', ()):
+            if (fruit.get('ripeness') or {}).get('status') == 'RIPE':
+                u, v = fruit['center']
+                if left * width <= u <= right * width and top * height <= v <= bottom * height:
+                    return True
+    return False
+
+
+def nearby_ripe_fruit(scene, cfg, reference, excluded_ids, radius_m):
+    """Find a visible alternative in the measured vicinity of the original truss."""
+    point = np.asarray(reference, dtype=float)
+    if point.shape != (3,) or not np.isfinite(point).all():
+        return None
+    left, top, right, bottom = selection_roi_ratio(cfg, 'd405')
+    width, height = scene['width'], scene['height']
+    ambiguous = set(scene.get('association_diagnostics', {}).get('ambiguous_fruit_ids', ()))
+    candidates = []
+    for group in scene['groups']:
+        if group.get('edge_clipped'):
+            continue
+        for fruit in group.get('fruit_observations', ()):
+            if (fruit['id'] in excluded_ids or fruit['id'] in ambiguous or
+                    (fruit.get('ripeness') or {}).get('status') != 'RIPE'):
+                continue
+            u, v = fruit['center']
+            if not (left * width <= u <= right * width and top * height <= v <= bottom * height):
+                continue
+            candidate = np.asarray(fruit.get('point_tracking_m'), dtype=float)
+            if candidate.shape != (3,) or not np.isfinite(candidate).all():
+                continue
+            distance = float(np.linalg.norm(candidate - point))
+            if distance <= radius_m:
+                candidates.append((distance, fruit['id'], group))
+    if not candidates:
+        return None
+    distance, fruit_id, group = min(candidates, key=lambda item: item[:2])
+    return dict(group, target_fruit_id=fruit_id), distance

@@ -65,12 +65,16 @@ def build(context):
     if straight:
         from harvest_task_pkg.straight_patrol import resolve_motion_settings
 
-        distance, speed, _, _ = resolve_motion_settings(
+        distance, speed, _, _, direction = resolve_motion_settings(
             mission,
             distance_override=value("straight_distance_m"),
             speed_override=value("straight_speed_m_s"),
+            direction_override=value("straight_start_direction"),
         )
-        straight_args = dict(straight_distance_m=str(distance), straight_speed_m_s=str(speed))
+        straight_args = dict(
+            straight_distance_m=str(distance), straight_speed_m_s=str(speed),
+            straight_start_direction=str(direction),
+        )
 
     tracking_source = value("tracking_config") or materialize("tracking", "grab_tracking")
     harvest_source = value("grab_config") or materialize("harvest", "grab_harvest")
@@ -191,6 +195,7 @@ def build(context):
     ]
     robot["dxl_params"]["DXL_IDs"] = [5]
     ee_config = yaml.safe_load(Path(ee_source).read_text())
+    ee_config["feedback_fault_timeout_sec"] = mission.get("recovery", {}).get("dxl_feedback_fault_sec", 5.0)
     for motor_id, axis in enumerate(("roll", "right", "left"), start=2):
         ee_config[f"{axis}_limits_deg"] = list(ee_ranges[motor_id])
     robot["dxl_params"]["grab_socket"] = ee_config["socket"]
@@ -229,6 +234,8 @@ def build(context):
             "start_crawler",
             "start_lidar",
             "start_navigation",
+            "localization",
+            "use_imu_fusion",
             "start_rviz",
             "straight_patrol",
         )
@@ -245,12 +252,14 @@ def build(context):
     patrol = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(parent)), launch_arguments=args.items()
     )
-    if value("backend") == "sim" or value("reset_y_fault_on_startup").lower() != "true":
+    recover_y = value("recover_y_no_speed_on_startup").lower() == "true"
+    if value("backend") == "sim" or (
+            value("reset_y_fault_on_startup").lower() != "true" and not recover_y):
         return [patrol]
 
     reset_y = ExecuteProcess(
         cmd=[FindExecutable(name="ros2"), "run", "y_axis_controller_pkg",
-             "y_axis_startup_reset", effective],
+             "y_axis_startup_reset", effective] + (["--recover-no-speed"] if recover_y else []),
         output="screen",
     )
 
@@ -279,14 +288,18 @@ def generate_launch_description():
         auto_start="false",
         prepare_on_launch="false",
         reset_y_fault_on_startup="false",
+        recover_y_no_speed_on_startup="false",
         d435_scout_enabled="true",
         start_crawler="false",
         start_lidar="false",
         start_navigation="false",
+        localization="emcl2",
+        use_imu_fusion="false",
         start_rviz="false",
         straight_patrol="false",
         straight_distance_m="",
         straight_speed_m_s="",
+        straight_start_direction="",
         unified_config=str(vision / "config/vision_grab_harvest.yaml"),
         tracking_config="",
         config_file="",

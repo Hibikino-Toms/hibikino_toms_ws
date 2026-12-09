@@ -1,0 +1,272 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c8ceb38..dc497fd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,7 +13,7 @@ find_package(ament_cmake_auto REQUIRED)
+ 
+ ament_auto_find_build_dependencies()
+ 
+-ament_auto_add_executable(emcl2_node
++ament_auto_add_executable(emcl2_patrol_node
+   src/Mcl.cpp
+   src/ExpResetMcl2.cpp
+   src/Particle.cpp
+diff --git a/include/emcl2/emcl2_node.h b/include/emcl2/emcl2_node.h
+index cf8bdbd..0d037ef 100644
+--- a/include/emcl2/emcl2_node.h
++++ b/include/emcl2/emcl2_node.h
+@@ -71,9 +71,9 @@ class EMcl2Node : public rclcpp::Node
+ 	bool init_pf_;
+ 	bool init_request_;
+ 	bool initialpose_receive_;
++	bool require_initial_pose_;
+ 	bool simple_reset_request_;
+ 	bool scan_receive_;
+-	bool map_receive_;
+ 	double init_x_, init_y_, init_t_;
+ 	std::array<double, 36> init_covariance_{};
+ 	double transform_tolerance_;
+diff --git a/launch/emcl2.launch.py b/launch/emcl2.launch.py
+index dd2d0cd..c7ec766 100755
+--- a/launch/emcl2.launch.py
++++ b/launch/emcl2.launch.py
+@@ -43,7 +43,7 @@ def generate_launch_description():
+             Node(
+                 name='emcl2',
+                 package='emcl2',
+-                executable='emcl2_node',
++                executable='emcl2_patrol_node',
+                 parameters=[params_file],
+                 output='screen'),
+             Node(
+diff --git a/src/ExpResetMcl2.cpp b/src/ExpResetMcl2.cpp
+index 9236965..fe27263 100644
+--- a/src/ExpResetMcl2.cpp
++++ b/src/ExpResetMcl2.cpp
+@@ -8,7 +8,6 @@
+ #include <stdlib.h>
+ 
+ #include <cmath>
+-#include <iostream>
+ 
+ namespace emcl2
+ {
+@@ -60,9 +59,9 @@ void ExpResetMcl2::sensorUpdate(double lidar_x, double lidar_y, double lidar_t,
+ 	}
+ 
+ 	alpha_ = nonPenetrationRate(static_cast<int>(particles_.size() * extraction_rate_), map_.get(), scan);
+-	RCLCPP_INFO(rclcpp::get_logger("emcl2_node"), "ALPHA: %f / %f", alpha_, alpha_threshold_);
++	RCLCPP_DEBUG(rclcpp::get_logger("emcl2_node"), "ALPHA: %f / %f", alpha_, alpha_threshold_);
+ 	if (alpha_ < alpha_threshold_) {
+-		RCLCPP_INFO(rclcpp::get_logger("emcl2_node"), "RESET");
++		RCLCPP_DEBUG(rclcpp::get_logger("emcl2_node"), "RESET");
+ 		expansionReset();
+ 		for (auto & p : particles_) {
+ 			p.w_ *= p.likelihood(map_.get(), scan);
+@@ -91,7 +90,6 @@ double ExpResetMcl2::nonPenetrationRate(int skip, LikelihoodFieldMap * map, Scan
+ 	}
+ 	shift++;
+ 
+-	std::cout << penetrating << " " << counter << std::endl;
+ 	return static_cast<double>((counter - penetrating)) / counter;
+ }
+ 
+diff --git a/src/emcl2_node.cpp b/src/emcl2_node.cpp
+index 2c9935e..4b7f5ab 100644
+--- a/src/emcl2_node.cpp
++++ b/src/emcl2_node.cpp
+@@ -34,9 +34,9 @@ EMcl2Node::EMcl2Node()
+   ros_clock_(RCL_SYSTEM_TIME),
+   init_pf_(false),
+   init_request_(false),
++  initialpose_receive_(false),
+   simple_reset_request_(false),
+-  scan_receive_(false),
+-  map_receive_(false)
++  scan_receive_(false)
+ {
+ 	// declare ros parameters
+ 	declareParameter();
+@@ -62,6 +62,7 @@ void EMcl2Node::declareParameter()
+ 	this->declare_parameter("initial_pose_x", 0.0);
+ 	this->declare_parameter("initial_pose_y", 0.0);
+ 	this->declare_parameter("initial_pose_a", 0.0);
++	this->declare_parameter("require_initial_pose", false);
+ 
+ 	this->declare_parameter("num_particles", 500);
+ 	this->declare_parameter("alpha_threshold", 0.5);
+@@ -86,7 +87,8 @@ void EMcl2Node::initCommunication(void)
+ 	alpha_pub_ = create_publisher<std_msgs::msg::Float32>("alpha", 2);
+ 
+ 	laser_scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+-	  "scan", 2, std::bind(&EMcl2Node::cbScan, this, std::placeholders::_1));
++	  "scan", rclcpp::SensorDataQoS().keep_last(2),
++	  std::bind(&EMcl2Node::cbScan, this, std::placeholders::_1));
+ 	initial_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+ 	  "initialpose", 2,
+ 	  std::bind(&EMcl2Node::initialPoseReceived, this, std::placeholders::_1));
+@@ -106,6 +108,7 @@ void EMcl2Node::initCommunication(void)
+ 	this->get_parameter("odom_freq", odom_freq_);
+ 
+ 	this->get_parameter("transform_tolerance", transform_tolerance_);
++	this->get_parameter("require_initial_pose", require_initial_pose_);
+ }
+ 
+ void EMcl2Node::initTF(void)
+@@ -181,7 +184,8 @@ std::shared_ptr<LikelihoodFieldMap> EMcl2Node::initMap(void)
+ void EMcl2Node::receiveMap(const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg)
+ {
+ 	map_ = *msg;
+-	map_receive_ = true;
++	scan_receive_ = false;
++	initialpose_receive_ = false;
+ 	RCLCPP_INFO(get_logger(), "Received map.");
+ 	initPF();
+ 	initTF();
+@@ -200,85 +204,65 @@ void EMcl2Node::cbScan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
+ void EMcl2Node::initialPoseReceived(
+   const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg)
+ {
+-	RCLCPP_INFO(get_logger(), "Run receiveInitialPose");
+-	init_covariance_ = msg->pose.covariance;
+-	if (!initialpose_receive_) {
+-		if (scan_receive_ && map_receive_) {
+-			init_x_ = msg->pose.pose.position.x;
+-			init_y_ = msg->pose.pose.position.y;
+-			init_t_ = tf2::getYaw(msg->pose.pose.orientation);
+-			initialpose_receive_ = pf_->initialize(init_x_, init_y_, init_t_, init_covariance_);
+-		} else {
+-			if (!scan_receive_) {
+-				RCLCPP_WARN(
+-				  get_logger(),
+-				  "Not yet received scan. Therefore, MCL cannot be initiated.");
+-			}
+-			if (!map_receive_) {
+-				RCLCPP_WARN(
+-				  get_logger(),
+-				  "Not yet received map. Therefore, MCL cannot be initiated.");
+-			}
+-		}
+-	} else {
+-		init_request_ = true;
+-		init_x_ = msg->pose.pose.position.x;
+-		init_y_ = msg->pose.pose.position.y;
+-		init_t_ = tf2::getYaw(msg->pose.pose.orientation);
++	if (msg->header.frame_id != global_frame_id_) {
++		RCLCPP_WARN(get_logger(), "Initial pose must be in frame '%s'", global_frame_id_.c_str());
++		return;
+ 	}
++	init_covariance_ = msg->pose.covariance;
++	init_x_ = msg->pose.pose.position.x;
++	init_y_ = msg->pose.pose.position.y;
++	init_t_ = tf2::getYaw(msg->pose.pose.orientation);
++	init_request_ = true;
+ }
+ 
+ void EMcl2Node::loop(void)
+ {
++	if (!init_pf_ || !scan_receive_) {
++		return;
++	}
+ 	if (init_request_) {
+-		if (!pf_->initialize(init_x_, init_y_, init_t_, init_covariance_)) {
++		if (pf_->initialize(init_x_, init_y_, init_t_, init_covariance_)) {
++			initialpose_receive_ = true;
++			RCLCPP_INFO(get_logger(), "Accepted initial pose in '%s'", global_frame_id_.c_str());
++		} else {
+ 			RCLCPP_WARN(get_logger(), "Rejected invalid initial pose covariance");
+ 		}
+ 		init_request_ = false;
+-	} else if (simple_reset_request_) {
+-		pf_->simpleReset();
++	}
++	if (simple_reset_request_) {
++		if (!require_initial_pose_ || initialpose_receive_) {
++			pf_->simpleReset();
++		}
+ 		simple_reset_request_ = false;
+ 	}
++	if (require_initial_pose_ && !initialpose_receive_) {
++		return;
++	}
+ 
+-	if (init_pf_) {
+-		double x, y, t;
+-		if (!getOdomPose(x, y, t)) {
+-			RCLCPP_INFO(get_logger(), "can't get odometry info");
+-			return;
+-		}
+-		pf_->motionUpdate(x, y, t);
++	double x, y, t;
++	if (!getOdomPose(x, y, t)) {
++		return;
++	}
++	pf_->motionUpdate(x, y, t);
+ 
+-		double lx, ly, lt;
+-		bool inv;
+-		if (!getLidarPose(lx, ly, lt, inv)) {
+-			RCLCPP_INFO(get_logger(), "can't get lidar pose info");
+-			return;
+-		}
++	double lx, ly, lt;
++	bool inv;
++	if (!getLidarPose(lx, ly, lt, inv)) {
++		return;
++	}
+ 
+-		pf_->sensorUpdate(lx, ly, lt, inv);
++	pf_->sensorUpdate(lx, ly, lt, inv);
+ 
+-		double x_var, y_var, t_var, xy_cov, yt_cov, tx_cov;
+-		pf_->meanPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
++	double x_var, y_var, t_var, xy_cov, yt_cov, tx_cov;
++	pf_->meanPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
+ 
+-		publishOdomFrame(x, y, t);
+-		publishPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
+-		publishParticles();
++	publishOdomFrame(x, y, t);
++	publishPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
++	publishParticles();
+ 
+-		std_msgs::msg::Float32 alpha_msg;
+-		alpha_msg.data = static_cast<float>(pf_->alpha_);
+-		alpha_pub_->publish(alpha_msg);
+-	} else {
+-		if (!scan_receive_) {
+-			RCLCPP_WARN(
+-			  get_logger(),
+-			  "Not yet received scan. Therefore, MCL cannot be initiated.");
+-		}
+-		if (!map_receive_) {
+-			RCLCPP_WARN(
+-			  get_logger(),
+-			  "Not yet received map. Therefore, MCL cannot be initiated.");
+-		}
+-	}
++	std_msgs::msg::Float32 alpha_msg;
++	alpha_msg.data = static_cast<float>(pf_->alpha_);
++	alpha_pub_->publish(alpha_msg);
+ }
+ 
+ void EMcl2Node::publishPose(
+@@ -292,13 +276,13 @@ void EMcl2Node::publishPose(
+ 	p.pose.pose.position.y = y;
+ 	p.pose.covariance[6 * 0 + 0] = x_dev;
+ 	p.pose.covariance[6 * 1 + 1] = y_dev;
+-	p.pose.covariance[6 * 2 + 2] = t_dev;
++	p.pose.covariance[6 * 5 + 5] = t_dev;
+ 	p.pose.covariance[6 * 0 + 1] = xy_cov;
+ 	p.pose.covariance[6 * 1 + 0] = xy_cov;
+-	p.pose.covariance[6 * 0 + 2] = tx_cov;
+-	p.pose.covariance[6 * 2 + 0] = tx_cov;
+-	p.pose.covariance[6 * 1 + 2] = yt_cov;
+-	p.pose.covariance[6 * 2 + 1] = yt_cov;
++	p.pose.covariance[6 * 0 + 5] = tx_cov;
++	p.pose.covariance[6 * 5 + 0] = tx_cov;
++	p.pose.covariance[6 * 1 + 5] = yt_cov;
++	p.pose.covariance[6 * 5 + 1] = yt_cov;
+ 
+ 	tf2::Quaternion q;
+ 	q.setRPY(0, 0, t);

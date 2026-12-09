@@ -26,7 +26,8 @@ def selection_roi_ratio(selection, source):
 
 class ClusterObserver:
     def __init__(self, cfg, width, height, *, detection_window_sec=2.0,
-                 prefer_recent_tracks=False):
+                 prefer_recent_tracks=False, allow_vertical_clipping=False,
+                 locked_reacquire_sec=0.0):
         self.cfg, self.width, self.height = cfg, width, height
         self.epoch = uuid.uuid4().hex
         self.fruits, self.groups = {}, {}
@@ -36,6 +37,8 @@ class ClusterObserver:
         self.last_stamp = 0.
         self.detection_window_sec = float(detection_window_sec)
         self.prefer_recent_tracks = prefer_recent_tracks
+        self.allow_vertical_clipping = allow_vertical_clipping
+        self.locked_reacquire_sec = float(locked_reacquire_sec)
         self.detection_frames = deque()
         self.detection_window_started = None
         self.reason = 'observing'
@@ -52,14 +55,61 @@ class ClusterObserver:
         if not 0 < cfg['center_filter_alpha'] <= 1:
             raise ValueError('center_filter_alpha must be within (0,1]')
 
-    def lock(self, group_id):
+    def _edge_clipped(self, box):
+        margin = self.cfg['edge_margin_px']
+        return (box[0] < margin or box[2] > self.width - margin or
+                (not self.allow_vertical_clipping and
+                 (box[1] < margin or box[3] > self.height - margin)))
+
+    def _recover_metric_anchors(self, detections, previous, assigned, ambiguous, anchors, stamp):
+        """Let a locked fruit reclaim a new image ID after a clear 3-D match."""
+        recovered = []
+        gate = float(self.cfg.get('fruit_gate_m', .10))
+        margin = self.cfg.get('association_ambiguity_m', .012)
+        for ident in sorted(anchors - set(assigned.values())):
+            old = previous.get(ident)
+            last_metric = old.get('last_metric') if old else None
+            if last_metric is None or stamp - last_metric[0] > self.locked_reacquire_sec:
+                continue
+            _, point = last_metric
+            candidates = []
+            for index, det in enumerate(detections):
+                owner = assigned.get(index)
+                if owner in anchors or (owner is not None and previous[owner]['first'] <= old['stamp']):
+                    continue  # Leave other established fruits with their existing tracks.
+                current = self._metric_point(det)
+                if current is None or not .4 <= self._area(det)/self._area(old['det']) <= 2.5:
+                    continue
+                distance = float(np.linalg.norm(current - point))
+                if distance <= gate:
+                    candidates.append((distance, index))
+            candidates.sort()
+            if not candidates or (len(candidates) > 1 and candidates[1][0] - candidates[0][0] < margin):
+                continue
+            _, index = candidates[0]
+            # If two locked fruits could claim this observation, wait for a clearer view.
+            current = self._metric_point(detections[index])
+            rivals = [self._metric_point(previous[i]['det']) for i in anchors - {ident} if i in previous]
+            if any(p is not None and np.linalg.norm(current - p) < candidates[0][0] + margin for p in rivals):
+                continue
+            assigned[index] = ident
+            ambiguous.discard(ident)
+            recovered.append(ident)
+        return recovered
+
+    def lock(self, group_id, fruit_id=None):
         g = self.groups.get(group_id, self.group_history.get(group_id))
         if g is None or self.last_stamp-g['stamp']>self.cfg['fruit_lost_sec']:
             return False
+        if fruit_id is not None and fruit_id not in g['members']:
+            return False
         self.detection_frames.clear()
         self.detection_window_started = None
-        self.locked = dict(id=group_id, anchors=set(g['members']), center=np.array(g['center']),
-                           last_seen=g['stamp'])
+        anchors = set(g['members']) if fruit_id is None else {fruit_id}
+        center = g['center']
+        if fruit_id is not None:
+            center = next(f['center'] for f in g['fruit_observations'] if f['id'] == fruit_id)
+        self.locked = dict(id=group_id, anchors=anchors, center=np.array(center), last_seen=g['stamp'])
         return True
 
     def unlock(self):
@@ -79,8 +129,11 @@ class ClusterObserver:
             else:
                 rejected.append(dict(index=index, reason=reason))
         detections = accepted
+        lost_sec = self.cfg['fruit_lost_sec']
+        retained = max(lost_sec, self.locked_reacquire_sec)
+        anchors = self.locked['anchors'] if self.locked else set()
         previous = {i: f for i, f in self.fruits.items()
-                    if stamp-f['stamp'] <= self.cfg['fruit_lost_sec']}
+                    if stamp-f['stamp'] <= (retained if i in anchors else lost_sec)}
         pairs = []
         metric_gate=float(self.cfg.get('fruit_gate_m',.10))
         for index, det in enumerate(detections):
@@ -89,6 +142,8 @@ class ClusterObserver:
             pixel_candidates=[]
             det_point=self._metric_point(det)
             for ident, old in previous.items():
+                if stamp-old['stamp'] > lost_sec:
+                    continue  # A retained ID can only be recovered using 3-D evidence.
                 ratio = area/self._area(old['det'])
                 pixel_distance = float(np.linalg.norm(
                     np.array(det['center'])-old['det']['center']))
@@ -100,6 +155,8 @@ class ClusterObserver:
                     if metric_distance<=metric_gate:
                         metric_candidates.append((metric_distance,index,ident,True))
                         continue
+                    if self.locked_reacquire_sec and ident in anchors:
+                        continue  # Do not use image proximity to contradict a metric match.
                 if pixel_distance<=self.cfg['fruit_gate_px']:
                     pixel_candidates.append((pixel_distance,index,ident,False))
             # D435 fruit coordinates are transformed into the stationary
@@ -132,6 +189,9 @@ class ClusterObserver:
                 continue
             assigned[index]=ident
             used.add(ident)
+        recovered = []
+        if self.locked_reacquire_sec and anchors:
+            recovered = self._recover_metric_anchors(detections, previous, assigned, ambiguous, anchors, stamp)
         visible = {}
         for index, det in enumerate(detections):
             ident = assigned.get(index)
@@ -143,13 +203,20 @@ class ClusterObserver:
             visible[ident] = dict(det=det, stamp=stamp,
                 first=stamp if old is None else old['first'],
                 frames=1 if old is None else old['frames']+1)
+            if self.locked_reacquire_sec:
+                point = self._metric_point(det)
+                if point is not None:
+                    visible[ident]['last_metric'] = (stamp, point)
+                elif old and 'last_metric' in old:
+                    visible[ident]['last_metric'] = old['last_metric']
         self.fruits = dict(previous)
         self.fruits.update(visible)
         self.association_diagnostics = dict(raw_count=raw_count,accepted_count=len(detections),
             rejected=rejected,ambiguous_fruit_ids=sorted(ambiguous),visible_fruit_ids=sorted(visible),
             locked_anchor_ids=[] if self.locked is None else sorted(self.locked['anchors']),
             metric_association_count=sum(
-                1 for _,index,ident,metric in pairs if metric and assigned.get(index)==ident))
+                1 for _,index,ident,metric in pairs if metric and assigned.get(index)==ident),
+            recovered_anchor_ids=recovered)
         # Local neighbors plus a bounded complete group diameter: a compact
         # six-fruit truss can span more than one adjacent-fruit spacing, while
         # a chain of distant detections cannot grow without bound.
@@ -199,8 +266,7 @@ class ClusterObserver:
                           'depth_supported_visual_group' if len(depths)==len(items) else 'provisional_visual_group'),
                 botanical_connection_verified=False,
                 ripe_fraction=sum(d.get('ripeness',{}).get('status')=='RIPE' for d in items)/len(items),
-                edge_clipped=(box[0] < self.cfg['edge_margin_px'] or box[1] < self.cfg['edge_margin_px']
-                    or box[2] > self.width-self.cfg['edge_margin_px'] or box[3] > self.height-self.cfg['edge_margin_px']),
+                edge_clipped=self._edge_clipped(box),
                 merged=merged, signature=self._signature(items))
             group['fruit_observations']=[dict(id=i,center=list(map(float,visible[i]['det']['center'])),
                 center_source=visible[i]['det'].get('center_source','bbox'),
@@ -227,7 +293,9 @@ class ClusterObserver:
         else:
             lock = self.locked
             visible_anchors = sorted(lock['anchors'] & set(visible))
-            if ambiguous & lock['anchors']:
+            if self.locked_reacquire_sec:
+                visible_anchors = [ident for ident in visible_anchors if ident not in ambiguous]
+            if ambiguous & lock['anchors'] and (not self.locked_reacquire_sec or not visible_anchors):
                 self.reason = 'fruit_identity_ambiguous'
             elif not visible_anchors:
                 self.reason = 'locked_group_lost'
@@ -238,7 +306,7 @@ class ClusterObserver:
                 # changes, causing a sudden target shift or a false target-loss.
                 raw = np.mean([visible[i]['det']['center'] for i in visible_anchors], axis=0)
                 delta = raw-lock['center']
-                if np.linalg.norm(delta) > self.cfg['max_center_step_px']:
+                if np.linalg.norm(delta) > self.cfg['max_center_step_px'] and not recovered:
                     self.reason = 'group_center_jump'
                 else:
                     lock['center'] += self.cfg['center_filter_alpha']*delta
@@ -298,10 +366,7 @@ class ClusterObserver:
             botanical_connection_verified=False,
             ripe_fraction=sum(d.get('ripeness', {}).get('status') == 'RIPE'
                               for d in items)/len(items),
-            edge_clipped=(box[0] < self.cfg['edge_margin_px']
-                          or box[1] < self.cfg['edge_margin_px']
-                          or box[2] > self.width-self.cfg['edge_margin_px']
-                          or box[3] > self.height-self.cfg['edge_margin_px']),
+            edge_clipped=self._edge_clipped(box),
             merged=False,
             source_group_merged=source_merged,
             excluded_neighbor_fruit_ids=excluded,

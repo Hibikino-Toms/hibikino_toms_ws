@@ -58,10 +58,13 @@ class SimulatedZBackend:
 
 class SerialZBackend:
     """Requires z_axis_tracking firmware; never falls back to legacy motion."""
-    def __init__(self, config, *, on_limit_event=None):
+    STARTUP_PROTOCOL_RETRIES = 2
+
+    def __init__(self, config, *, on_limit_event=None, on_startup_retry=None):
         self.home_speed = _home_speed(config)
         self.configurable_home_speed = 'home_speed_m_s' in config
         self.on_limit_event = on_limit_event
+        self.on_startup_retry = on_startup_retry
         import serial
         from serial.tools import list_ports
         matches = [p for p in list_ports.comports()
@@ -80,6 +83,7 @@ class SerialZBackend:
         self.last_received = time.monotonic()
         self.timeout = float(config.get('communication_timeout_sec', .6))
         self.started = None
+        self.startup_protocol_retries = 0
 
     def _write(self, line):
         try:
@@ -101,6 +105,17 @@ class SerialZBackend:
             self.buffer = bytearray(rest)
             line = line.decode('ascii', errors='replace').strip()
             if line.startswith('ZERR,'):
+                # The Pico has already consumed the bad line. The next
+                # heartbeat sends a fresh ZINFO without issuing motion.
+                if (self.state is None and line == 'ZERR,UNKNOWN_PROTOCOL_EXPECT_ZINFO'
+                        and self.startup_protocol_retries < self.STARTUP_PROTOCOL_RETRIES):
+                    self.startup_protocol_retries += 1
+                    if self.on_startup_retry is not None:
+                        self.on_startup_retry(
+                            f'Z startup {line}; retry ZINFO '
+                            f'({self.startup_protocol_retries}/{self.STARTUP_PROTOCOL_RETRIES})'
+                        )
+                    continue
                 raise RuntimeError(f'Z Pico rejected command: {line}')
             if line.startswith('ZEV,'):
                 if self.on_limit_event is not None:

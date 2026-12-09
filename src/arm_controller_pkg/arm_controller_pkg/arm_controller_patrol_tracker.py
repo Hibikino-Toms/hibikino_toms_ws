@@ -18,6 +18,7 @@ from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from std_msgs.msg import String, Float64MultiArray
 
 from .arm_controller_stage_tracker import StageTracker
+from .modules.can_mixed_backend import DynamixelFeedbackLost
 from .modules.stage_tracking import LateralArmPlanner, ConcurrentPixelZ, YStopFence
 from .modules.patrol_view import camera_pose, orbit, scout_coarse_goal
 
@@ -50,6 +51,8 @@ class PatrolTracker(StageTracker):
         self.z_move_id=None
         self.return_y_home=False
         self.return_z_home=False
+        self.d405_z_move_id=None
+        self.d405_z_move_started=None
         self.return_z_home_id=None
         self.return_z_home_started=None
         self.return_stop_fence=None
@@ -108,6 +111,11 @@ class PatrolTracker(StageTracker):
                     or d.get('target_source','none') not in ('none','d435','d405')
                     or not isinstance(d['session'],str) or not d['session']
                     or type(d['cycle']) is not int or type(d['request']) is not int
+                    or type(d.get('recover_y',False)) is not bool
+                    or type(d.get('d405_z_search',False)) is not bool
+                    or (d.get('d405_z_search') and (
+                        d['mode']!='HOLD' or d.get('target_id') is not None
+                        or d.get('target_source','none')!='none' or d.get('recover_y')))
                     or d['cycle']<0 or d['request']<0
                     or not math.isfinite(d['stamp']) or not -.05<=now-d['stamp']<=.5):
                 return
@@ -118,7 +126,9 @@ class PatrolTracker(StageTracker):
                 if old and (d['request']<old[0]['request'] or d['cycle']<old[0]['cycle']
                             or d['stamp']<=old[0]['stamp']):
                     return
-                if old and d['request']==old[0]['request'] and any(d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','target_source','vision_boot','hook_view')):
+                if old and d['request']==old[0]['request'] and any(
+                        d.get(k)!=old[0].get(k) for k in ('mode','cycle','target_id','target_fruit_id','target_source',
+                                                        'vision_boot','hook_view','recover_y','d405_z_search')):
                     return
                 self.owner=d['session']
                 self.request=(d,time.monotonic())
@@ -203,6 +213,8 @@ class PatrolTracker(StageTracker):
         self.coarse_goal=None
         self.coarse_error=None
         self.coarse_z_move_id=None
+        self.d405_z_move_id=None
+        self.d405_z_move_started=None
         if self.motion_issue=='mission_command_lease_expired':
             self.motion_issue=None
         if self.mode in ('RETURN','EXPLORE','VIEW','COARSE'):
@@ -233,7 +245,8 @@ class PatrolTracker(StageTracker):
                 now=time.monotonic()
                 self.z_control.cycle_started=now-saved['elapsed']
                 self.z_control.cycle_travel=saved['travel']
-                self.z_control.active_track_id=saved['track_id']
+                self.z_control.active_track_id=(command['target_id']
+                    if command.get('target_fruit_id') is not None else saved['track_id'])
                 self.z_control.phase='OBSERVATION_HOLD'
                 self.z_control.phase_started=now
                 self.z_control.observation_hold_started=now
@@ -255,8 +268,17 @@ class PatrolTracker(StageTracker):
                 scout=self.mission_cfg['scout_camera']
                 self.coarse_goal=scout_coarse_goal(self.solver,q,y,point,self.config['target'],
                     float(scout['d405_standoff_xy_m']),float(scout['d405_height_above_target_m']))
-                if not self.z_control.cfg['min_position_m']<=self.coarse_goal['z_m']<=self.z_control.cfg['max_position_m']:
-                    raise ValueError(f"coarse Z target {self.coarse_goal['z_m']:.3f}m outside configured range")
+                requested_z=self.coarse_goal['z_m']
+                z_min=self.z_control.cfg['min_position_m']
+                if requested_z>self.z_control.cfg['max_position_m']:
+                    raise ValueError(f"coarse Z target {requested_z:.3f}m outside configured range")
+                if requested_z<z_min:
+                    # The coarse Z goal places the camera, so a low truss can
+                    # still have fruit worth inspecting at the lowest allowed pose.
+                    self.coarse_goal['z_m']=z_min
+                    self.coarse_goal['camera_goal_tracking_m'][2]+=z_min-requested_z
+                    self.get_logger().info(f'D435 low truss: requested coarse Z={requested_z*1000:.1f}mm; '
+                        f'observe with D405 from Z={z_min*1000:.1f}mm')
                 plan=self.planner.solve(self.coarse_goal['tool_x_m'],self.coarse_goal['yaw_rad'],q,
                     world_y=self.coarse_goal['tool_y_world_m'],stage_bounds=(0.,self.stage_cfg['goal_max_m']))
                 if plan is None:
@@ -368,6 +390,32 @@ class PatrolTracker(StageTracker):
             self.y_control.release_attempted=False
             self.y_control.started=time.monotonic()
 
+    def _step_d405_z_search(self, q, z_state, now):
+        self._hold_planar(q, 'd405_z_search')
+        if not self.y_control.ready:
+            raise RuntimeError('Y stage is not ready during D405 Z search')
+        cfg = self.z_control.cfg
+        upper = math.floor(cfg['max_position_m'] * 1000) / 1000
+        z = z_state['position_m']
+        if self.d405_z_move_id is None:
+            if not self.stopped:
+                return
+            if z >= upper - .001:
+                self.arrived = True
+                return
+            speed = self.mission_cfg['scout_camera'].get('d405_z_search_speed_m_s', .02)
+            self.d405_z_move_id = self.z_control.backend.move(upper, speed)
+            self.d405_z_move_started = now
+            self.samples.clear()
+            self.stopped = False
+            self.get_logger().info(f'D405 Z search: raise from {z:.3f} to {upper:.3f} m')
+        elif z_state['command_id'] == self.d405_z_move_id and not z_state['busy']:
+            if abs(z - upper) > .0011:
+                raise RuntimeError('D405 Z search stopped short of its upper target')
+            self.arrived = self.stopped
+        elif now - self.d405_z_move_started > cfg['move_timeout_sec']:
+            raise RuntimeError('D405 Z search motion timeout')
+
     def _return_motion(self):
         return self.waypoint_motion([np.radians(self.mc['exploration_joints_deg']).tolist()],self.solver.limits,
             self.get_parameter('max_joint_velocity_rad_s').value,
@@ -474,6 +522,8 @@ class PatrolTracker(StageTracker):
         if self.mode=='COARSE':
             try:
                 self._coarse_control_tick(now)
+            except DynamixelFeedbackLost as exc:
+                self._fault(exc)
             except Exception as exc:
                 self._fault('D435 coarse alignment: '+str(exc))
             return
@@ -577,7 +627,11 @@ class PatrolTracker(StageTracker):
                 self.stopped=False
             else:
                 self._measure_stop(q,y,z,time.monotonic())
-            if self.mode=='VIEW':
+            if self.mode=='HOLD' and command.get('d405_z_search'):
+                if not self.mission_cfg.get('scout_camera', {}).get('d405_z_search_enabled'):
+                    raise RuntimeError('D405 Z search is disabled')
+                self._step_d405_z_search(q,z_state,now)
+            elif self.mode=='VIEW':
                 if self.motion is None and self.view_error is None:
                     try:
                         hc=self.mission_cfg['hook_observation']
@@ -628,7 +682,7 @@ class PatrolTracker(StageTracker):
             self.diag.update(reason='mission_'+self.mode.lower(),measured_joints=list(q),
                 actual_pose=self.solver.forward_kinematics(q).tolist())
         except Exception as exc:
-            self._fault(str(exc))
+            self._fault(exc)
 
     def _fault(self,reason):
         reason=str(reason)
@@ -713,6 +767,8 @@ class PatrolTracker(StageTracker):
             control_reason=self.diag.get('reason'),compute_sec=self.diag.get('compute_sec'),
             ik_status=self.stage_goal_check,view_error=self.view_error,
             motion_issue=self.motion_issue,
+            recovering_dxl_feedback=getattr(self,'dxl_interruption',None) is not None,
+            y_recovery_ready=getattr(self,'y_recovery_ready',False),
             expired_mission_request=self.expired_mission_token,
             homed_y=self.y_control.state is not None and self.y_control.state['homed'],
             homed_z=self.z_control.state is not None and self.z_control.state['homed'])

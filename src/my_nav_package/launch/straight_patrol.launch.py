@@ -19,10 +19,11 @@ def build(context):
     config = yaml.safe_load(config_path.read_text(encoding='utf-8'))
     if not isinstance(config, dict) or config.get('config_schema') != 'vision_grab_harvest/v1':
         raise ValueError(f'{config_path} must use the vision_grab_harvest/v1 schema')
-    distance, speed, forward_min, reverse_min = resolve_motion_settings(
+    distance, speed, forward_min, reverse_min, direction = resolve_motion_settings(
         config.get('patrol'),
         distance_override=LaunchConfiguration('straight_distance_m').perform(context),
         speed_override=LaunchConfiguration('straight_speed_m_s').perform(context),
+        direction_override=LaunchConfiguration('straight_start_direction').perform(context),
     )
     start_crawler = IfCondition(LaunchConfiguration('start_crawler'))
     return [
@@ -44,6 +45,7 @@ def build(context):
         Node(
             package='harvest_task_pkg', executable='straight_patrol', output='screen',
             parameters=[dict(straight_distance_m=distance, straight_speed_m_s=speed,
+                             straight_start_direction=direction,
                              min_forward_command_m_s=forward_min, min_reverse_command_m_s=reverse_min)],
         ),
     ]
@@ -61,6 +63,8 @@ def generate_launch_description():
                               description='Override the one-way distance in the unified YAML.'),
         DeclareLaunchArgument('straight_speed_m_s', default_value='',
                               description='Override the commanded speed in the unified YAML.'),
+        DeclareLaunchArgument('straight_start_direction', default_value='',
+                              description='Override the first leg: 1 forward, -1 reverse.'),
         DeclareLaunchArgument('start_crawler', default_value='true'),
         DeclareLaunchArgument('start_lidar', default_value='true'),
         OpaqueFunction(function=build),

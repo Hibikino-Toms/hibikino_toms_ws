@@ -2,7 +2,7 @@
 import math
 from vision_pkg.modules.cluster_observer import selection_roi_ratio
 from .patrol_recovery import DEFAULTS
-from .straight_patrol import command_floor
+from .straight_patrol import command_floor, parse_start_direction
 
 
 def validate(cfg):
@@ -31,6 +31,8 @@ def validate(cfg):
     scout.setdefault('enabled',False)
     if type(scout['enabled']) is not bool:
         raise ValueError('scout_camera.enabled must be boolean')
+    if type(scout.get('d405_z_search_enabled',False)) is not bool:
+        raise ValueError('scout_camera.d405_z_search_enabled must be boolean')
     if scout['enabled']:
         if not str(scout.get('serial_number','')).strip():
             raise ValueError('scout_camera.serial_number is required when enabled')
@@ -47,10 +49,11 @@ def validate(cfg):
             value=float(scout.get(key,float('nan')))
             if not math.isfinite(value):
                 raise ValueError('scout_camera.'+key+' must be finite')
-        if 'coarse_z_speed_m_s' in scout:
-            value=scout['coarse_z_speed_m_s']
-            if type(value) not in (int,float) or not 0.0005<=value<=0.05:
-                raise ValueError('scout_camera.coarse_z_speed_m_s must be within 0.0005..0.05 m/s')
+        for key in ('coarse_z_speed_m_s','d405_z_search_speed_m_s'):
+            if key in scout:
+                value=scout[key]
+                if type(value) not in (int,float) or not 0.0005<=value<=0.05:
+                    raise ValueError('scout_camera.'+key+' must be within 0.0005..0.05 m/s')
         if 'd405_acquire_window_sec' in scout:
             value=scout['d405_acquire_window_sec']
             if type(value) not in (int,float) or not 0.5<=value<=5.0:
@@ -84,6 +87,24 @@ def validate(cfg):
             recovery['target_reacquire_sec']>=recovery['wait_timeout_sec']):
         raise ValueError('inconsistent recovery freshness, retry or timing bounds')
     selection = cfg['selection']
+    stop_limit = selection.get('stop_approach_limit')
+    if stop_limit is not None:
+        if (not isinstance(stop_limit, dict) or type(stop_limit.get('max_attempts')) is not int
+                or stop_limit['max_attempts'] < 1):
+            raise ValueError('selection.stop_approach_limit.max_attempts must be a positive integer')
+        distance = stop_limit.get('minimum_displacement_m')
+        if type(distance) not in (int, float) or not math.isfinite(distance) or distance <= 0:
+            raise ValueError('selection.stop_approach_limit.minimum_displacement_m must be finite and positive')
+    retarget = selection.get('d405_retarget')
+    if retarget is not None:
+        if not isinstance(retarget, dict) or type(retarget.get('enabled')) is not bool:
+            raise ValueError('selection.d405_retarget requires a boolean enabled')
+        for key, limit in (('after_hold_sec', recovery['target_reacquire_sec']), ('radius_m', .20)):
+            value = retarget.get(key)
+            if type(value) not in (int, float) or not 0 < value < limit:
+                raise ValueError('selection.d405_retarget.' + key + ' must be positive and below ' + str(limit))
+        if type(retarget.get('max_switches')) is not int or not 1 <= retarget['max_switches'] <= 5:
+            raise ValueError('selection.d405_retarget.max_switches must be an integer from 1 to 5')
     for key, default in (('detection_window_sec', 2.0), ('detection_min_frames', 6),
                          ('detection_min_fraction', 0.60)):
         value = selection.setdefault(key, default)
@@ -93,6 +114,10 @@ def validate(cfg):
         raise ValueError('detection_min_frames must be an integer >=2')
     if selection['detection_min_fraction'] > 1:
         raise ValueError('detection_min_fraction must be within (0,1]')
+    if 'd435_detection_min_fraction' in selection:
+        value = selection['d435_detection_min_fraction']
+        if type(value) not in (int, float) or not 0 < value <= 1:
+            raise ValueError('selection.d435_detection_min_fraction must be within (0,1]')
     for section,key in [('patrol','control_rate_hz'),('selection','rate_hz'),
                         ('mechanism','command_lease_sec'),('navigation','odom_timeout_sec')]:
         if cfg[section][key]<=0:
@@ -119,6 +144,7 @@ def validate(cfg):
         raise ValueError('recovery.mission_lease_recovery must be boolean')
     for settings,key in (
             (recovery,'grab_wait_timeout_sec'),
+            (recovery,'dxl_feedback_fault_sec'),
             (nav,'grab_hold_displacement_m'),(nav,'grab_hold_yaw_deg'),
             (nav,'grab_hold_linear_m_s'),(nav,'grab_hold_angular_rad_s')):
         if key in settings:
@@ -132,6 +158,8 @@ def validate(cfg):
         for name in ('min_forward_command_m_s', 'min_reverse_command_m_s'):
             if name in straight:
                 command_floor(str(straight[name]), name)
+        if 'start_direction' in straight:
+            parse_start_direction(straight['start_direction'])
     for key in ('action_name','frame_id','input_velocity_topic','output_velocity_topic','odom_topic'):
         if not isinstance(nav[key],str) or not nav[key].strip():
             raise ValueError('navigation.'+key+' must be a nonempty string')

@@ -887,7 +887,10 @@ class RealtimeTomatoDetector(Node):
             return
         self.servo.hold()
         if reason not in ('confirming_near_depth', 'near_depth_unstable_hold', 'locking_initial_distance'):
-            self.servo.reject_approach_observation()
+            transient_lock_loss = (reason == 'target_lost_or_ambiguous' and
+                                   getattr(self, 'mission', None) is not None and
+                                   self.servo.keep_depth_on_lock_gap)
+            self.servo.reject_approach_observation(preserve_depth=transient_lock_loss)
         if self.servo.distance is None and reason != 'locking_initial_distance':
             self.servo.depths.clear()
         if xy_only:
@@ -1110,7 +1113,7 @@ class RealtimeTomatoDetector(Node):
                         self.config['cutting']['perception']['ee_feedback_max_age_sec'] else ee[0], fresh)
                 self.cut_scene_pub.publish(String(data=json.dumps(scene, allow_nan=False)))
             elif getattr(self, 'mission', None) is not None:
-                selected = self.mission.select(detections, depth_image, stamp, age)
+                selected = self.mission.select(detections, depth_image, stamp, age, pose)
             else:
                 selected = self.servo.select(detections, stamp) if can_associate else None
             if getattr(self, 'hook_observations', None) is not None:
@@ -1118,7 +1121,8 @@ class RealtimeTomatoDetector(Node):
                 patrol = None
                 if mission is not None and mission.current is not None:
                     patrol = {key: mission.current[key] for key in ('session', 'cycle', 'mode')}
-                    cycle = (patrol['session'], patrol['cycle'])
+                    cycle = (patrol['session'], patrol['cycle'], mission.current.get('target_id'),
+                             mission.current.get('target_fruit_id'))
                     if getattr(self, '_hook_packet_cycle', None) != cycle:
                         self._hook_packet_cycle = cycle
                         self._hook_approach_frames = 0

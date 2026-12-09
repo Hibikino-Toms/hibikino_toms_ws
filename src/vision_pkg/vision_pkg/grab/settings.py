@@ -31,6 +31,10 @@ def load(path):
                 or red["hue_low_max"] >= red["hue_high_min"]):
             raise ValueError("invalid ripe_surface_hsv thresholds")
     cfg.setdefault("entry_replan_shift_m", 0.005)
+    depth_filter_sd = cfg.setdefault("entry_replan_depth_filter_sd_m", 0.0)
+    if (type(depth_filter_sd) not in (int, float)
+            or not math.isfinite(depth_filter_sd) or depth_filter_sd < 0):
+        raise ValueError("entry_replan_depth_filter_sd_m must be finite and non-negative")
     cfg.setdefault("entry_replan_z_tolerance_m", 0.010)
     cfg.setdefault("entry_partial_surface_enabled", False)
     cfg.setdefault("entry_unmasked_surface_enabled", False)
@@ -39,6 +43,9 @@ def load(path):
     cfg["entry_sweep_max_age_sec"] = float(cfg.get("entry_sweep_max_age_sec", maximum_age))
     if not 0 <= cfg["entry_tip_contact_allowance_m"] <= 0.002:
         raise ValueError("entry_tip_contact_allowance_m must be between 0 and 2 mm")
+    cfg["clearance_margin_m"] = float(cfg["clearance_margin_m"])
+    if not math.isfinite(cfg["clearance_margin_m"]) or cfg["clearance_margin_m"] < 0:
+        raise ValueError("clearance_margin_m must be finite and non-negative")
     if not maximum_age <= cfg["entry_sweep_max_age_sec"] <= max(2.0, maximum_age):
         raise ValueError("entry_sweep_max_age_sec must be at least the observation age and at most 2 sec")
     cfg.setdefault("entry_obstacle_max_age_sec", 3.0)
@@ -155,7 +162,6 @@ def load(path):
         "maximum_diameter_m",
         "maximum_sphere_fit_error_m",
         "position_uncertainty_m",
-        "clearance_margin_m",
         "waypoint_step_m",
         "maximum_entry_m",
         "maximum_diameter_change_m",

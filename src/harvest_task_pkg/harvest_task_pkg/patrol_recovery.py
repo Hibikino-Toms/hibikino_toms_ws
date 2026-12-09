@@ -18,7 +18,7 @@ def recovery_kind(reason):
                   'base_moved_during_approach','base_moved_during_hold')
             or reason.startswith(('vision_approach_fault: ','nonfatal_motion_limit: '))):
         return 'abandon_target'
-    if reason in ('straight_odom_stale','straight_no_progress'):
+    if reason == 'straight_odom_stale':
         return 'straight_travel'
     if reason=='mechanism_failed_to_settle':
         return 'realign'

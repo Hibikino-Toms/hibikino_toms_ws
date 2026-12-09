@@ -179,6 +179,47 @@ def test_serial_status_protocol_and_nonblocking_timeout(monkeypatch):
     assert port.write.call_args.args[0]==b'ZSTOP\n'
 
 
+@pytest.mark.parametrize('scenario', ['recover', 'retries_exhausted', 'other_error', 'timeout'])
+def test_serial_startup_retries_only_unknown_protocol_before_first_status(monkeypatch, scenario):
+    from types import SimpleNamespace
+    import serial
+    import serial.tools.list_ports
+    from arm_controller_pkg.modules.z_tracking import SerialZBackend
+
+    unknown = b'ZERR,UNKNOWN_PROTOCOL_EXPECT_ZINFO\n'
+    port = Mock(is_open=True, in_waiting=256)
+    port.read.return_value = b'ZERR,POWER_OFF\n' if scenario == 'other_error' else unknown
+    monkeypatch.setattr(serial.tools.list_ports, 'comports', lambda: [
+        SimpleNamespace(serial_number='test', device='/dev/fake', product='Z_TRACKING_V1')])
+    monkeypatch.setattr(serial, 'Serial', lambda *args, **kwargs: port)
+    warnings = Mock()
+    backend = SerialZBackend({'serial_number': 'test'}, on_startup_retry=warnings)
+
+    if scenario == 'other_error':
+        with pytest.raises(RuntimeError, match='POWER_OFF'):
+            backend.tick(10.)
+        warnings.assert_not_called()
+        return
+
+    assert backend.tick(10.) is None
+    assert backend.tick(10.125) is None
+    assert warnings.call_count == 2
+    if scenario == 'recover':
+        port.read.return_value = b'ZTRACK_V1,STATE,0,0,0,1,1,0,NONE\n'
+        assert backend.tick(10.25)['homed'] is False
+        port.read.return_value = unknown
+        with pytest.raises(RuntimeError, match='UNKNOWN_PROTOCOL_EXPECT_ZINFO'):
+            backend.tick(10.375)
+    elif scenario == 'retries_exhausted':
+        with pytest.raises(RuntimeError, match='UNKNOWN_PROTOCOL_EXPECT_ZINFO'):
+            backend.tick(10.25)
+    else:
+        port.read.return_value = b''
+        with pytest.raises(TimeoutError, match='status timeout'):
+            backend.tick(13.125)
+    assert all(call.args == (b'ZINFO\n',) for call in port.write.call_args_list)
+
+
 def test_hold_callback_invalid_observation_stops_z_but_homing_is_explicit():
     import threading
     from types import SimpleNamespace

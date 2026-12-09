@@ -41,15 +41,26 @@ def build(context):
             action_name=navigation['action_name'],
         )],
     )
+
+    def stop_stack_on_patrol_exit(_event, launch_context):
+        if launch_context.is_shutdown:
+            return []
+        return [Shutdown(reason='Navigation patrol exited')]
+
     return [
         RegisterEventHandler(OnProcessExit(
-            target_action=patrol, on_exit=[Shutdown(reason='Navigation patrol exited')],
+            target_action=patrol, on_exit=stop_stack_on_patrol_exit,
         )),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 FindPackageShare('my_nav_package'), 'launch', 'navigation_with_crawler.launch.py',
             ])),
             condition=IfCondition(LaunchConfiguration('start_stack')),
+            launch_arguments={
+                'localization': LaunchConfiguration('localization'),
+                'use_imu_fusion': LaunchConfiguration('use_imu_fusion'),
+                'imu_fusion_config': LaunchConfiguration('imu_fusion_config'),
+            }.items(),
         ),
         patrol,
     ]
@@ -66,5 +77,17 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'start_stack', default_value='true',
             description='Start Nav2, LiDAR, crawler, and RViz. Set false if already running.'),
+        DeclareLaunchArgument(
+            'localization', default_value='emcl2', choices=['amcl', 'emcl2'],
+            description='Global localization backend.'),
+        DeclareLaunchArgument(
+            'use_imu_fusion', default_value='false',
+            description='Use bias-corrected Livox gyro fused with crawler odometry.'),
+        DeclareLaunchArgument(
+            'imu_fusion_config',
+            default_value=PathJoinSubstitution([
+                FindPackageShare('my_nav_package'), 'config', 'imu_fusion.yaml',
+            ]),
+            description='Bias corrector and EKF parameters.'),
         OpaqueFunction(function=build),
     ])

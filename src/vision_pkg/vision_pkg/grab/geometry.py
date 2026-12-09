@@ -496,7 +496,7 @@ class TomatoObstacles:
 def stem_in_grasp(frame, geometry, tool, degrees, cfg, *, include_neighbours=False,
                   target_centre=None, target_radius=None):
     """Check the space swept and enclosed by both fingers as they close."""
-    stems = frame.metadata.get("grasp_stems", ())
+    stems = frame.metadata.get("grasp_stems", ()) if cfg.get("entry_check_finger_shafts") else ()
     sweep = frame.metadata.get("tomato_sweep") if include_neighbours else None
     if not stems and sweep is None:
         return None
