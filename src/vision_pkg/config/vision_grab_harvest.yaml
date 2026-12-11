@@ -411,6 +411,10 @@ tracking:  # カメラ・アーム追従ノードの設定
     min_mask_pixels: 200  # 熟度判定に必要なマスク画素数
     min_valid_pixels: 100  # 熟度判定に必要な有効画素数
     min_valid_fraction: 0.5  # 必要な有効画素の割合
+    calyx_filter:  # ヘタと判断した緑画素を熟度の集計から除く
+      enabled: true  # D435・D405で有効
+      min_fruit_diameter_px: 24  # 形を判定する果実マスクの面積換算直径の下限（px）
+      max_area_fraction: 0.12  # 除外候補の面積合計が占めてよい果実マスクの割合
   target:  # 画像目標・カメラ座標変換・接近設定
     actual_topic: /arm_xy/actual  # アーム実測値のトピック
     goal_topic: /arm_xy/goal  # 目標位置を受け取るトピック

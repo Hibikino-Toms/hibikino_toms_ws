@@ -49,6 +49,10 @@ ripeness:
   min_mask_pixels: 200
   min_valid_pixels: 100
   min_valid_fraction: 0.50  # Otherwise UNKNOWN, never assume unripe.
+  calyx_filter:  # ヘタと判断した緑画素を熟度の集計から除く
+    enabled: true
+    min_fruit_diameter_px: 24  # 形を判定する果実マスクの面積換算直径の下限（px）
+    max_area_fraction: 0.12  # 除外候補の面積合計が占めてよい果実マスクの割合
 
 target:
   actual_topic: "/arm_xy/actual"

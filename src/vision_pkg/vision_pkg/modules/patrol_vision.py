@@ -209,9 +209,9 @@ class PatrolVision:
                 conf=self.node.confidence,iou=self.node.iou,device=self.node.device,
                 quantize=16 if self.node.half_precision else None,
                 verbose=False)[0]
-            detections=[d for d in self.node._display_detections(result)
-                if d.get('class_name','').lower()==self.node.class_name.lower()]
-            self.node._annotate_ripeness(image,detections)
+            displayed=self.node._display_detections(result)
+            self.node._annotate_ripeness(image,displayed)
+            detections=[d for d in displayed if d.get('class_name','').lower()==self.node.class_name.lower()]
             pose=self._scout_pose()
             metric_count=0
             for detection in detections:
@@ -262,6 +262,7 @@ class PatrolVision:
             if self.node.show_window or self.node.record_video:
                 # Match the exact normalized ROI used by patrol selection so
                 # the operator can see which image region is eligible.
+                self.node._draw_calyx_exclusions(image)
                 draw_scout_roi(image, self.scout_roi, groups)
                 self.scout_preview=image
         except Exception as exc:

@@ -78,12 +78,61 @@ class RealtimeRipeness:
         erosion = integer('mask_erode_px', 1, 0, 10)
         self.kernel = np.ones((2*erosion+1, 2*erosion+1), np.uint8) if erosion else None
 
-    def estimate(self, hsv, mask):
+        calyx = cfg.get('calyx_filter', {})
+        if not isinstance(calyx, dict) or type(calyx.get('enabled', False)) is not bool:
+            raise ValueError('ripeness.calyx_filter must be a mapping with a boolean enabled')
+        self.calyx_enabled = calyx.get('enabled', False)
+        self.calyx_min_diameter_px = _positive(calyx.get('min_fruit_diameter_px', 24),
+                                              'ripeness.calyx_filter.min_fruit_diameter_px')
+        self.calyx_max_area_fraction = _positive(calyx.get('max_area_fraction', .12),
+                                                'ripeness.calyx_filter.max_area_fraction')
+        if self.calyx_max_area_fraction >= 1:
+            raise ValueError('ripeness.calyx_filter.max_area_fraction must be below 1')
+
+    def _calyx_mask(self, roi, mask, fruit_area, red_hue, stem_nearby):
+        diameter = 2 * math.sqrt(fruit_area / math.pi)
+        if diameter < self.calyx_min_diameter_px:
+            return None
+        max_area = self.calyx_max_area_fraction * fruit_area
+        green = cv2.inRange(roi, (35, self.min_saturation, self.min_value), (95, 255, 255))
+        green[(mask == 0) | red_hue] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(green)
+        candidates = [label for label in range(1, count)
+                      if max(6, .006 * fruit_area) <= stats[label, cv2.CC_STAT_AREA] <= max_area
+                      and max(stats[label, cv2.CC_STAT_WIDTH:cv2.CC_STAT_HEIGHT+1]) <= .52 * diameter]
+        if not candidates:
+            return None
+
+        # Zero padding defines the true boundary even if the fruit touches the crop.
+        fruit_distance = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+        green_distance = cv2.distanceTransform(np.pad(green, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+        selected = np.zeros(count, dtype=bool)
+        for label in candidates:
+            x, y, width, height, _ = stats[label]
+            box = np.s_[y:y+height, x:x+width]
+            component = labels[box] == label
+            depth_from_edge = fruit_distance[box][component]
+            width_estimate = 2 * green_distance[box][component].max()
+            if width_estimate > .22 * diameter:
+                continue
+            connected_to_stem = stem_nearby is not None and np.any(stem_nearby[box] & component)
+            # A thin region reaching in from a localized base is stronger evidence
+            # than green that only follows the fruit boundary.
+            rooted_inward = (depth_from_edge.min() <= 1.5 and depth_from_edge.max() >= .10 * diameter
+                             and max(width, height) >= 1.8 * width_estimate
+                             and np.count_nonzero(depth_from_edge <= 1.5) <= .25 * len(depth_from_edge))
+            selected[label] = connected_to_stem or rooted_inward
+        if not np.any(selected) or stats[selected, cv2.CC_STAT_AREA].sum() > max_area:
+            return None
+        return selected[labels]
+
+    def estimate(self, hsv, mask, *, stem_nearby=None, calyx_contours=None):
         result = dict(metric='red_fraction_of_valid_mask_pixels', score=None,
                       is_ripe=None, status='UNKNOWN', reason='mask_missing',
                       threshold=self.threshold, uncertainty_margin=self.margin,
                       mask_pixels=0, sample_pixels=0, valid_pixels=0,
-                      valid_fraction=None, red_pixels=0)
+                      valid_fraction=None, red_pixels=0,
+                      calyx_excluded_pixels=0, score_before_calyx_filter=None)
         if not self.enabled:
             return dict(result, status='DISABLED', reason='disabled')
         if mask is None:
@@ -97,7 +146,9 @@ class RealtimeRipeness:
         if mask_pixels < self.min_mask_pixels:
             return dict(result, reason='mask_too_small')
         x, y, width, height = cv2.boundingRect(mask)
-        sample = mask[y:y+height, x:x+width]
+        region = np.s_[y:y+height, x:x+width]
+        fruit_mask = mask[region]
+        sample = fruit_mask
         if self.kernel is not None:
             sample = cv2.erode(sample, self.kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
         sample = sample.astype(bool)
@@ -105,7 +156,7 @@ class RealtimeRipeness:
         result['sample_pixels'] = sample_pixels
         if sample_pixels < self.min_valid_pixels:
             return dict(result, reason='eroded_mask_too_small')
-        roi = hsv[y:y+height, x:x+width]
+        roi = hsv[region]
         hue, saturation, value = roi[..., 0], roi[..., 1], roi[..., 2]
         valid = sample & (saturation >= self.min_saturation) & (value >= self.min_value)
         valid_pixels = int(np.count_nonzero(valid))
@@ -113,9 +164,27 @@ class RealtimeRipeness:
         result.update(valid_pixels=valid_pixels, valid_fraction=valid_fraction)
         if valid_pixels < self.min_valid_pixels or valid_fraction < self.min_valid_fraction:
             return dict(result, reason='insufficient_color_pixels')
-        red_pixels = int(np.count_nonzero(valid & ((hue <= self.hue_low_max) |
-                                                    (hue >= self.hue_high_min))))
+        red_hue = (hue <= self.hue_low_max) | (hue >= self.hue_high_min)
+        red_pixels = int(np.count_nonzero(valid & red_hue))
         score = red_pixels/valid_pixels
+        if self.calyx_enabled:
+            calyx = self._calyx_mask(roi, fruit_mask, mask_pixels, red_hue,
+                                     None if stem_nearby is None else stem_nearby[region])
+            if calyx is not None:
+                excluded = valid & calyx
+                removed = int(np.count_nonzero(excluded))
+                remaining = valid_pixels - removed
+                remaining_sample = sample_pixels - removed
+                if (removed and remaining >= self.min_valid_pixels and
+                        remaining / remaining_sample >= self.min_valid_fraction):
+                    result.update(calyx_excluded_pixels=removed, score_before_calyx_filter=score,
+                                  sample_pixels=remaining_sample, valid_pixels=remaining,
+                                  valid_fraction=remaining / remaining_sample)
+                    score = red_pixels / remaining
+                    if calyx_contours is not None:
+                        contours, _ = cv2.findContours(excluded.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                                       cv2.CHAIN_APPROX_SIMPLE, offset=(x, y))
+                        calyx_contours.extend(contours)
         if score >= self.threshold+self.margin:
             status, is_ripe = 'RIPE', True
         elif score < self.threshold-self.margin:
@@ -702,14 +771,26 @@ class RealtimeTomatoDetector(Node):
         return robust_depth(depth_image, mask, (u, v), self.depth_scale, self.target_cfg)
 
     def _annotate_ripeness(self, image, detections):
-        # One conversion per original frame, BEFORE overlay/boxes/text. Only
-        # fruit pixels enter this estimate; stems never get a ripeness score.
+        # Work on the original frame so overlays cannot affect the color score.
         fruits = [det for det in detections
                   if det.get('class_name', self.class_name).lower() == self.class_name.lower()]
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV) if self.ripeness.enabled and fruits else None
+        self.calyx_contours = []
+        calyx_contours = self.calyx_contours if self.show_window or self.record_video else None
+        stem_nearby = None
+        if hsv is not None and self.ripeness.calyx_enabled:
+            for det in detections:
+                mask = det.get('mask')
+                if det.get('class_name', '').casefold() == 'peduncle' and mask is not None:
+                    if stem_nearby is None:
+                        stem_nearby = np.zeros(image.shape[:2], dtype=np.uint8)
+                    stem_nearby |= mask
+            if stem_nearby is not None:
+                stem_nearby = cv2.dilate(stem_nearby, np.ones((5, 5), np.uint8)).astype(bool)
         summaries = []
         for det in fruits:
-            det['ripeness'] = self.ripeness.estimate(hsv, det.get('mask'))
+            det['ripeness'] = self.ripeness.estimate(hsv, det.get('mask'), stem_nearby=stem_nearby,
+                                                      calyx_contours=calyx_contours)
             summaries.append(dict(center=[float(v) for v in det['center']],
                                   bbox=[float(v) for v in det['box']], **det['ripeness']))
         self.diag.update(ripeness_enabled=self.ripeness.enabled,
@@ -1393,6 +1474,12 @@ class RealtimeTomatoDetector(Node):
                 contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL,
                                                cv2.CHAIN_APPROX_SIMPLE)
                 cv2.drawContours(image, contours, -1, color, 1)
+        self._draw_calyx_exclusions(image)
+
+    def _draw_calyx_exclusions(self, image):
+        contours = getattr(self, 'calyx_contours', ())
+        if contours:
+            cv2.drawContours(image, contours, -1, (255, 200, 0), 1)
 
     def _draw_detection_labels(self, image, detections, selected=None):
         for det in detections:
