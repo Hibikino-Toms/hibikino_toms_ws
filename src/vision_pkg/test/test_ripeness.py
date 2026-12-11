@@ -1,7 +1,11 @@
+from pathlib import Path
+
 import cv2
 import numpy as np
+import yaml
 
-from vision_pkg.vison_sevice_realtime import RealtimeRipeness
+from vision_pkg.modules.realtime_ripeness import RealtimeRipeness, ripeness_config_for
+from vision_pkg.vison_sevice_realtime import load_realtime_config
 
 
 def estimate(hsv, mask, *, enabled=True, stem=None, contours=None):
@@ -61,3 +65,48 @@ def test_small_fruit_keeps_original_estimate_even_with_peduncle_support():
     stem[40, 53] = True
 
     assert estimate(hsv, mask, stem=stem) == estimate(hsv, mask, enabled=False)
+
+
+def test_harvest_and_both_previews_use_the_camera_profile(tmp_path):
+    directory = Path(__file__).resolve().parents[1] / 'config'
+    unified_path = directory / 'vision_grab_harvest.yaml'
+    unified = yaml.safe_load(unified_path.read_text())
+    effective_path = tmp_path / 'grab_tracking.yaml'
+    effective_path.write_text(yaml.safe_dump(unified['tracking']))
+
+    d405_path, d405, _ = load_realtime_config(directory, '', 'd405')
+    d435_path, d435, _ = load_realtime_config(directory, '', 'd435')
+    _, effective, _ = load_realtime_config(directory, str(effective_path), 'd405')
+    _, explicit, _ = load_realtime_config(directory, str(unified_path), 'd405')
+    _, legacy, _ = load_realtime_config(directory, str(d405_path), 'd405')
+
+    assert d405_path.name == 'realtime_detector.yaml'
+    assert d435_path == unified_path
+    assert d405['ripeness'] == effective['ripeness'] == explicit['ripeness']
+    assert ripeness_config_for(d435, 'd435') == ripeness_config_for(effective, 'd435')
+    assert RealtimeRipeness(legacy['ripeness']).threshold == .6
+
+    hsv, mask = fruit()
+    hsv[34:44, 52:55] = (55, 200, 170)
+    tuned = RealtimeRipeness(d405['ripeness'])
+    scout = RealtimeRipeness(ripeness_config_for(d435, 'd435'))
+    detail = {}
+    assert tuned.estimate(hsv, mask, calyx_diagnostics=detail)['calyx_excluded_pixels'] == 30
+    assert scout.estimate(hsv, mask)['calyx_excluded_pixels'] == 0
+    assert detail['state'] == 'excluded'
+    assert detail['component_details'][0]['bbox_xywh'] == [52, 34, 3, 10]
+
+
+def test_calyx_root_distance_and_edge_contact_width_are_independent():
+    hsv, mask = fruit()
+    hsv[34:44, 52:55] = (55, 200, 170)
+    calyx = dict(enabled=True, root_edge_distance_px=40, edge_contact_distance_px=1.5)
+    ripeness = RealtimeRipeness({'calyx_filter': calyx})
+    assert ripeness.estimate(hsv, mask)['calyx_excluded_pixels'] == 30
+
+    calyx['edge_contact_distance_px'] = 40
+    ripeness = RealtimeRipeness({'calyx_filter': calyx})
+    diagnostic = {}
+    assert ripeness.estimate(hsv, mask, calyx_diagnostics=diagnostic)['calyx_excluded_pixels'] == 0
+    conditions = diagnostic['component_details'][0]['root_conditions']
+    assert conditions['starts_near_edge'] and not conditions['limited_edge_contact']

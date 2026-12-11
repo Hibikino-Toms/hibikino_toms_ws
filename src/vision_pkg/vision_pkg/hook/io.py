@@ -87,6 +87,55 @@ class CameraSource:
     def close(self):self.pipeline.stop()
 
 
+def _encode_detections(detections, *, include_holes=False):
+    import cv2
+
+    mode = cv2.RETR_LIST if include_holes else cv2.RETR_EXTERNAL
+    encoded = []
+    for detection in detections:
+        item = {key: plain(value) for key, value in detection.items() if key != 'mask'}
+        mask = detection.get('mask')
+        if mask is not None:
+            contours, _ = cv2.findContours(mask.astype(np.uint8), mode, cv2.CHAIN_APPROX_SIMPLE)
+            item['polygons'] = [contour[:, 0].tolist() for contour in contours]
+        encoded.append(item)
+    return encoded
+
+
+class D435PreviewPublisher:
+    """Publish synchronized raw color and masks for standalone D435 replay."""
+
+    def __init__(self, node):
+        from cv_bridge import CvBridge
+        from sensor_msgs.msg import Image
+        from std_msgs.msg import String
+
+        self.rgb = node.create_publisher(Image, '/vision/d435/rgb', 1)
+        self.packet = node.create_publisher(String, '/vision/d435/detections', 1)
+        self.bridge = CvBridge()
+
+    def publish(self, image, capture_ns, detections):
+        from builtin_interfaces.msg import Time
+        from std_msgs.msg import Header, String
+
+        rgb_requested = self.rgb.get_subscription_count() > 0
+        masks_requested = self.packet.get_subscription_count() > 0
+        if not (rgb_requested or masks_requested):
+            return
+
+        sec, nanosec = divmod(capture_ns, 1_000_000_000)
+        frame_id = 'd435_color_optical'
+        if rgb_requested:
+            rgb = self.bridge.cv2_to_imgmsg(image, 'bgr8')
+            rgb.header = Header(stamp=Time(sec=sec, nanosec=nanosec), frame_id=frame_id)
+            self.rgb.publish(rgb)
+        if masks_requested:
+            packet = dict(sec=sec, nanosec=nanosec, frame_id=frame_id,
+                          width=image.shape[1], height=image.shape[0],
+                          detections=_encode_detections(detections, include_holes=True))
+            self.packet.publish(String(data=json.dumps(packet, allow_nan=False)))
+
+
 class ObservationPublisher:
     """Optional realtime-detector side channel; owns no camera and no motor.
 
@@ -104,7 +153,6 @@ class ObservationPublisher:
         self.bridge=CvBridge()
 
     def publish(self,image,depth_m,intr,stamp,detections,synthetic=False,patrol=None):
-        import cv2
         from sensor_msgs.msg import CameraInfo
         from std_msgs.msg import String
         from std_msgs.msg import Header
@@ -116,16 +164,10 @@ class ObservationPublisher:
         info.k=[intr.fx,0.,intr.ppx,0.,intr.fy,intr.ppy,0.,0.,1.]
         # Keep SDK distortion enum explicit in packet; not all RealSense inverse
         # Brown models have a ROS CameraInfo distortion_model equivalent.
-        dets=[]
-        for d in detections:
-            item={k:plain(v) for k,v in d.items() if k!='mask'}
-            if d.get('mask') is not None:
-                contours,_=cv2.findContours(d['mask'].astype(np.uint8),cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-                item['polygons']=[c[:,0].tolist() for c in contours]
-            dets.append(item)
         packet=dict(sec=header.stamp.sec,nanosec=header.stamp.nanosec,frame_id=header.frame_id,
             synthetic=bool(synthetic),
-            detections=dets,distortion=dict(model=str(intr.model),coeffs=list(intr.coeffs)))
+            detections=_encode_detections(detections),
+            distortion=dict(model=str(intr.model),coeffs=list(intr.coeffs)))
         if patrol is not None:
             packet['patrol'] = patrol
         self.rgb.publish(rgb);self.depth.publish(depth);self.info.publish(info)

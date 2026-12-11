@@ -30,6 +30,7 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool, Empty, String
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from .modules.cluster_observer import selection_roi_ratio
+from .modules.realtime_ripeness import RealtimeRipeness, ripeness_config_for
 from .modules.image_servo import ImageServo, resolve_weights, robust_depth, rotation, deduplicate_masks
 
 
@@ -40,159 +41,28 @@ def _positive(value, name):
     return value
 
 
-class RealtimeRipeness:
-    """Visible-surface red fraction; independent of the legacy ripeness judge."""
-    def __init__(self, cfg):
-        if not isinstance(cfg, dict):
-            raise ValueError('ripeness must be a mapping')
-        self.enabled = cfg.get('enabled', True)
-        if type(self.enabled) is not bool:
-            raise ValueError('ripeness.enabled must be true or false')
+def load_realtime_config(config_directory, config_file, camera_view):
+    def read(path):
+        with path.open(encoding='utf-8') as stream:
+            config = yaml.safe_load(stream)
+        if not isinstance(config, dict):
+            raise ValueError(f'{path} must contain a YAML mapping')
+        return config
 
-        def fraction(name, default):
-            raw = cfg.get(name, default)
-            value = float(raw)
-            if isinstance(raw, bool) or not math.isfinite(value) or not 0 <= value <= 1:
-                raise ValueError(f'ripeness.{name} must be finite within 0..1')
-            return value
-
-        def integer(name, default, low, high):
-            value = cfg.get(name, default)
-            if type(value) is not int or not low <= value <= high:
-                raise ValueError(f'ripeness.{name} must be an integer within {low}..{high}')
-            return value
-
-        self.threshold = fraction('ripe_threshold', .60)
-        self.margin = fraction('uncertainty_margin', .05)
-        if self.margin > min(self.threshold, 1-self.threshold):
-            raise ValueError('ripeness threshold +/- uncertainty_margin must stay within 0..1')
-        self.hue_low_max = integer('hue_low_max', 10, 0, 178)
-        self.hue_high_min = integer('hue_high_min', 170, 1, 179)
-        if self.hue_low_max >= self.hue_high_min:
-            raise ValueError('ripeness red hue bands must not overlap')
-        self.min_saturation = integer('min_saturation', 60, 1, 255)
-        self.min_value = integer('min_value', 40, 1, 255)
-        self.min_mask_pixels = integer('min_mask_pixels', 200, 1, 100000000)
-        self.min_valid_pixels = integer('min_valid_pixels', 100, 1, 100000000)
-        self.min_valid_fraction = fraction('min_valid_fraction', .50)
-        erosion = integer('mask_erode_px', 1, 0, 10)
-        self.kernel = np.ones((2*erosion+1, 2*erosion+1), np.uint8) if erosion else None
-
-        calyx = cfg.get('calyx_filter', {})
-        if not isinstance(calyx, dict) or type(calyx.get('enabled', False)) is not bool:
-            raise ValueError('ripeness.calyx_filter must be a mapping with a boolean enabled')
-        self.calyx_enabled = calyx.get('enabled', False)
-        self.calyx_min_diameter_px = _positive(calyx.get('min_fruit_diameter_px', 24),
-                                              'ripeness.calyx_filter.min_fruit_diameter_px')
-        self.calyx_max_area_fraction = _positive(calyx.get('max_area_fraction', .12),
-                                                'ripeness.calyx_filter.max_area_fraction')
-        if self.calyx_max_area_fraction >= 1:
-            raise ValueError('ripeness.calyx_filter.max_area_fraction must be below 1')
-
-    def _calyx_mask(self, roi, mask, fruit_area, red_hue, stem_nearby):
-        diameter = 2 * math.sqrt(fruit_area / math.pi)
-        if diameter < self.calyx_min_diameter_px:
-            return None
-        max_area = self.calyx_max_area_fraction * fruit_area
-        green = cv2.inRange(roi, (35, self.min_saturation, self.min_value), (95, 255, 255))
-        green[(mask == 0) | red_hue] = 0
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(green)
-        candidates = [label for label in range(1, count)
-                      if max(6, .006 * fruit_area) <= stats[label, cv2.CC_STAT_AREA] <= max_area
-                      and max(stats[label, cv2.CC_STAT_WIDTH:cv2.CC_STAT_HEIGHT+1]) <= .52 * diameter]
-        if not candidates:
-            return None
-
-        # Zero padding defines the true boundary even if the fruit touches the crop.
-        fruit_distance = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
-        green_distance = cv2.distanceTransform(np.pad(green, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
-        selected = np.zeros(count, dtype=bool)
-        for label in candidates:
-            x, y, width, height, _ = stats[label]
-            box = np.s_[y:y+height, x:x+width]
-            component = labels[box] == label
-            depth_from_edge = fruit_distance[box][component]
-            width_estimate = 2 * green_distance[box][component].max()
-            if width_estimate > .22 * diameter:
-                continue
-            connected_to_stem = stem_nearby is not None and np.any(stem_nearby[box] & component)
-            # A thin region reaching in from a localized base is stronger evidence
-            # than green that only follows the fruit boundary.
-            rooted_inward = (depth_from_edge.min() <= 1.5 and depth_from_edge.max() >= .10 * diameter
-                             and max(width, height) >= 1.8 * width_estimate
-                             and np.count_nonzero(depth_from_edge <= 1.5) <= .25 * len(depth_from_edge))
-            selected[label] = connected_to_stem or rooted_inward
-        if not np.any(selected) or stats[selected, cv2.CC_STAT_AREA].sum() > max_area:
-            return None
-        return selected[labels]
-
-    def estimate(self, hsv, mask, *, stem_nearby=None, calyx_contours=None):
-        result = dict(metric='red_fraction_of_valid_mask_pixels', score=None,
-                      is_ripe=None, status='UNKNOWN', reason='mask_missing',
-                      threshold=self.threshold, uncertainty_margin=self.margin,
-                      mask_pixels=0, sample_pixels=0, valid_pixels=0,
-                      valid_fraction=None, red_pixels=0,
-                      calyx_excluded_pixels=0, score_before_calyx_filter=None)
-        if not self.enabled:
-            return dict(result, status='DISABLED', reason='disabled')
-        if mask is None:
-            return result  # Do not substitute a bbox containing background.
-        mask = np.asarray(mask)
-        if mask.shape != hsv.shape[:2] or not np.isfinite(mask).all():
-            return dict(result, reason='invalid_mask')
-        mask = mask.astype(np.uint8)
-        mask_pixels = int(np.count_nonzero(mask))
-        result['mask_pixels'] = mask_pixels
-        if mask_pixels < self.min_mask_pixels:
-            return dict(result, reason='mask_too_small')
-        x, y, width, height = cv2.boundingRect(mask)
-        region = np.s_[y:y+height, x:x+width]
-        fruit_mask = mask[region]
-        sample = fruit_mask
-        if self.kernel is not None:
-            sample = cv2.erode(sample, self.kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
-        sample = sample.astype(bool)
-        sample_pixels = int(np.count_nonzero(sample))
-        result['sample_pixels'] = sample_pixels
-        if sample_pixels < self.min_valid_pixels:
-            return dict(result, reason='eroded_mask_too_small')
-        roi = hsv[region]
-        hue, saturation, value = roi[..., 0], roi[..., 1], roi[..., 2]
-        valid = sample & (saturation >= self.min_saturation) & (value >= self.min_value)
-        valid_pixels = int(np.count_nonzero(valid))
-        valid_fraction = valid_pixels/sample_pixels
-        result.update(valid_pixels=valid_pixels, valid_fraction=valid_fraction)
-        if valid_pixels < self.min_valid_pixels or valid_fraction < self.min_valid_fraction:
-            return dict(result, reason='insufficient_color_pixels')
-        red_hue = (hue <= self.hue_low_max) | (hue >= self.hue_high_min)
-        red_pixels = int(np.count_nonzero(valid & red_hue))
-        score = red_pixels/valid_pixels
-        if self.calyx_enabled:
-            calyx = self._calyx_mask(roi, fruit_mask, mask_pixels, red_hue,
-                                     None if stem_nearby is None else stem_nearby[region])
-            if calyx is not None:
-                excluded = valid & calyx
-                removed = int(np.count_nonzero(excluded))
-                remaining = valid_pixels - removed
-                remaining_sample = sample_pixels - removed
-                if (removed and remaining >= self.min_valid_pixels and
-                        remaining / remaining_sample >= self.min_valid_fraction):
-                    result.update(calyx_excluded_pixels=removed, score_before_calyx_filter=score,
-                                  sample_pixels=remaining_sample, valid_pixels=remaining,
-                                  valid_fraction=remaining / remaining_sample)
-                    score = red_pixels / remaining
-                    if calyx_contours is not None:
-                        contours, _ = cv2.findContours(excluded.astype(np.uint8), cv2.RETR_EXTERNAL,
-                                                       cv2.CHAIN_APPROX_SIMPLE, offset=(x, y))
-                        calyx_contours.extend(contours)
-        if score >= self.threshold+self.margin:
-            status, is_ripe = 'RIPE', True
-        elif score < self.threshold-self.margin:
-            status, is_ripe = 'UNRIPE', False
-        else:
-            status, is_ripe = 'UNCERTAIN', None
-        return dict(result, score=score, red_pixels=red_pixels,
-                    is_ripe=is_ripe, status=status, reason='ok')
+    unified_path = config_directory / 'vision_grab_harvest.yaml'
+    default_path = unified_path if camera_view == 'd435' else config_directory / 'realtime_detector.yaml'
+    path = Path(config_file or default_path).expanduser().resolve()
+    config = read(path)
+    if config.get('config_schema') == 'vision_grab_harvest/v1':
+        return path, config['tracking'], config['patrol']
+    if camera_view == 'd435':
+        raise ValueError('camera_view=d435 requires a vision_grab_harvest/v1 config')
+    if not config_file:
+        # Keep the standalone detector and camera settings. Share just the
+        # ripeness calibration with the harvest launch.
+        tracking = read(unified_path)['tracking']
+        config['ripeness'] = ripeness_config_for(tracking, 'd405')
+    return path, config, None
 
 
 class RealtimeTomatoDetector(Node):
@@ -204,23 +74,12 @@ class RealtimeTomatoDetector(Node):
             raise ValueError("camera_view must be d405 or d435")
         self.scout_preview_only = camera_view == "d435"
         self.camera_label = camera_view.upper()
-        default_config = (Path(get_package_share_directory("vision_pkg")) / "config" /
-                          ("vision_grab_harvest.yaml" if self.scout_preview_only else "realtime_detector.yaml"))
-        self.declare_parameter("config_file", str(default_config))
+        config_directory = Path(get_package_share_directory('vision_pkg')) / 'config'
+        self.declare_parameter('config_file', '')
         config_file = self.get_parameter("config_file").value
-        if not config_file:
-            raise RuntimeError(f"config_file is empty; expected {default_config}")
-        self.config_path = Path(config_file).expanduser().resolve()
-        with self.config_path.open(encoding="utf-8") as stream:
-            self.config = yaml.safe_load(stream)
-        if not isinstance(self.config, dict):
-            raise ValueError("realtime detector config must be a YAML mapping")
+        self.config_path, self.config, patrol_cfg = load_realtime_config(config_directory, config_file, camera_view)
         cfg = self.config
-        scout_cfg = None
-        if self.scout_preview_only:
-            patrol_cfg = cfg["patrol"]
-            scout_cfg = patrol_cfg["scout_camera"]
-            cfg = cfg["tracking"]
+        scout_cfg = patrol_cfg['scout_camera'] if self.scout_preview_only else None
 
         self.camera_cfg = scout_cfg if self.scout_preview_only else cfg["camera"]
         self.detector_cfg = cfg["detector"]
@@ -255,7 +114,9 @@ class RealtimeTomatoDetector(Node):
         self.mask_alpha = float(visualization.get('mask_alpha', .35))
         if not math.isfinite(self.mask_alpha) or not 0 <= self.mask_alpha <= 1:
             raise ValueError('visualization.mask_alpha must be finite within 0..1')
-        self.ripeness = RealtimeRipeness(cfg.get('ripeness', {}))
+        self.ripeness = RealtimeRipeness(ripeness_config_for(cfg, camera_view))
+        self.scout_ripeness = (self.ripeness if self.scout_preview_only else
+                               RealtimeRipeness(ripeness_config_for(cfg, 'd435')))
         self.confidence = float(self.detector_cfg.get("confidence", 0.25))
         self.iou = float(self.detector_cfg.get("iou", 0.45))
         self.duplicate_cfg = self.detector_cfg.get('duplicate_masks', {})
@@ -288,6 +149,7 @@ class RealtimeTomatoDetector(Node):
         self.pipeline = None
         self.window_created = False
         self.diag = {}
+        self.diag_pub = self.create_publisher(String, '/vision/servo_diagnostics', 10)
         self.frame_count = 0
         self.last_rate_log = time.monotonic()
         self.last_direction_log = time.monotonic()
@@ -325,8 +187,10 @@ class RealtimeTomatoDetector(Node):
             self._load_detector(weights)
 
         if self.scout_preview_only:
+            from .hook.io import D435PreviewPublisher
             from .modules.cluster_observer import ClusterObserver
 
+            self.d435_preview_publisher = D435PreviewPublisher(self)
             self.scout_roi = selection_roi_ratio(patrol_cfg["selection"], "d435")
             self.preview_observer = ClusterObserver(
                 patrol_cfg["clusters"], self.width, self.height,
@@ -398,7 +262,6 @@ class RealtimeTomatoDetector(Node):
         self.hold_pub = self.create_publisher(Empty, "/arm_xy/hold", 1)
         self.xy_hold_pub = self.create_publisher(Empty, '/arm_xy/xy_hold', 1)
         self.vision_hold_pub = self.create_publisher(String, '/arm_xy/vision_hold', 1)
-        self.diag_pub = self.create_publisher(String, "/vision/servo_diagnostics", 10)
         self.ready_sub = self.create_subscription(Bool, "/arm_xy/ready", self.ready_callback,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                        reliability=ReliabilityPolicy.RELIABLE))
@@ -770,15 +633,17 @@ class RealtimeTomatoDetector(Node):
     def _depth_at(self, depth_image, u, v, mask):
         return robust_depth(depth_image, mask, (u, v), self.depth_scale, self.target_cfg)
 
-    def _annotate_ripeness(self, image, detections):
+    def _annotate_ripeness(self, image, detections, *, camera=None):
         # Work on the original frame so overlays cannot affect the color score.
+        camera = camera or self.camera_label.lower()
+        ripeness = self.scout_ripeness if camera == 'd435' else self.ripeness
         fruits = [det for det in detections
                   if det.get('class_name', self.class_name).lower() == self.class_name.lower()]
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV) if self.ripeness.enabled and fruits else None
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV) if ripeness.enabled and fruits else None
         self.calyx_contours = []
         calyx_contours = self.calyx_contours if self.show_window or self.record_video else None
         stem_nearby = None
-        if hsv is not None and self.ripeness.calyx_enabled:
+        if hsv is not None and ripeness.calyx_enabled:
             for det in detections:
                 mask = det.get('mask')
                 if det.get('class_name', '').casefold() == 'peduncle' and mask is not None:
@@ -786,15 +651,19 @@ class RealtimeTomatoDetector(Node):
                         stem_nearby = np.zeros(image.shape[:2], dtype=np.uint8)
                     stem_nearby |= mask
             if stem_nearby is not None:
-                stem_nearby = cv2.dilate(stem_nearby, np.ones((5, 5), np.uint8)).astype(bool)
+                stem_nearby = cv2.dilate(stem_nearby, ripeness.calyx_stem_kernel).astype(bool)
         summaries = []
         for det in fruits:
-            det['ripeness'] = self.ripeness.estimate(hsv, det.get('mask'), stem_nearby=stem_nearby,
-                                                      calyx_contours=calyx_contours)
-            summaries.append(dict(center=[float(v) for v in det['center']],
-                                  bbox=[float(v) for v in det['box']], **det['ripeness']))
-        self.diag.update(ripeness_enabled=self.ripeness.enabled,
-                         ripeness_threshold=self.ripeness.threshold,
+            details = {} if ripeness.component_diagnostics else None
+            det['ripeness'] = ripeness.estimate(hsv, det.get('mask'), stem_nearby=stem_nearby,
+                                                calyx_contours=calyx_contours, calyx_diagnostics=details)
+            summary = dict(center=[float(v) for v in det['center']],
+                           bbox=[float(v) for v in det['box']], **det['ripeness'])
+            if details is not None:
+                summary['calyx_diagnostics'] = details
+            summaries.append(summary)
+        self.diag.update(ripeness_camera=camera, ripeness_enabled=ripeness.enabled,
+                         ripeness_threshold=ripeness.threshold,
                          tomato_ripeness=summaries)
 
     def _capture_pose(self, stamp):
@@ -1034,6 +903,9 @@ class RealtimeTomatoDetector(Node):
                         self.get_logger().warning(f"D435 reopen failed: {exc}")
             return
         self.last_frame_time = now
+        capture_ns = self.get_clock().now().nanoseconds
+        if color.get_frame_timestamp_domain() in (rs.timestamp_domain.system_time, rs.timestamp_domain.global_time):
+            capture_ns += round((color.get_timestamp() / 1000. - time.time()) * 1e9)
         image = self._color_image(color)
         result = self.model.predict(
             source=image, imgsz=self.image_size, conf=self.confidence,
@@ -1042,6 +914,13 @@ class RealtimeTomatoDetector(Node):
         )[0]
         detections = self._display_detections(result)
         self._annotate_ripeness(image, detections)
+        self.diag.update(capture_stamp=capture_ns / 1e9, stamp=self.get_clock().now().nanoseconds / 1e9)
+        if rclpy.ok():
+            try:
+                self.d435_preview_publisher.publish(image, capture_ns, detections)
+            except Exception as exc:
+                self.get_logger().warning(f'D435 preview recording failed: {exc}', throttle_duration_sec=5.)
+            self.diag_pub.publish(String(data=json.dumps(self.diag, allow_nan=False)))
         fruits = [det for det in detections
                   if det["class_name"].lower() == self.class_name.lower()]
         groups, _ = self.preview_observer.update(fruits, now, use_depth=False)

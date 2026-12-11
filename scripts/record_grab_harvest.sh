@@ -3,6 +3,7 @@ set -o pipefail
 
 workspace_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 records_dir="$workspace_root/records"
+unified_config="$workspace_root/src/vision_pkg/config/vision_grab_harvest.yaml"
 recover=false
 resume=false
 record_args=()
@@ -60,6 +61,7 @@ for arg in "${record_args[@]}"; do
       '  --nav2-imu  Use Nav2 with wheel speed and bias-corrected Livox gyro fusion.' \
       '              Both Nav2 modes default to EMCL2. Add localization:=amcl to select AMCL.' \
       '  With neither option, use a physically fixed base in stationary mode.' \
+      '  Uses the D405/D435 ripeness settings in vision_grab_harvest.yaml by default.' \
       '  Arm, Y, Z and EE prepare automatically. Send /patrol/start after READY_TO_START.' \
       '  Override with prepare_on_launch:=false for manual initialization.'
     exit 0
@@ -302,6 +304,7 @@ fi
 exec {launch_output}> >(env --ignore-signal=INT,QUIT tee "$log_file" 9>&-)
 launch_log_pid=$!
 setsid env --default-signal=INT,QUIT ros2 launch vision_pkg vision_grab_harvest.launch.py \
+  unified_config:="$unified_config" \
   backend:=can_mixed \
   synthetic_camera:=false \
   auto_start:=false \

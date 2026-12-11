@@ -206,8 +206,7 @@ YOLOEは `display_classes` のテキスト特徴を起動時に設定します�
 熟度の目安を計算します。参考元 `vision_service.py`、`modules/ripeness_judge.py`、
 `modules/ripeness_th.txt` は変更せず、旧経路の判定も維持します。ノードの追加はありません。
 
-設定は統合YAML `config/vision_xy_tracking.yaml` の `ripeness` ブロックです。
-認識単独launchでは `config/realtime_detector.yaml` の同名ブロックを使用します。
+収穫用と認識単独起動の既定の熟度設定は `config/vision_grab_harvest.yaml` の `tracking.ripeness` です。D435では `tracking.d435_ripeness` に指定した項目を上書きします。`vision_xy_tracking.launch.py` は `config/vision_xy_tracking.yaml` の熟度設定を使います。単独起動で `config_file` を明示した場合は、指定したファイルの熟度設定を使います。
 
 ```yaml
 ripeness:
@@ -648,6 +647,14 @@ ros2 run vision_pkg vision_service_realtime --ros-args \
 ```
 
 `vision_grab_harvest.yaml` のD435とモデル設定を使用し、RGB映像に検出結果、熟度、房候補、`patrol.selection.d435_roi_ratio` の採択範囲を表示します。巡回やアームの指令を出さない表示専用モードです。D435を使う統合Launchは先に終了してください。`q` または `Esc` で終了できます。
+
+D435単独起動の生画像・検出マスク・熟度診断を保存するには、別の端末で次を実行します。画像とマスクは同じ撮影時刻で保存されます。
+
+```bash
+cd ~/hibikino_toms_ws
+ros2 bag record -o "records/calyx_d435_$(date +%Y%m%d_%H%M%S)_bag" \
+  /vision/d435/rgb /vision/d435/detections /vision/servo_diagnostics
+```
 
 ### 実機を使うとき（今回自動実行していない）
 

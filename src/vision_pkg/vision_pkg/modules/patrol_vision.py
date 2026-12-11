@@ -210,7 +210,7 @@ class PatrolVision:
                 quantize=16 if self.node.half_precision else None,
                 verbose=False)[0]
             displayed=self.node._display_detections(result)
-            self.node._annotate_ripeness(image,displayed)
+            self.node._annotate_ripeness(image, displayed, camera='d435')
             detections=[d for d in displayed if d.get('class_name','').lower()==self.node.class_name.lower()]
             pose=self._scout_pose()
             metric_count=0

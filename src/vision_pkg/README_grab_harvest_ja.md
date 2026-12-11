@@ -23,7 +23,9 @@ D435での房探索とD405での再検出の採択範囲は、`vision_grab_harve
 
 `patrol.selection.d435_max_distance_m` はD435の光学中心から房の代表3D点までの直線距離の上限です。統合設定では900 mm以上を採択候補から外します。観測した距離は `/patrol/scout_scene` の各房の `scout_distance_m` に出ます。
 
-`tracking.ripeness.calyx_filter.enabled` でD435・D405の熟度計算からヘタ候補を除外できます。果実マスク内の緑色領域から、輪郭を起点に果実の内側へ細く伸びる部分や、検出した `peduncLe` 付近の細い領域を候補にします。実際に除外した画素は画像で水色の輪郭になり、熟度の診断に `calyx_excluded_pixels` と `score_before_calyx_filter` が出ます。小さい果実は従来の赤色率で判定します。
+`vision_grab_harvest.yaml` の `tracking.ripeness` が共通の熟度設定です。D405は `tracking.ripeness.calyx_filter` にある調整値を使い、D435は `tracking.d435_ripeness.calyx_filter` でヘタ除外条件を指定します。`record_grab_harvest.sh` と、`config_file` を省略した `vision_service_realtime` のD405・D435単独起動にも適用されます。
+
+除外した画素は画像に水色の輪郭で表示し、診断に `calyx_excluded_pixels` と `score_before_calyx_filter` を出します。各カメラの `calyx_filter.component_diagnostics` を `true` にすると、`/vision/servo_diagnostics` の `tomato_ripeness` に緑の連結領域ごとの形状と棄却理由も出ます。
 
 D435とD405の検出IDは照合しません。粗位置合わせ後、D405の独立した検出安定判定を待ってから追従を始めます。D435対象を見失った場合、Nav2停止中に別IDへ自動で切り替えず、現在の対象を保留または異常結果として扱います。D405の安定した熟果候補が20秒以内に得られなければ探索姿勢へ戻ります。
 
