@@ -153,6 +153,7 @@ patrol:  # 巡回・房選択・接近前処理の設定
     detection_min_frames: 3  # 安定判定に必要な検出フレーム数
     detection_min_fraction: 0.5  # D405で時間窓内に必要な同一房の確認割合
     d435_detection_min_fraction: 0.4  # D435で時間窓内に必要な同一房の確認割合（5枚中2枚で採択可）
+    d435_max_distance_m: 0.90  # D435の光学中心から房の代表3D点までの距離。この値以上は候補外（m）
     observation_max_age_sec: 0.4  # 観測データの最大許容経過時間
     lost_timeout_sec: 3.0  # 対象消失とみなすまでの時間
     stop_approach_limit:  # 停止地点ごとの房接近回数と、上限後の走行距離
@@ -536,14 +537,14 @@ harvest:  # 近接把持・収穫シーケンスの設定
   - 162.0
   grasp_depth_m: 0.03  # 果実へ進入する把持深さ（サーボホーンから果実中心までの距離）＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
   grasp_z_offset_m: 0.005  # 推定した果実中心に対する把持高さ補正（上向き5 mm）
-  grasp_lateral_offset_m: -0.005  # 果実中心に対する手先の左右補正（手先前方を見て左へ5 mm）
+  grasp_lateral_offset_m: -0.01  # 果実中心に対する手先の左右補正（手先前方を見て左へ5 mm）
   entry_use_grasp_depth_gap: false  # 湾曲指の開き幅は、把持位置でも指先幅を近似値として使う
   j3_to_horn_m:  # J3から指ホーン基準点へのXYZ位置
   - 0.0
   - 0.08
   - -0.113
   camera_depth_origin_x_m: -0.009  # 深度原点の左右補正
-  opening_margin_m: 0.005  # 果径に加える指の開き余裕
+  opening_margin_m: 0.01  # 果径に加える指の開き余裕
   minimum_diameter_m: 0.025  # 扱う果実直径の下限
   maximum_diameter_m: 0.08  # 扱う果実直径の上限
   maximum_sphere_fit_error_m: 0.006  # 球近似を許す最大誤差

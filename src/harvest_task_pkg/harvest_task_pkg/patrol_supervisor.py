@@ -33,7 +33,7 @@ import yaml
 
 from .patrol_core import (
     ArrivalGate, StopApproachLimit, TargetMemory, choose_group, match_scout_position, nearby_ripe_fruit,
-    ripe_fruit_in_d405_roi,
+    ripe_fruit_in_d405_roi, scout_within_distance,
 )
 from .patrol_settings import validate
 from .patrol_recovery import recovery_kind
@@ -857,7 +857,7 @@ class PatrolSupervisor(Node):
         selected=s.get('selected')
         if (s.get('selected_id')==self.target['id'] and isinstance(selected,dict)
                 and selected.get('center_tracking_m') is not None):
-            return s
+            return s if scout_within_distance(selected,self.cfg['selection']) else None
         # During braking, motion/occlusion can replace the image ID. Compare
         # fresh 3-D groups at the measured stopped base before changing the lock.
         if self.scout_target_map is None or not self.base_stopped() or not self.nav_idle():
@@ -881,6 +881,8 @@ class PatrolSupervisor(Node):
         if match is None:
             return None
         group,point=match
+        if not scout_within_distance(group,self.cfg['selection']):
+            return None
         return dict(s,selected=group,selected_id=group['id'],reassociated_scout_point=point)
 
     def tick(self):

@@ -224,7 +224,8 @@ def test_configuration_invalid_input():
     assert validate(copy.deepcopy(CFG))
     for key,value in [('roi_ratio',[.8,0,.2,1]),('require_ripe','false'),
                       ('d405_roi_ratio',[.2,0,float('nan'),1]),('d435_roi_ratio',[.8,0,.2,1]),
-                      ('d435_detection_min_fraction',1.1),('d435_detection_min_fraction',float('nan'))]:
+                      ('d435_detection_min_fraction',1.1),('d435_detection_min_fraction',float('nan')),
+                      ('d435_max_distance_m',0),('d435_max_distance_m',float('inf'))]:
         c=copy.deepcopy(CFG)
         c['selection'][key]=value
         with pytest.raises(ValueError):
@@ -296,6 +297,18 @@ def test_d435_can_select_lower_truss_with_two_of_five_confirmed_frames():
     assert choose_group([high, dict(low, center_tracking_m=None)], selection,
                         *args, require_metric=True, source='d435')['id'] == 9
     assert choose_group([dict(low, center=[320, 300])], selection, *args, source='d405') is None
+
+
+@pytest.mark.parametrize('distance, expected', [(0.899, 1), (0.90, 2), (0.901, 2), (None, 2)])
+def test_d435_excludes_truss_at_or_beyond_maximum_distance(distance, expected):
+    selection = dict(CFG['selection'], d435_max_distance_m=.90)
+    low = dict(id=1, center=[320, 240], confidence=.99, edge_clipped=False, merged=False,
+               detection_window_ready=True, detection_window_frames=10, detection_fraction=1.,
+               ripe_fraction=1., center_tracking_m=[.2, .87, .10], scout_distance_m=distance)
+    high = dict(low, id=2, center_tracking_m=[.2, .76, .15], scout_distance_m=.80)
+    args = ([320, 240], 640, 480, 3., None, None, None)
+    assert choose_group([low, high], selection, *args, require_metric=True, source='d435')['id'] == expected
+    assert choose_group([low], selection, *args, source='d405')['id'] == 1
 
 
 @pytest.mark.parametrize('center,box,scout_eligible', [
@@ -491,7 +504,8 @@ def test_supervisor_faults_keep_motion_gated_and_do_not_retry(case):
     assert p.state=='FAULT' and p.request_id==request
 
 
-def test_d435_reassociates_renumbered_target_after_measured_stop(monkeypatch):
+@pytest.mark.parametrize('scout_distance_m', [.8, .9])
+def test_d435_reassociates_renumbered_target_after_measured_stop(monkeypatch, scout_distance_m):
     from harvest_task_pkg import patrol_supervisor
 
     now = 10.0
@@ -500,7 +514,7 @@ def test_d435_reassociates_renumbered_target_after_measured_stop(monkeypatch):
     p.state, p.request_mode, p.started = 'STOPPING_BASE', 'EXPLORE', 9.0
     p.session, p.cycle, p.request_id = 'session', 1, 6
     p.mode, p.straight = 'navigation', None
-    p.cfg = CFG
+    p.cfg = dict(CFG, selection=dict(CFG['selection'], d435_max_distance_m=.9))
     p.pc, p.nc = CFG['patrol'], CFG['navigation']
     p.scout_enabled, p.scout_cfg = True, dict(frame_timeout_sec=1.0)
     p.nav_send = p.nav_handle = None
@@ -517,7 +531,8 @@ def test_d435_reassociates_renumbered_target_after_measured_stop(monkeypatch):
     p.get_logger = lambda: SimpleNamespace(info=lambda message: None)
 
     identity = dict(session=p.session, cycle=p.cycle, request=p.request_id, stamp=now)
-    target = dict(id=32, center_tracking_m=[0.0, 0.60, -0.06], ripe_fraction=1.0)
+    target = dict(id=32, center_tracking_m=[0.0, 0.60, -0.06], ripe_fraction=1.0,
+                  scout_distance_m=scout_distance_m)
     unrelated = dict(id=14, center_tracking_m=[0.0, 0.60, 0.10], ripe_fraction=1.0)
     p.scout_scene = (dict(identity, capture_stamp=now, valid=True, selected_id=None,
                          groups=[unrelated, target]), now)
@@ -528,6 +543,9 @@ def test_d435_reassociates_renumbered_target_after_measured_stop(monkeypatch):
 
     p.odom_still_since = now - p.nc['stop_confirm_sec'] - 0.01
     p.step(now)
+    if scout_distance_m == .9:
+        assert p.state == 'STOPPING_BASE' and p.target['id'] == 7
+        return
     assert (p.state, p.request_mode) == ('COARSE_ALIGNMENT', 'COARSE')
     assert p.target == target and p.scout_target_id == 32
     assert p.scout_target_world == target['center_tracking_m']

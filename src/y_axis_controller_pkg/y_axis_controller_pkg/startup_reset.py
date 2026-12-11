@@ -1,4 +1,4 @@
-"""Clear pulse faults on a stopped axis and optionally verify a bounded jog."""
+"""Clear supported faults on a stopped axis and optionally verify a bounded jog."""
 
 import argparse
 import sys
@@ -105,16 +105,25 @@ def probe_startup_no_speed(backend):
     raise RuntimeError("Y recovery probe did not finish")
 
 
-def reset_startup_fault(backend):
+def reset_startup_fault(backend, *, recover_home_switch=False):
     still_sec = max(0.5, float(backend.cfg["settle_sec"]))
     deadline = time.monotonic() + backend.cfg["startup_timeout_sec"] + 2 * still_sec + 1.0
     reports = fresh_reports(backend, deadline)
+    home_switch_fault = "HOME_SWITCH_RELEASED_BEFORE_SETTLE"
+    allowed_faults = {"NONE", "UNCOMMANDED_SPEED_PULSES"}
+    if recover_home_switch:
+        allowed_faults.add(home_switch_fault)
+    require_released_switch = False
     still_since = None
     pulses = None
     for state in reports:
         fault = state["fault"]
-        if fault not in ("NONE", "UNCOMMANDED_SPEED_PULSES"):
+        if fault not in allowed_faults:
             raise RuntimeError(f"Y startup reset refused for fault {fault}")
+        if fault == home_switch_fault:
+            require_released_switch = True
+        if require_released_switch and state["limit_active"]:
+            raise RuntimeError(f"Y startup reset refused for {home_switch_fault}: lower limit is active")
         if not stopped_and_disabled(state):
             still_since = None
             continue
@@ -129,6 +138,8 @@ def reset_startup_fault(backend):
     backend.send("YCLEAR")
     confirmed_at = None
     for state in reports:
+        if require_released_switch and state["limit_active"]:
+            raise RuntimeError("Y startup reset interrupted: lower limit became active")
         if state["pulses"] != pulses or not stopped_and_disabled(state):
             raise RuntimeError("Y startup reset interrupted by movement or an unsettled axis")
         if state["reason"] == "FAULT_CLEARED_DISABLED" and state["fault"] == "NONE":
@@ -145,6 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tracking_config", type=Path)
     parser.add_argument("--recover-no-speed", action="store_true")
+    parser.add_argument("--recover-home-switch", action="store_true")
     args = parser.parse_args()
     try:
         tracking = yaml.safe_load(args.tracking_config.read_text(encoding="utf-8"))
@@ -153,7 +165,7 @@ def main():
             if args.recover_no_speed and probe_startup_no_speed(backend):
                 fault = "NO_SPEED_PULSES (bounded jog verified)"
             else:
-                fault = reset_startup_fault(backend)
+                fault = reset_startup_fault(backend, recover_home_switch=args.recover_home_switch)
         finally:
             backend.close()
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, yaml.YAMLError) as exc:

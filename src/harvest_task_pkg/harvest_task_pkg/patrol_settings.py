@@ -118,6 +118,10 @@ def validate(cfg):
         value = selection['d435_detection_min_fraction']
         if type(value) not in (int, float) or not 0 < value <= 1:
             raise ValueError('selection.d435_detection_min_fraction must be within (0,1]')
+    if 'd435_max_distance_m' in selection:
+        value = selection['d435_max_distance_m']
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError('selection.d435_max_distance_m must be finite and positive')
     for section,key in [('patrol','control_rate_hz'),('selection','rate_hz'),
                         ('mechanism','command_lease_sec'),('navigation','odom_timeout_sec')]:
         if cfg[section][key]<=0:

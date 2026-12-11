@@ -10,6 +10,7 @@ from y_axis_controller_pkg import startup_reset
     ("UNCOMMANDED_SPEED_PULSES", False, False, None),
     ("NONE", False, False, None),
     ("NO_SPEED_PULSES", False, False, "refused"),
+    ("HOME_SWITCH_RELEASED_BEFORE_SETTLE", False, False, "refused"),
     ("UNCOMMANDED_SPEED_PULSES", True, False, "timed out"),
     ("UNCOMMANDED_SPEED_PULSES", False, True, "interrupted"),
 ])
@@ -55,6 +56,34 @@ def test_startup_reset_requires_stopped_disabled_reports(
         with pytest.raises(RuntimeError, match=error):
             startup_reset.reset_startup_fault(pico)
         assert (pico.clear_sent_at is not None) == new_pulses_after_clear
+
+
+@pytest.mark.parametrize(("active_at", "expected_commands", "error"), [
+    (None, ["YCLEAR"], None),
+    (0.3, [], "lower limit is active"),
+    (0.8, ["YCLEAR"], "lower limit became active"),
+])
+def test_home_switch_recovery_clears_only_with_released_switch(
+        monkeypatch, active_at, expected_commands, error):
+    fault = "HOME_SWITCH_RELEASED_BEFORE_SETTLE"
+    commands = []
+
+    def reports(*_):
+        for i in range(20):
+            stamp = i / 10
+            yield dict(enabled=False, phase=0, direction=0, pulses=1197, received=stamp,
+                       limit_active=active_at is not None and stamp >= active_at,
+                       fault="NONE" if commands else fault,
+                       reason="FAULT_CLEARED_DISABLED" if commands else "DISABLED")
+
+    monkeypatch.setattr(startup_reset, "fresh_reports", reports)
+    backend = SimpleNamespace(cfg=dict(settle_sec=.2, startup_timeout_sec=3.), send=commands.append)
+    if error is None:
+        assert startup_reset.reset_startup_fault(backend, recover_home_switch=True) == fault
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            startup_reset.reset_startup_fault(backend, recover_home_switch=True)
+    assert commands == expected_commands
 
 
 @pytest.mark.parametrize("travel_pulses", [0, 9])

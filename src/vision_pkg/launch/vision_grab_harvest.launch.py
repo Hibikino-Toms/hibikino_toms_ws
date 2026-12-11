@@ -252,14 +252,18 @@ def build(context):
     patrol = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(parent)), launch_arguments=args.items()
     )
-    recover_y = value("recover_y_no_speed_on_startup").lower() == "true"
+    reset_args = []
+    if value("recover_y_no_speed_on_startup").lower() == "true":
+        reset_args.append("--recover-no-speed")
+    if value("recover_y_home_switch_on_startup").lower() == "true":
+        reset_args.append("--recover-home-switch")
     if value("backend") == "sim" or (
-            value("reset_y_fault_on_startup").lower() != "true" and not recover_y):
+            value("reset_y_fault_on_startup").lower() != "true" and not reset_args):
         return [patrol]
 
     reset_y = ExecuteProcess(
         cmd=[FindExecutable(name="ros2"), "run", "y_axis_controller_pkg",
-             "y_axis_startup_reset", effective] + (["--recover-no-speed"] if recover_y else []),
+             "y_axis_startup_reset", effective, *reset_args],
         output="screen",
     )
 
@@ -289,6 +293,7 @@ def generate_launch_description():
         prepare_on_launch="false",
         reset_y_fault_on_startup="false",
         recover_y_no_speed_on_startup="false",
+        recover_y_home_switch_on_startup="false",
         d435_scout_enabled="true",
         start_crawler="false",
         start_lidar="false",

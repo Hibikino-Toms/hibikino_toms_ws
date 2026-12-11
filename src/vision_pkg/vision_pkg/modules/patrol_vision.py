@@ -162,7 +162,7 @@ class PatrolVision:
         return phase in ('PATROL','STOPPING_BASE','COARSE_ALIGNMENT','STOPPING_FOR_POSTURE',
                          'PREPARING_SEARCH','READY_TO_START')
 
-    def _scout_transform(self,point_camera):
+    def _scout_pose(self):
         pitch=math.radians(float(self.scout_cfg['mount_pitch_down_deg']))
         yaw=math.radians(float(self.scout_cfg['mount_yaw_deg']))
         cp,sp=math.cos(pitch),math.sin(pitch)
@@ -177,7 +177,7 @@ class PatrolVision:
             if sample is None or time.monotonic()-sample[2]>.5:
                 return None
             origin[1]+=sample[1]
-        return origin+(yaw_matrix@optical)@np.asarray(point_camera,float)
+        return origin,yaw_matrix@optical
 
     def process_scout(self):
         """Process D435 frames during scouting and coarse alignment."""
@@ -212,18 +212,20 @@ class PatrolVision:
             detections=[d for d in self.node._display_detections(result)
                 if d.get('class_name','').lower()==self.node.class_name.lower()]
             self.node._annotate_ripeness(image,detections)
+            pose=self._scout_pose()
             metric_count=0
             for detection in detections:
                 depth_m=robust_depth(depth_image,detection.get('mask'),detection['center'],
                     self.scout_depth_scale,self.node.target_cfg)
                 detection['depth_m']=depth_m
                 detection['point_tracking_m']=None
-                if depth_m is None:
+                if depth_m is None or pose is None:
                     continue
                 point=rs.rs2_deproject_pixel_to_point(self.scout_intrinsics,
                     [float(detection['center'][0]),float(detection['center'][1])],float(depth_m))
-                world=self._scout_transform(point)
-                if world is not None and np.isfinite(world).all():
+                origin,optical_to_tracking=pose
+                world=origin+optical_to_tracking@point
+                if np.isfinite(world).all():
                     detection['point_tracking_m']=world.tolist()
                     metric_count+=1
             groups,tracked=self.scout_observer.update(detections,stamp,use_depth=False)
@@ -232,11 +234,14 @@ class PatrolVision:
                 self.current.get('target_source')!='d435' else self.current.get('target_id'))
             if tracked is not None and tracked['id']==selected_id:
                 self.scout_selected=tracked
-            y_fresh=(not self.scout_cfg.get('moves_with_y_stage',False) or
-                self.node.y_stage_sample is not None and time.monotonic()-self.node.y_stage_sample[2]<=.5)
-            for group in groups:
+            for group in [*groups,self.scout_selected]:
+                if group is None:
+                    continue
                 group['normalized_center']=[group['center'][0]/self.scout_observer.width,
                                             group['center'][1]/self.scout_observer.height]
+                point=group.get('center_tracking_m')
+                group['scout_distance_m']=(None if pose is None or point is None else
+                                           float(np.linalg.norm(np.asarray(point)-pose[0])))
             self.scout_last_capture=stamp
             payload=dict(boot_id=self.scout_boot,source='d435',stamp=self.node.get_clock().now().nanoseconds/1e9,
                 capture_stamp=stamp,width=self.scout_observer.width,height=self.scout_observer.height,
@@ -246,7 +251,7 @@ class PatrolVision:
                 target_pixel=[(self.scout_observer.width-1)/2.,(self.scout_observer.height-1)/2.],
                 groups=groups,selected=self.scout_selected,
                 selected_id=None if self.scout_selected is None else self.scout_selected['id'],
-                valid=bool(y_fresh and -.02<=self.node.get_clock().now().nanoseconds/1e9-stamp<=
+                valid=bool(pose is not None and -.02<=self.node.get_clock().now().nanoseconds/1e9-stamp<=
                     max(.5,float(self.scout_cfg['frame_timeout_sec']))),
                 association_reason=self.scout_observer.reason,
                 association_diagnostics=self.scout_observer.association_diagnostics,

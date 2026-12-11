@@ -21,6 +21,8 @@ D435はシリアル `827312071693`、640×480@30fpsを使います。推論周�
 
 D435での房探索とD405での再検出の採択範囲は、`vision_grab_harvest.yaml` の `patrol.selection.d435_roi_ratio` と `patrol.selection.d405_roi_ratio` でそれぞれ調整できます。順番は画像に対する左・上・右・下の比率です。各画面に使用中の採択範囲を表示します。従来の `selection.roi_ratio` だけを指定した設定では、その範囲を両カメラに適用します。
 
+`patrol.selection.d435_max_distance_m` はD435の光学中心から房の代表3D点までの直線距離の上限です。統合設定では900 mm以上を採択候補から外します。観測した距離は `/patrol/scout_scene` の各房の `scout_distance_m` に出ます。
+
 D435とD405の検出IDは照合しません。粗位置合わせ後、D405の独立した検出安定判定を待ってから追従を始めます。D435対象を見失った場合、Nav2停止中に別IDへ自動で切り替えず、現在の対象を保留または異常結果として扱います。D405の安定した熟果候補が20秒以内に得られなければ探索姿勢へ戻ります。
 
 D405では熟果が1個でも接近候補になります。追従中の果実は撮影時刻のアーム姿勢で3D位置をそろえ、`patrol.scout_camera.d405_locked_reacquire_sec` と `d405_locked_gate_m` の範囲で同じ果実を再照合します。対象が見えない間は保持します。同じ果実の新しい有効深度が取れたら、`tracking.target.image_approach.depth_confirm_window_sec` 内の観測も使って深度制御を再開します。速度上限は `depth_control_max_speed_m_s`、到達許容差は `patrol.arrival` で調整します。
@@ -78,6 +80,8 @@ ros2 service call /patrol/start std_srvs/srv/Trigger '{}'
 ```
 
 `--recover` だけなら、準備完了後に開始要求を待ちます。起動記録がまだない場合は、`--recover --resume` の後ろに通常の起動引数を指定してください。全体を起動し直すので、Nav2ではRVizで現在位置を設定してから `READY_TO_START` になります。巡回はYAMLの経路から始まります。非常停止やモータードライバーのアラームが残る場合は、実機側で原因を除き、解除してから復旧コマンドを使います。初期化が再び `FAULT` になった場合は、その理由を表示して開始を保留します。
+
+Y軸の `HOME_SWITCH_RELEASED_BEFORE_SETTLE` も `--recover` で解除できます。下限スイッチが解除され、軸が停止・駆動無効の状態を確認してからFaultを解除し、その後に通常の原点復帰を行います。
 
 運転中の `NO_SPEED_PULSES` では、台車・アーム・Z・EEを停止してY軸の復旧要求を待ちます。
 Y駆動部の電源や配線、移動範囲を確認し、`/patrol/state` の `tracker.y_recovery_ready` が `true` になったら実行します。

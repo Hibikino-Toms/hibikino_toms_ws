@@ -296,7 +296,8 @@ fi
 
 recovery_args=()
 if [[ "$recover" == true ]]; then
-  recovery_args=(auto_start:=false prepare_on_launch:=true reset_y_fault_on_startup:=true)
+  recovery_args=(auto_start:=false prepare_on_launch:=true reset_y_fault_on_startup:=true
+    recover_y_home_switch_on_startup:=true)
 fi
 exec {launch_output}> >(env --ignore-signal=INT,QUIT tee "$log_file" 9>&-)
 launch_log_pid=$!

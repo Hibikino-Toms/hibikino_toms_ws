@@ -167,6 +167,14 @@ def match_scout_position(groups_and_points, target_point, radius_m, ambiguity_m)
     return groups_and_points[matches[0][1]]
 
 
+def scout_within_distance(group, cfg):
+    limit = cfg.get('d435_max_distance_m')
+    if limit is None:
+        return True
+    distance = group.get('scout_distance_m')
+    return type(distance) in (int, float) and 0 < distance < limit
+
+
 def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *,
                  require_metric=False, source='d405'):
     eligible=[]
@@ -183,6 +191,7 @@ def choose_group(groups, cfg, pixel, width, height, now, memory, base, camera, *
                 group.get('detection_window_frames', 0)<cfg['detection_min_frames'] or
                 group.get('detection_fraction', 0)<min_fraction or
                 require_metric and center_tracking is None or
+                source=='d435' and not scout_within_distance(group, cfg) or
                 cfg['require_ripe'] and group.get('ripe_fraction', 0)<=0):
             continue
         group=dict(group,normalized_center=[u/width,v/height])
